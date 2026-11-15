@@ -2283,6 +2283,81 @@ def toolset_failures(col):
     return out
 
 
+# The seed's core parts (dl-seedcore): (id, shape, label, level). "required"
+# fails an operating main without it; "advised" is a note; "seed" is only
+# supplied at graduation. Open items are found by prefix, so "open" is never
+# required. A spec holding decision rows, main or supporting, keeps them in
+# its "log" section beside a "fence".
+SEED_CORE = (
+    ("status", "p", "bootloader", "required"),
+    ("directive", "p", "prime directive", "required"),
+    ("conventions", "p", "operating conventions", "required"),
+    ("params", "heading", "Key Parameters section", "advised"),
+    ("open", "heading", "Open Items section", "seed"),
+    ("log", "heading", "Decision Log section", "required"),
+    ("fence", "heading", "Out of Scope section", "required"),
+    ("record", "heading", "Record section", "advised"),
+)
+DECISION_PARTS = ("log", "fence")
+
+
+def seed_shape_failures(col, path, spec):
+    """The operating main carries the parts the gate and the method depend on,
+    at their stable ids (dl-seedcore). Imported mains have their own roles."""
+    out = []
+    for eid, _, label, level in SEED_CORE:
+        if level == "required" and eid not in spec.elems:
+            out.append(
+                f"[seed-shape] {rel(path)}: main lacks id={eid} for the {label}; "
+                f"add the id to the existing part, or restore it from the seed "
+                "(live-spec.html#dl-seedcore)"
+            )
+    return out
+
+
+def decision_shape_failures(path, spec, is_main):
+    """A spec holding decision rows keeps them in its decision log beside a
+    scope fence (dl-seedcore); a spec with none needs neither, unless main."""
+    rows = spec.rows()
+    if not rows:
+        return []
+    out = []
+    if not is_main:
+        for eid in DECISION_PARTS:
+            if eid not in spec.elems:
+                label = "Decision Log" if eid == "log" else "Out of Scope"
+                out.append(
+                    f"[seed-shape] {rel(path)}: holds decision rows but no id={eid} "
+                    f"for its {label} section; add the id to its heading "
+                    "(live-spec.html#dl-seedcore)"
+                )
+    if "log" in spec.elems:
+        a, b = section_span(spec, "log")
+        stray = [eid for eid, _ in rows if not a <= spec.elems[eid][0] < b]
+        if stray:
+            out.append(
+                f"[seed-shape] {rel(path)}: decision row(s) outside the id=log section: "
+                + ", ".join(stray)
+                + "; move them into the decision log (live-spec.html#dl-seedcore)"
+            )
+    return out
+
+
+def structure_notes(col):
+    """Advisory notes, never failures: the advised seed parts main lacks."""
+    main = getattr(col, "main", None)
+    imported = getattr(col, "imported", lambda p: False)
+    if main not in col.specs or imported(main):
+        return []
+    spec = col.specs[main]
+    return [
+        f"{rel(main)} has no id={eid} ({label}); the seed carries one — advised, "
+        "not required (live-spec.html#dl-seedcore)"
+        for eid, _, label, level in SEED_CORE
+        if level == "advised" and eid not in spec.elems
+    ]
+
+
 def check_structure(col, specimens=True, markers=True):
     """Structural failures of the collection. A defect wholly inside a
     mirrored import is upstream's to fix: it goes to col.fyi, not the result
@@ -2312,11 +2387,11 @@ def check_structure(col, specimens=True, markers=True):
                     f"(from mirrored)"
                 )
     for p, s in col.specs.items():
-        if commit_type_decls(s) and "status" not in s.elems and not imported(p):
-            fails.append(
-                f"[seed-shape] {rel(p)}: no element id=status — a main carries "
-                f'the bootloader (p id="status"); the derived gate item reads it'
-            )
+        if mirrored(p):
+            continue
+        if p == main and not imported(p):
+            fails += seed_shape_failures(col, p, s)
+        fails += decision_shape_failures(p, s, p == main and not imported(p))
     for p, s in col.specs.items():
         r = rel(p)
         own = fails
@@ -2455,6 +2530,8 @@ def check_structure(col, specimens=True, markers=True):
                 ):
                     fails.append(f"[specimen {match[1]}] {failure}")
         fails = own
+    if markers and main is not None:
+        fails += derived_status_failures(col)
     return fails
 
 
@@ -3215,7 +3292,10 @@ ANSWERS = {
     },
     "watched": {"watched": (True, False), "none": (False, False)},
     "decided": {"decided": (True, False), "none": (False, False)},
-    "described": {"confirmed": (False, False)},
+    "described": {
+        "pointed": (True, False),
+        "retained": (True, True),
+    },
     "import": {"adopted": (False, True), "updated": (False, False)},
     "inherit": {
         "keep": (False, False),
@@ -3241,6 +3321,8 @@ REF_NAMES = {
     "recurrence": "ROW",
     "watched": "WATCH",
     "decided": "ROW",
+    "pointed": "PASSAGE",
+    "retained": "PASSAGE",
     "correction": "ROW",
 }
 # A correction names the decision row it restores, or is held for a later
@@ -3986,6 +4068,264 @@ def open_item_rows(spec):
     return out
 
 
+def explicitly_closed(spec, eid):
+    """An explicit CLOSED badge, not a prose mention such as 'never closed'
+    or a watch entry describing other specs' CLOSED notes."""
+    return bool(
+        re.search(r"<strong\b[^>]*>\s*CLOSED(?:\b|\s*:)", spec.element(eid), re.I)
+    )
+
+
+def open_rows(col):
+    """{(path, id): rendered row text} for every unresolved open item owned by
+    this collection. Watch rows and ordinary open-/open-section rows share one
+    derivation; an explicit CLOSED marker closes either. Mirrored imports are
+    upstream's state, not the importer's bootloader total."""
+    out = {}
+    mirrored = getattr(col, "mirrored", lambda p: False)
+    for p, spec in col.specs.items():
+        if mirrored(p):
+            continue
+        ids = set(open_item_rows(spec))
+        ids.update(
+            eid
+            for eid in spec.ids
+            if eid.startswith(WATCH_PREFIX) and spec.tags.get(eid) == "tr"
+        )
+        for eid in ids:
+            text = spec.text(eid) or ""
+            if not explicitly_closed(spec, eid):
+                out[(p, eid)] = text
+    return out
+
+
+NUMBER_WORDS = {
+    name: n
+    for n, name in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
+    )
+}
+NUMBER_WORDS.update({"no": 0, "none": 0, "nothing": 0})
+NUMBER = r"(?:\d+|" + "|".join(NUMBER_WORDS) + r")"
+# A stated Open count is a number followed by an item noun ("fourteen watch
+# entries"), or by "in" and an owned spec file ("one in serve.html"); per-source
+# counts are summed. A clause that opens with none/nothing states zero. Any
+# other number (a date, a version) is prose and never counted.
+OPEN_COUNT = re.compile(
+    rf"(?<![\w-])({NUMBER})\s+(?:(?:open|unresolved|outstanding|watch)\s+)*"
+    rf"(?:items?|entries?|watches?)\b",
+    re.I,
+)
+OPEN_IN = re.compile(
+    rf"(?<![\w-])({NUMBER})\s+in\s+(?:<a\b[^>]*?\bhref=[\"']([^\"'#]+)[^\"']*[\"'][^>]*>"
+    rf"|([\w./-]+\.html)\b)",
+    re.I,
+)
+OPEN_NONE = re.compile(r"(none|nothing)\b(?!\s+in\b)", re.I)
+
+
+def number_value(token):
+    return int(token) if token.isdigit() else NUMBER_WORDS[token.lower()]
+
+
+def open_claims(col, p, raw, text):
+    """The counts an Open clause states: [int], empty when it states none."""
+    claims = [number_value(m.group(1)) for m in OPEN_COUNT.finditer(text)]
+    for m in OPEN_IN.finditer(raw):
+        tp, _ = resolve(p, m.group(2) or m.group(3))
+        if (tp or p) in col.specs:
+            claims.append(number_value(m.group(1)))
+    if OPEN_NONE.match(text):
+        claims.append(0)
+    return claims
+LOCK_COUNT = re.compile(
+    rf"(?<![\w-])({NUMBER})\s+(?:(?:locked|settled)\s+)?"
+    rf"(?:decisions?(?:\s+rows?)?|selections?|locks?)\b",
+    re.I,
+)
+
+
+def status_clause(spec, label):
+    """(raw span, rendered text, links) for one bootloader clause. A <br> or
+    the next standard status label ends it; inline markup never hides it."""
+    if "status" not in spec.elems:
+        return None
+    base, end = spec.elems["status"]
+    raw = spec.raw[base:end]
+    match = re.search(
+        rf"<strong[^>]*>\s*{re.escape(label)}\s*:|\b{re.escape(label)}\s*:",
+        raw,
+        re.I,
+    )
+    if not match:
+        return None
+    start = match.end()
+    br = BR.search(raw, start)
+    following = re.search(
+        r"<strong[^>]*>\s*(?:Status|Locked|Open|Top risk|Last full sweep)\s*:|"
+        r"\b(?:Status|Locked|Open|Top risk|Last full sweep)\s*:",
+        raw[start:],
+        re.I,
+    )
+    stop = min(
+        len(raw),
+        br.start() if br else len(raw),
+        start + following.start() if following else len(raw),
+    )
+    links = [
+        link
+        for link in spec.links_in("status")
+        if base + start <= link["off"] < base + stop
+    ]
+    return (base + start, base + stop), norm(raw[start:stop]), links
+
+
+def derived_open_failures(col, p, spec):
+    """Check the computable Open clause: exact unresolved total and, where
+    the clause enumerates sources, the same row set. Free-form risk prose is
+    deliberately not interpreted here."""
+    found = status_clause(spec, "Open")
+    if found is None:
+        return []
+    (a, b), text, links = found
+    expected = open_rows(col)
+    claims = open_claims(col, p, spec.raw[a:b], text)
+    out = []
+    # No stated count: the count check has nothing to compare; linked
+    # sources, if any, are still checked below, and prose is the derived
+    # item's to judge.
+    claimed = sum(claims)
+    if claims and claimed != len(expected):
+        out.append(
+            f"[derived-open] {addr(p, 'status')}: Open says {claimed}; derived "
+            f"{len(expected)} unresolved item(s) (explicitly CLOSED rows excluded): "
+            + (", ".join(sorted(addr(*key) for key in expected)) or "none")
+        )
+    cited, scopes = set(), False
+    for link in links:
+        tp, frag = resolve(p, link["href"])
+        tp = tp or p
+        if tp not in col.specs or getattr(col, "mirrored", lambda path: False)(tp):
+            continue
+        target = col.specs[tp]
+        if not frag:
+            scopes = True
+            cited.update(key for key in expected if key[0] == tp)
+        elif frag == "open":
+            scopes = True
+            if frag in target.elems:
+                a, b = section_span(target, frag)
+                cited.update(
+                    key
+                    for key in expected
+                    if key[0] == tp and a <= target.elems[key[1]][0] < b
+                )
+        elif (tp, frag) in expected:
+            scopes = True
+            cited.add((tp, frag))
+        elif (
+            frag in target.elems
+            and target.tags.get(frag) == "tr"
+            and (
+                frag.startswith((WATCH_PREFIX, "open-"))
+                or explicitly_closed(target, frag)
+            )
+        ):
+            scopes = True
+            out.append(
+                f"[derived-open] {addr(p, 'status')}: Open cites "
+                f"{addr(tp, frag)}, which is explicitly CLOSED"
+            )
+    if scopes and cited != set(expected):
+        missing = sorted(set(expected) - cited)
+        stale = sorted(cited - set(expected))
+        out.append(
+            f"[derived-open] {addr(p, 'status')}: Open sources disagree with the "
+            f"open tables; missing: "
+            + (", ".join(addr(*key) for key in missing) or "none")
+            + "; no longer unresolved: "
+            + (", ".join(addr(*key) for key in stale) or "none")
+        )
+    return out
+
+
+def decision_log_rows(col):
+    """Rows classified as locked by their actual Decision Log membership.
+    A dl- row elsewhere, or one explicitly CLOSED, does not join the derived
+    locked set merely by having the prefix."""
+    out = set()
+    mirrored = getattr(col, "mirrored", lambda p: False)
+    for p, spec in col.specs.items():
+        if mirrored(p):
+            continue
+        span = section_span(spec, "log") if "log" in spec.elems else None
+        for eid, _ in spec.rows():
+            if span is not None and not span[0] <= spec.elems[eid][0] < span[1]:
+                continue
+            if not explicitly_closed(spec, eid):
+                out.add((p, eid))
+    return out
+
+
+def derived_locked_failures(col, p, spec, rows):
+    """Locked's computable parts. A split row justifies a file and is not a
+    locked selection, so one set — decision rows less split rows — serves both
+    the none check and a stated count; a citation may name any current row,
+    a split row or a mirrored import's included."""
+    found = status_clause(spec, "Locked")
+    if found is None:
+        return []
+    _, text, links = found
+    out = []
+    locks = {key for key in rows if not key[1].startswith("dl-split-")}
+    listed = ", ".join(sorted(addr(*key) for key in locks)) or "none"
+    if re.fullmatch(
+        r"(?:nothing|none|no(?:\s+locked)?\s+(?:decisions|selections|locks))\.?",
+        text,
+        re.I,
+    ):
+        if locks:
+            out.append(
+                f"[derived-locked] {addr(p, 'status')}: Locked says none; derived "
+                f"{len(locks)} locked decision row(s), split rows excluded: {listed}"
+            )
+    for match in LOCK_COUNT.finditer(text):
+        claimed = number_value(match.group(1))
+        if claimed != len(locks):
+            out.append(
+                f"[derived-locked] {addr(p, 'status')}: Locked says {claimed} "
+                f"decision(s); derived {len(locks)}, split rows excluded: {listed}"
+            )
+    mirrored = getattr(col, "mirrored", lambda path: False)
+    for link in links:
+        tp, frag = resolve(p, link["href"])
+        tp = tp or p
+        if not frag or not frag.startswith("dl-") or (tp, frag) in rows:
+            continue
+        if mirrored(tp) and tp in col.specs and col.specs[tp].tags.get(frag) == "tr":
+            continue  # upstream's decision, cited as standing; upstream's to keep
+        out.append(
+            f"[derived-locked] {addr(p, 'status')}: Locked cites "
+            f"{addr(tp, frag)}, which is not a current decision row"
+        )
+    return out
+
+
+def derived_status_failures(col):
+    """Mechanical disagreements in the operating main's status line, the
+    collection's derived view; a supporting spec carries none to check.
+    Top-risk wording and other interpretive prose stay with the derived item."""
+    main = getattr(col, "main", None)
+    imported = getattr(col, "imported", lambda p: False)
+    if main not in col.specs or imported(main) or "status" not in col.specs[main].elems:
+        return []
+    spec = col.specs[main]
+    return derived_open_failures(col, main, spec) + derived_locked_failures(
+        col, main, spec, decision_log_rows(col)
+    )
+
+
 def watch_entries(col, owned=True):
     """[(path, id, until or None)] for every watch entry in the collection's
     own files; owned=False gives the ones inside mirrored imports instead
@@ -4660,41 +5000,44 @@ def asked_items(ctx, head, records):
             "the decision row added or changed in this commit, or answer none.",
         )
     )
-    described = described_item(ctx, head)
-    if described:
-        out.append(described)
+    out += described_items(ctx, head)
     return out
 
 
-def described_item(ctx, head):
-    """Description the repository already holds: P1 across the spec-artifact
-    boundary. Asked when the commit adds or changes a passage in an owned
-    spec file; the passages are bound into the evidence, not shown (the
-    agent reads its own diff), so an edit after answering reopens it."""
-    passages = sorted(
-        (addr(p, eid), ctx.staged.specs[p].text(eid) or "")
-        for (p, eid), kind in ctx.changed.items()
-        if kind != "removed"
-        and p in ctx.staged.specs
-        and not ctx.staged.mirrored(p)
-    )
-    if not passages:
-        return None
-    return item(
-        "described",
-        "commit",
-        "any description the repository already holds?",
-        False,
-        evidence=digest(head, *[f"{n}={t}" for n, t in passages]),
-        excerpt="the passages this commit's diff adds or changes (git diff --cached)",
-        question="Does any passage added or changed by this commit's diff only "
-        "describe how the thing currently is or works, when that information "
-        "already lives elsewhere in this repository (e.g. in code)? If so, cut "
-        "it or shorten it to a pointer at that file, and rerun reconcile. A "
-        "requirement, a decision, an assumption or an open question is not "
-        "description, even where the code agrees with it. Answer confirmed "
-        "when no such passage remains.",
-    )
+def described_items(ctx, head):
+    """One disposition per added or changed owned-spec passage (P1 across the
+    artifact boundary). A passage the commit deletes cannot remain a copy, so
+    it is not asked; cutting a copy is how one is disposed of, and the item
+    goes with it. HEAD and staged signatures are both bound, so an edit to the
+    passage reopens its item."""
+    out = []
+    for (p, eid), kind in sorted(ctx.changed.items()):
+        staged = ctx.staged.specs.get(p)
+        previous = ctx.head_specs.get(p)
+        if ctx.staged.mirrored(p) or staged is None or eid not in staged.elems:
+            continue
+        name = addr(p, eid)
+        before = previous.sig(eid) if previous and eid in previous.elems else None
+        after = staged.sig(eid)
+        it = item(
+            "described",
+            name,
+            f"how is {name} disposed?",
+            False,
+            evidence=digest(head, name, kind, repr(before), repr(after)),
+            excerpt=f"passage {name} ({kind}); inspect its old and new text in git diff --cached",
+            question="If this passage merely describes behavior or values the repository "
+            "already owns (code, config, another artifact), cut it and rerun reconcile: a "
+            "deleted passage is not asked. Or, for a passage that existed at HEAD, cut it "
+            "down to a shorter link to the owning non-spec artifact and answer pointed --ref "
+            "PASSAGE. Answer retained --ref PASSAGE --reason TEXT only for content the "
+            "artifact does not own, naming the requirement, constraint, assumption, "
+            "decision, exception or open question this passage carries; the reason is "
+            "recorded in the trailer for review. A reworded copy remains a copy.",
+        )
+        it["path"], it["eid"] = p, eid
+        out.append(it)
+    return out
 
 
 def derived_item(ctx, head):
@@ -4712,7 +5055,9 @@ def derived_item(ctx, head):
     it, and for a status line that itself changed; `consistent` is legal only
     for a changed status line whose linked sources did not change, so it never
     replaces an answer a source change required. Asked of every commit but a
-    review; bench #4 left the line stale in 2/6 cells (dl-asked)."""
+    review. Open totals and locked-decision counts/references are mechanical
+    in check_structure; this item judges fidelity that computation cannot
+    establish. Bench #4 left the line stale in 2/6 cells (dl-asked)."""
     col = ctx.staged
     if subject_type(ctx.subject, "review") is not None:
         return None
@@ -4913,6 +5258,10 @@ def derived_item(ctx, head):
             "from the locked list, open table and top-risk source (answer rederived, after "
             "doing it in the files), or is it unaffected by this change (state why)?"
         )
+    question += (
+        " Open totals and locked-decision counts/references have already passed "
+        "mechanical derivation; review the remaining interpretive prose, including top risk."
+    )
     it = item(
         "derived",
         "bootloader",
@@ -5456,6 +5805,63 @@ def answer_asked(ctx, kind, answer, ref):
     return [answer, addr(p, rid)], f"Reconciled: decided at {addr(p, rid)}"
 
 
+def answer_described(it, ctx, answer, ref, text):
+    """Bind a described answer to the passage and to the artifact change it
+    claims. The semantic decision about what is a requirement remains the
+    agent's and is recorded with its reason; a pointer is mechanically checked:
+    an existing passage, now shorter, linking an existing non-spec file."""
+    p, eid = it["path"], it["eid"]
+    name = addr(p, eid)
+    if ref not in (eid, name):
+        raise ValueError(
+            f"{ref or 'this answer'} does not name the passage under review: {name}"
+        )
+    staged = ctx.staged.specs.get(p)
+    if staged is None or eid not in staged.elems:
+        raise ValueError(
+            f"{name} is not in the staged spec: a cut passage needs no answer, rerun reconcile"
+        )
+    if answer == "pointed":
+        previous = ctx.head_specs.get(p)
+        if previous is None or eid not in previous.elems:
+            raise ValueError(
+                f"pointed is for a passage that existed at HEAD and was cut down to a "
+                f"pointer; {name} is new, so it cannot be shown shorter than the copy it "
+                "replaced. Cut a new copy; a new passage that only links its artifact "
+                "is retained --reason, saying so"
+            )
+        pointers = []
+        for link in staged.links_in(eid):
+            target, _ = resolve(p, link["href"])
+            if (
+                target
+                and target.startswith(ctx.root + os.sep)
+                and target not in ctx.staged.specs
+                and ctx.staged._exists(target)
+            ):
+                pointers.append(target)
+        if not pointers:
+            raise ValueError(
+                f"pointed requires {name} to link the existing non-spec artifact that owns the value or mechanism"
+            )
+        before = len((previous.text(eid) or "").split())
+        after = len((staged.text(eid) or "").split())
+        if after >= before:
+            raise ValueError(
+                f"pointed requires {name} to be shorter than at HEAD ({after} words, was {before}); "
+                "a pointer plus the copied description is still a copy"
+            )
+        return [
+            answer,
+            name,
+        ], f"Reconciled: copied description {name} replaced by an artifact pointer"
+    return [
+        answer,
+        name,
+        text,
+    ], f"Reconciled: spec-owned passage {name} retained — {text}"
+
+
 def answer_cause(ctx, answer, ref, text):
     """A fix's cause: established or unverified at a watch entry changed
     here, or a recurrence at a diagnostic-register row changed here."""
@@ -5504,7 +5910,7 @@ def validate(it, given, ctx, other_reasons):
     if kind in ("watched", "decided"):
         return answer_asked(ctx, kind, answer, ref)
     if kind == "described":
-        return [answer], "Reconciled: no description duplicated"
+        return answer_described(it, ctx, answer, ref, text)
     if kind == "inherit":
         state = it["state"]
         if answer == "reopen" and not it.get("reopenable"):
@@ -5806,6 +6212,8 @@ def report_structure(col, markers=True):
         )
     for f in getattr(col, "fyi", []):
         print(f"  {status('FYI')}: {f} — inside a mirrored import: upstream's to fix")
+    for n in structure_notes(col):
+        print(f"  {status('note')}: {n}")
     # A supporting spec without counts is the normal case (detail split off);
     # main holds the enumerations a dropped item would silently shrink.
     if col.main in col.specs and not col.specs[col.main].count_decls:
@@ -9234,6 +9642,20 @@ def convert_to_main(text, parent, tool_hint):
     the seeding session fills, and the tooling instruction naming the new
     main. -> (text, notes)."""
     parts = operating_parts(parent)
+    # The required core paragraphs (dl-seedcore): the parent's, else a slot the
+    # seeding session fills, so the graduate never starts failing check.
+    if "directive" in parent.elems:
+        parts.insert(1, parent.element("directive"))
+    else:
+        parts.insert(
+            1, '<p id="directive">Ethos: [ADAPT — the one stance governing every edit].</p>'
+        )
+    if "conventions" not in parent.elems:
+        parts.insert(
+            2,
+            '<p id="conventions">Conventions: [ADAPT — copy the seed&rsquo;s conventions '
+            "paragraph].</p>",
+        )
     notes = []
     status = (
         '<p id="status">Status: [ADAPT: forward design | live-system]. Locked: [ADAPT].\n'
@@ -9267,6 +9689,35 @@ def convert_to_main(text, parent, tool_hint):
                 "the file has no <h1>, <main> or <body> to place the operating parts after"
             )
         text = text[: m.end()] + block + "\n" + text[m.end() :]
+    # Graduation turns a supporting spec into an operating main, so supply any
+    # core seed interface the subject file did not already carry. Subject rows
+    # are never relabelled as parameters, open items or decisions merely to
+    # satisfy these addresses; the seeding session fills the new compartments.
+    core = []
+    for eid, shape, _, _ in SEED_CORE:
+        if shape != "heading" or re.search(
+            rf"\bid=[\"']{re.escape(eid)}[\"']", text, re.I
+        ):
+            continue
+        title = {
+            "params": "Key Parameters — single source of truth",
+            "open": "Open Items",
+            "log": "Decision Log",
+            "fence": "Out of Scope",
+            "record": "Record",
+        }[eid]
+        core.append(f'<h2 id="{eid}">{title}</h2>')
+        if eid == "fence":
+            core.append("<p>[ADAPT: non-goals and off-limits critiques]</p>")
+        elif eid == "record":
+            core.append("<p>Git is the record; no in-file history.</p>")
+    if core:
+        m = re.search(r"</main\s*>", text, re.I)
+        if not m:
+            raise ImportRefused(
+                "the graduated file has no </main> for its core sections"
+            )
+        text = text[: m.start()] + "\n".join(core) + "\n" + text[m.start() :]
     # The graduate runs the parent's rules and tool, so it carries the
     # parent's version line, replacing any attribution comment of its own (dl-versionrec).
     foot = footer_comment(parent.raw)
@@ -10330,9 +10781,12 @@ checklist once none is left. Each answer is recorded as a Reconciled: trailer.
                unverified --ref WATCH | recurrence --ref ROW (diagnostic register)
   watched      every commit but review: and fix:: watched --ref WATCH | none
   decided      every commit but review:: decided --ref ROW | none
-  described    every commit but review: that edits a spec passage: does any
-               only describe what the repository already holds (e.g. code)?
-               cut or point at it, then confirmed
+  described    each added or changed owned-spec passage (a deleted one is not
+               asked): cut a copy of what the repository owns, or pointed --ref
+               PASSAGE (existed at HEAD, now shorter, linking its existing
+               non-spec artifact) | retained --ref PASSAGE --reason (the
+               requirement, constraint, decision, exception or open question it
+               carries, recorded for review); acknowledgment is not enough
   import       an import row added: adopted --reason (the whole unit is the
                subject or component adopted); its revision or settings changed:
                updated
@@ -10345,7 +10799,9 @@ checklist once none is left. Each answer is recorded as a Reconciled: trailer.
                status line itself changed with no source moved: does each
                clause match its source, all shown? consistent --reason |
                rederived. Status-view-to-source relationships are checked
-               here, not as neighbor items (dl-viewcheck)
+               here, not as neighbor items (dl-viewcheck). Open totals and
+               locked-decision counts/references fail mechanically first;
+               top-risk and other interpretive prose remain semantic
   neighbor     each unchanged claim one hop from a changed one, the status
                line's own links excepted (derived): holds (else fix the
                file). On a dependent of a target this commit changed, holds is the
@@ -10361,6 +10817,16 @@ accounting questions to answer, the handoff commit and the start --resume
 command for a follow-up.""",
     "check": """\
 Validates structure: anchors, ids, counts, cell caps, row labels, markers.
+The operating main must carry the status, directive, conventions, log and
+fence ids; params and record are advised in a note. Any spec holding decision
+rows keeps them inside its id=log section, and a supporting one also carries
+log and fence; a spec without decision rows needs neither. Mirrored imports
+are upstream's. In main's status line, a stated Open count (a number before an
+item noun, or before "in" and a collection file; leading none/nothing is zero)
+must equal the unresolved open items, explicit CLOSED rows excluded; linked
+open items must be all of them; a clause stating no count is not counted.
+Locked's none or stated count must match the decision rows, split rows
+excluded, and every dl- row it cites must exist.
 An instance carrying lspec.py must carry the rest of the tool set beside it —
 lspec.css, serve.sh, serve.bat, .gitattributes, hooks/ and find's model; a
 missing one fails (the seed's tooling paragraph).
@@ -10407,7 +10873,10 @@ from one live-spec commit, rules, tool and stylesheet together: copy that commit
 lspec.py, lspec.css, serve.sh, serve.bat, .gitattributes, hooks/, models/ and util/ and install the hooks; bring every paragraph the instance took from the
 seed (status-line instruction, conventions, decisions, session, dependencies,
 tooling, open items, record) to that commit's seed text, keeping the
-instance's own [ADAPT] answers; set the footer line to that commit with the
+instance's own [ADAPT] answers; give main's directive, conventions, decision
+log and scope fence their ids (id=log and id=fence on the existing headings),
+and the same two to every supporting spec holding decision rows, each such
+spec's rows inside its log; set the footer line to that commit with the
 attribution copied as it stands there (github.com/claybford/live-spec @ COMMIT.
 NAME, YEAR. MIT.); commit under an ordinary type — never seed:, which discards
 the review history. A footer naming a commit whose seed text the instance does

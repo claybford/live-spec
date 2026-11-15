@@ -111,12 +111,19 @@ class Guards(unittest.TestCase):
 MAIN = """<html><body><main>
 <h1 id="top">Main</h1>
 <p id="status">Status: forward design. Locked: nothing. Open: nothing. Top risk: none.</p>
+<p id="directive">Ethos: keep the fixture minimal.</p>
+<p id="conventions">Conventions: read main whole.</p>
 <p>Four cornerstones and two principles; five regime differences, the five differences.</p>
 <h2 data-count="c=cornerstones p=principles">C</h2>
 <h3 id="c1">I</h3><h3 id="c2">II</h3><h3 id="c3">III</h3><h3 id="c4">IV</h3>
 <h4 id="p1">P1</h4><h4 id="p2">P2</h4>
 <ul id="regime-diffs" data-count="differences"><li>a</li><li>b</li><li>c</li><li>d</li><li>e</li></ul>
 <p id="claim">This design needs <a rel="depends-on" href="motor.html#power">motor power</a>.</p>
+<h2 id="params">Key Parameters</h2><p>No separate parameters.</p>
+<h2 id="open">Open Items</h2><p>None.</p>
+<h2 id="fence">Out of Scope</h2><p>Nothing.</p>
+<h2 id="record">Record</h2><p>Git.</p>
+<h2 id="log">Decision Log</h2>
 <table>
 <tr id="dl-split-motor"><td><code>dl-split-motor</code> <a href="motor.html">motor.html</a> holds the drive</td><td>keep in main</td><td>own clock.</td></tr>
 {extra}
@@ -131,9 +138,14 @@ MOTOR = """<html><body><main>
 </main></body></html>"""
 
 
-def run(main_extra="", motor_extra="", files=None):
+def run(main_extra="", motor_extra="", files=None, open_=None, locked=None):
     d = tempfile.mkdtemp()
-    Path(d, "main.html").write_text(MAIN.format(extra=main_extra))
+    main = MAIN.format(extra=main_extra)
+    if open_ is not None:
+        main = main.replace('Open: nothing.', 'Open: ' + open_)
+    if locked is not None:
+        main = main.replace('Locked: nothing.', 'Locked: ' + locked)
+    Path(d, "main.html").write_text(main)
     Path(d, "motor.html").write_text(MOTOR.format(extra=motor_extra))
     for name, text in (files or {}).items():
         Path(d, name).parent.mkdir(parents=True, exist_ok=True)
@@ -228,11 +240,13 @@ class T(unittest.TestCase):
         self.assertEqual(rc, 1); self.assertIn('opens with <code>dl-y</code>', out)
         rc, out = run(motor_extra='<table><tr id="watch-fan" data-watch-until="' + FUTURE + '"><td>fan</td><td>b</td><td>c</td></tr></table>')
         self.assertEqual(rc, 1); self.assertIn('[label] motor.html: watch-fan', out)
-        rc, out = run(main_extra='<tr id="dl-x"><td><code>dl-x</code> labeled</td><td>r</td><td>w</td></tr>')
+        rc, out = run(main_extra='<tr id="dl-x"><td><code>dl-x</code> labeled</td><td>r</td><td>w</td></tr>',
+                      locked='<a href="#dl-x">dl-x</a>.')
         self.assertEqual(rc, 0, out)
 
     def test_label_is_not_counted_against_the_cap(self):
-        rc, out = run(main_extra='<tr id="dl-x"><td><code>dl-x</code> ' + 'w ' * 40 + '</td><td>r</td><td>w</td></tr>')
+        rc, out = run(main_extra='<tr id="dl-x"><td><code>dl-x</code> ' + 'w ' * 40 + '</td><td>r</td><td>w</td></tr>',
+                      locked='<a href="#dl-x">dl-x</a>.')
         self.assertEqual(rc, 0, out)
         rc, out = run(main_extra='<tr id="dl-x"><td><code>dl-x</code> ' + 'w ' * 41 + '</td><td>r</td><td>w</td></tr>')
         self.assertIn('[cell] main.html: dl-x selection 41 words', out)
@@ -569,7 +583,8 @@ DEFAULT_ANSWERS = {
     "removed": lambda n: ["retired", "nobody", "re-proposes", "it", f"n{n}"],
     "watched": lambda n: ["none"],
     "decided": lambda n: ["none"],
-    "described": lambda n: ["confirmed"],
+    "described": lambda n: ["retained", "PASSAGE", "fixture", "passage", "holds", "a", "design",
+                            "requirement", "no", "code", "owns", f"n{n}"],
     "derived": lambda n: ["rederived"],
     "reseed": lambda n: ["reseed", "fixture", "re-instantiates", "it", f"n{n}"],
     "confirm": lambda n: ["confirmed", "fixture", "checked", "it", f"n{n}"],
@@ -622,6 +637,10 @@ def reply_argv(d, shown, reply):
     """tick_argv for REPLY, plus the --ref a read probe in SHOWN (the --next
     output) asks for, when the reply carries none."""
     argv = tick_argv(reply)
+    if "PASSAGE" in argv:
+        passage = re.search(r"\[described\] how is (\S+) disposed?", shown)
+        assert passage, shown
+        argv = [passage.group(1) if part == "PASSAGE" else part for part in argv]
     probe = re.search(r"probe: the id'd element that directly follows #(\S+)", shown)
     if probe and "--ref" not in argv and re.search(r"\[read\]", shown):
         path = re.search(r"read (\S+) whole", shown).group(1)
@@ -1908,7 +1927,7 @@ class L(unittest.TestCase):
         d = repo(); rc, out = cli(d, "start")
         self.assertEqual(rc, 0, out)
         self.assertNotIn('id="power"', out)                    # the agent reads the specs
-        self.assertIn("main.html (main)\n    15 lines, 50 words", out)
+        self.assertIn("main.html (main)\n    22 lines, 75 words", out)
         self.assertIn("motor.html\n    5 lines; split from main.html (dl-split-motor)\n    read it whole", out)
         self.assertLess(len(out.splitlines()), 25, out)        # short enough never to truncate
 
@@ -1995,7 +2014,8 @@ class RevisionRegressions(unittest.TestCase):
                     cells[index] = 'word ' * size
                     cells[0] = '<code>dl-test</code> ' + cells[0]
                     extra = '<tr id="dl-test">' + ''.join(f'<td>{v}</td>' for v in cells) + '</tr>'
-                    Path(d, 'main.html').write_text(MAIN.format(extra=extra), encoding='utf-8')
+                    raw = MAIN.format(extra=extra).replace('Locked: nothing.', 'Locked: <a href="#dl-test">dl-test</a>.')
+                    Path(d, 'main.html').write_text(raw, encoding='utf-8')
                     rc, out = cli(d, 'check')
                     self.assertEqual(rc, int(size > 40), out)
                     if size > 40:
@@ -2165,9 +2185,15 @@ class RevisionRegressions(unittest.TestCase):
 
     def instance(self):
         seed = self.resolve_markers(self.seed())
+        seed = seed.replace('Locked: […].\n  Open: […]. Top risk: […].',
+                            'Locked: <a href="#dl-cooling">dl-cooling</a>.\n  Open: nothing. Top risk: none.')
+        # the decision row goes in the seed's own decision log (dl-seedcore)
+        log = '<th>Rejected / Replaced</th><th>Reason</th></tr>'
+        assert seed.count(log) == 1, 'seed decision-log header moved'
+        seed = seed.replace(log, log + '\n<tr id="dl-cooling"><td><code>dl-cooling</code> Liquid cooling</td>'
+                            '<td>Air cooling</td><td>Meets the thermal requirement.</td></tr>')
         return seed.replace('</main>', '''<section id="rating"><h3>Rating</h3><p>120 kW</p></section>
-<p id="claim">Cooling assumes <a rel="depends-on" href="#rating">the rating</a>.</p>
-<table><tr id="dl-cooling"><td><code>dl-cooling</code> Liquid cooling</td><td>Air cooling</td><td>Meets the thermal requirement.</td></tr></table></main>''')
+<p id="claim">Cooling assumes <a rel="depends-on" href="#rating">the rating</a>.</p></main>''')
 
     def gate(self, d, subject):
         """The review gate inside reconcile: 1 when it holds the commit."""
@@ -2752,6 +2778,7 @@ class HookIntegration(unittest.TestCase):
         edit(d, 'motor.html', '120 kW', '105 kW')
         edit(d, 'main.html', '</table>', '<tr id="dl-derate"><td><code>dl-derate</code> Derate to 105 kW</td>'
              '<td>Keep 120 kW</td><td>The bench run overheated.</td></tr></table>')
+        edit(d, 'main.html', 'Locked: nothing.', 'Locked: <a href="#dl-derate">dl-derate</a>.')
         sh('git', 'add', '-A', cwd=d)
         ensure_request(d)
         cli(d, 'reconcile', '--subject', 'fix: derate the motor')
@@ -2763,6 +2790,8 @@ class HookIntegration(unittest.TestCase):
         edit(d, 'motor.html', '</main>', '<table><tr id="watch-heat"><td><code>watch-heat</code> Motor overheated on the bench '
              'at 120 kW</td><td>2026-10-04</td><td>Derated to 105 kW; closes after ten bench runs '
              'under 80 C</td></tr></table></main>')
+        edit(d, 'main.html', 'Open: nothing.',
+             'Open: one item (<a href="motor.html#watch-heat">watch-heat</a>).')
         sh('git', 'add', '-A', cwd=d)
         answer_all(d, {'cause': ['established', 'watch-heat', 'thermocouple log shows it']})
         r = self.gcommit(d, 'fix: derate the motor', settle_=False)
@@ -3080,6 +3109,7 @@ class HookIntegration(unittest.TestCase):
         edit(d, 'main.html', '</table>\n</main></body></html>',
              '<tr id="dl-req"><td><code>dl-req</code> Bend it</td><td>Keep rigid</td><td>New evidence.</td></tr>'
              '</table>\n</main></body></html>')
+        edit(d, 'main.html', 'Locked: nothing.', 'Locked: <a href="#dl-req">dl-req</a>.')
         sh('git', 'add', 'main.html', cwd=d)
         ensure_request(d)
         cli(d, 'reconcile', '--subject', 'docs: bend the rule')
@@ -3173,6 +3203,22 @@ class CommitTypes(unittest.TestCase):
         # a supporting spec declares nothing and needs no status line
         rc, out = run(main_extra=decl, motor_extra='<p>no status here</p>'); self.assertEqual(rc, 0, out)
 
+    def test_main_cannot_lose_a_required_section_anchor(self):
+        d = repo()
+        edit(d, 'main.html', '<h2 id="log">Decision Log</h2>', '<h2>Decision Log</h2>')
+        rc, out = cli(d, 'check')
+        self.assertEqual(rc, 1)
+        self.assertIn('[seed-shape] main.html', out)
+        self.assertIn('id=log', out)
+        self.assertIn('Decision Log section', out)
+        edit(d, 'main.html', '<h2>Decision Log</h2>', '<h2 id="log">Decision Log</h2>')
+        self.assertEqual(cli(d, 'check')[0], 0)
+
+    def test_supporting_spec_does_not_inherit_main_seed_shape(self):
+        rc, out = run(motor_extra='<p id="custom">Only subject content.</p>')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('motor.html: main lacks', out)
+
     def test_declaration_validation(self):
         ok = '</table><p>' + DECL.format('docs fix seed audit review') + '</p><table>'
         rc, out = run(main_extra=ok); self.assertEqual(rc, 0, out)
@@ -3254,7 +3300,8 @@ LOCKED = '</table><p id="req" data-sealed>The pair rule holds.</p><table>'
 
 def lrepo():
     d = tempfile.mkdtemp()
-    Path(d, 'main.html').write_text(MAIN.format(extra=LOCKED))
+    Path(d, 'main.html').write_text(MAIN.format(extra=LOCKED).replace(
+        'Locked: nothing.', 'Locked: the pair rule (<a href="#req">req</a>).'))
     Path(d, 'motor.html').write_text(MOTOR.format(extra=''))
     sh('git', 'init', '-q', cwd=d)
     sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A', cwd=d)
@@ -3323,7 +3370,8 @@ class GateStages(unittest.TestCase):
             self.assertIn('decision row main.html#dl-new (added)', it['excerpt'])
             self.assertIn('bootloader main.html#status: Status: forward design.', it['excerpt'])
             self.assertNotIn('cited', it)
-            edit(d, 'main.html', 'Locked: nothing.', 'Locked: <a href="#dl-new">dl-new</a>.')
+            edit(d, 'main.html', 'Locked: the pair rule (<a href="#req">req</a>).',
+             'Locked: the pair rule (<a href="#req">req</a>) and <a href="#dl-new">dl-new</a>.')
             sh('git', 'add', '-A', cwd=d)
             it = lspec.derived_item(self.ctx(d), head(d))
             self.assertEqual(it['cited'], ['main.html#dl-new'])          # unaffected is refused
@@ -3433,7 +3481,8 @@ class SealGate(unittest.TestCase):
 
     def test_unborn_head_has_no_prior_seal(self):
         d = tempfile.mkdtemp()
-        Path(d, 'main.html').write_text(MAIN.format(extra=LOCKED))
+        Path(d, 'main.html').write_text(MAIN.format(extra=LOCKED).replace(
+        'Locked: nothing.', 'Locked: the pair rule (<a href="#req">req</a>).'))
         Path(d, 'motor.html').write_text(MOTOR.format(extra=''))
         sh('git', 'init', '-q', cwd=d)
         _, sealed, items = self.sealed(d)
@@ -3749,6 +3798,7 @@ UP_MAIN = """<!DOCTYPE html><html><body><main>
 <h1 id="top">Electrical</h1>
 <p id="status">Status: live-system. Locked: the bus (<a href="#dl-bus">dl-bus</a>). Open: none. Top risk: none.</p>
 <p id="conventions">Conventions: read main whole.</p>
+<p id="directive">Ethos: keep the fixture safe.</p>
 <p>Session: commit types <code data-commit-types>docs fix seed audit review</code>.</p>
 <p>Tooling: begin with <code>python3 lspec.py start electrical.html</code>; the tool is <a href="lspec.py">here</a>.</p>
 <h2 id="params">Key Parameters</h2>
@@ -3765,6 +3815,8 @@ UP_MAIN = """<!DOCTYPE html><html><body><main>
 <table><tr><th>I</th><th>G</th><th>R</th></tr>
 <tr id="watch-fuse" data-watch-until="2020-01-01"><td><code>watch-fuse</code> 2019-10-01 a fuse blew</td><td>the bus</td><td>no recurrence by the date</td></tr>
 </table>
+<h2 id="fence">Out of Scope</h2><p>None.</p>
+<h2 id="record">Record</h2><p>Git.</p>
 </main></body></html>
 <!-- github.com/claybford/live-spec @ 0123456. Clayton Ford, 2026. MIT. -->"""
 UP_BATTERY = """<!DOCTYPE html><html><body><main><h1 id="top">Battery</h1>
@@ -3773,11 +3825,16 @@ UP_BATTERY = """<!DOCTYPE html><html><body><main><h1 id="top">Battery</h1>
 DOWN_MAIN = """<!DOCTYPE html><html><body><main>
 <h1 id="top">Camper</h1>
 <p id="status">Status: forward design. Locked: nothing. Open: nothing. Top risk: none.</p>
+<p id="directive">Ethos: keep the fixture minimal.</p>
+<p id="conventions">Conventions: read main whole.</p>
 <p>Session: commit types <code data-commit-types>docs fix seed audit review</code>.</p>
 <h2 id="params">Key Parameters</h2>
 <table><tr><th>P</th><th>V</th><th>S</th></tr>{params}</table>
 <h2 id="log">Decision Log</h2>
 <table><tr><th>S</th><th>R</th><th>W</th></tr></table>
+<h2 id="open">Open Items</h2><p>None.</p>
+<h2 id="fence">Out of Scope</h2><p>None.</p>
+<h2 id="record">Record</h2><p>Git.</p>
 </main></body></html>
 <!-- github.com/claybford/live-spec @ 0123456. Clayton Ford, 2026. MIT. -->"""
 
@@ -3911,6 +3968,14 @@ class Imports(unittest.TestCase):
                       "--adopting", "x", "--reason", "y")
         self.assertEqual(rc, 2); self.assertIn("nope.html is not a file", out)
 
+    def test_imported_main_does_not_inherit_the_importers_core_schema(self):
+        u, d = upstream(), importer()
+        edit(u, "electrical.html", '<h2 id="log">Decision Log</h2>', '<h2>Decision Log</h2>')
+        do_import(d, u)
+        rc, out = cli(d, "check")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('[seed-shape] imports/electrical', out)
+
     def test_gate_asks_adoption_and_refuses_local_edits(self):
         """The import commit's gate asks adopted (not updated) and records the
         trailer; afterwards a hand edit, a deletion or a typed revision in
@@ -3921,12 +3986,12 @@ class Imports(unittest.TestCase):
         self.assertIn("import 1", out)
         self.assertIn("0 to fix", out)
         rc, out = cli(d, "reconcile", "--next")
-        for _ in range(8):                               # walk to the import item
+        for n in range(30):                              # walk to the import item
             if "[import]" in out:
                 break
             tok = re.search(r"token: (\w+)", out).group(1)
             kind = re.search(r"ITEM \d+ of \d+ \[(\w+)\]", out).group(1)
-            cli(d, "reconcile", "--tick", tok, *reply_argv(d, out, DEFAULT_ANSWERS[kind](0)))
+            cli(d, "reconcile", "--tick", tok, *reply_argv(d, out, DEFAULT_ANSWERS[kind](n)))
             rc, out = cli(d, "reconcile", "--next")
         self.assertIn("adopted: imports/electrical", out)
         self.assertIn("mirrored, pinned", out)
@@ -4038,6 +4103,10 @@ class Imports(unittest.TestCase):
         """A melded import committed, with one local edit to battery.html on top."""
         u, d = upstream(), importer()
         do_import(d, u, "melded", "pinned")
+        edit(d, "main.html", "Locked: nothing.",
+             'Locked: <a href="imports/electrical/electrical.html#dl-bus">dl-bus</a>.')
+        edit(d, "main.html", "Open: nothing.",
+             'Open: one item (<a href="imports/electrical/electrical.html#watch-fuse">watch-fuse</a>).')
         edit(d, "imports/electrical/sizing.html", "sizing, no split row", "sizing")   # fix the orphan: our file now
         edit(d, "imports/electrical/battery.html", 'see <a href="sizing.html">sizing</a>', "see nothing")
         edit(d, "imports/electrical/electrical.html", "[ADAPT: per install]", "40 cm")   # fill the slot in place
@@ -4126,6 +4195,10 @@ class Imports(unittest.TestCase):
         edit(d, "imports/electrical/sizing.html", "sizing, no split row", "sizing")
         edit(d, "imports/electrical/battery.html", 'see <a href="sizing.html">sizing</a>', "see nothing")
         main = Path(d, "main.html").read_text().replace(ANSWER_ROW, '<tr id="kp-reach"><td>Reach</td><td>60 cm, in the slot</td><td>confirmed(tape)</td></tr>')
+        main = main.replace('Locked: nothing.',
+                            'Locked: <a href="imports/electrical/electrical.html#dl-bus">dl-bus</a>.')
+        main = main.replace('Open: nothing.',
+                            'Open: one item (<a href="imports/electrical/electrical.html#watch-fuse">watch-fuse</a>).')
         Path(d, "main.html").write_text(main)
         sh("git", "add", "-A", cwd=d)
         out = reconcile_out(d, "docs: electrical melded")
@@ -4210,6 +4283,11 @@ class ReviewFixes(unittest.TestCase):
         rc, out = cli(d, "check", "--staged")
         self.assertIn("kp-reach has no disposition", out)
         edit(d, "main.html", "</table>\n<h2 id=\"log\">", ANSWER_ROW + "</table>\n<h2 id=\"log\">")
+        edit(d, 'main.html', 'Locked: <a href="imports/electrical/electrical.html#dl-bus">dl-bus</a>.',
+             'Locked: nothing.')
+        edit(d, 'main.html',
+             'Open: one item (<a href="imports/electrical/electrical.html#watch-fuse">watch-fuse</a>).',
+             'Open: nothing.')
         sh("git", "add", "-A", cwd=d)
         out = reconcile_out(d, "docs: electrical mirrored")
         self.assertNotIn("[mirror]", out); self.assertIn("0 to fix", out)
@@ -4309,9 +4387,9 @@ class ReviewFixes(unittest.TestCase):
 
     def test_A6_copy_asks_ruled_out_and_fence_items_and_limits_reopen(self):
         u = upstream()
-        edit(u, "electrical.html", "</main>",
+        edit(u, "electrical.html", '<h2 id="fence">Out of Scope</h2><p>None.</p>',
              '<h2 id="ruled-out">Ruled out</h2><table><tr id="ro-ground"><td>Ground loop</td><td>scoped</td></tr></table>\n'
-             '<h2 id="fence">Out of Scope</h2><ul><li>Solar charging.</li><li>Shore power.</li></ul>\n</main>')
+             '<h2 id="fence">Out of Scope</h2><ul><li>Solar charging.</li><li>Shore power.</li></ul>')
         commit(u, "docs: registers")
         n = os.path.join(os.path.dirname(u), "copy6-" + os.path.basename(u))
         cwd = os.getcwd(); os.chdir(u)
@@ -4495,6 +4573,8 @@ class Slots(unittest.TestCase):
         main = main.replace(ANSWER_ROW.replace('id="kp-reach"', 'id="kp-reach2"'), "").replace(ANSWER_ROW, "")
         Path(d, "main.html").write_text(main.replace("</main>", '<table><tr id="open-reach"><td><code>open-reach</code> reach unknown, '
              '<a href="imports/electrical/electrical.html#kp-reach">the slot</a></td><td>the shelves</td><td>a tape measure</td></tr></table></main>'))
+        edit(d, 'main.html', 'Open: nothing.',
+             'Open: one item (<a href="#open-reach">open-reach</a>).')
         rc, out = cli(d, "check")
         self.assertEqual(rc, 0, out)
         rc, out = cli(d, "start")
@@ -4561,6 +4641,7 @@ class Graduation(unittest.TestCase):
         # the seeding session: fill the slots, drop the links back to the parent, seed
         text = re.sub(r"Status: \[ADAPT: forward design \| live-system\]\. Locked: \[ADAPT\]\.", "Status: live-system. Locked: nothing.", text)
         text = text.replace("Open: [ADAPT]. Top risk: [ADAPT].", "Open: nothing. Top risk: none.")
+        text = text.replace("[ADAPT: non-goals and off-limits critiques]", "None yet.")
         text = text.replace('<a href="electrical.html#kp-bus">the bus</a>', "the bus").replace('; see <a href="sizing.html">sizing</a>', "")
         Path(b, "battery.html").write_text(text)
         sh("git", "add", "-A", cwd=b)
@@ -4704,8 +4785,8 @@ class CopyMain(unittest.TestCase):
         self.assertEqual(lspec.model_problems(os.path.join(n, lspec.MODEL_DIR)), [])   # the model travels, intact
         # the seeding session: status, slot, the watch; keep dl-bus, delete dl-split-battery? no — keep it,
         # modify the watch's wording, reopen nothing, delete nothing
-        text = re.sub(r"Status: \[ADAPT: forward design \| live-system\]\. Locked: \[ADAPT\]\.", "Status: forward design. Locked: nothing.", text)
-        text = text.replace("Open: [ADAPT]. Top risk: [ADAPT].", "Open: the reach. Top risk: none.")
+        text = re.sub(r"Status: \[ADAPT: forward design \| live-system\]\. Locked: \[ADAPT\]\.", 'Status: forward design. Locked: <a href="#dl-bus">dl-bus</a>.', text)
+        text = text.replace("Open: [ADAPT]. Top risk: [ADAPT].", 'Open: one item (<a href="#watch-fuse">watch-fuse</a>). Top risk: none.')
         text = text.replace("[ADAPT: per install]", "50 cm").replace('data-watch-until="2020-01-01"', f'data-watch-until="{FUTURE}"')
         text = text.replace("a fuse blew", "a fuse blew on the donor build")
         # the provisional token must link what closes it: point it at the watch row
@@ -4721,8 +4802,8 @@ class CopyMain(unittest.TestCase):
             self.assertNotIn("HOOKS", out)
             rc, out = lspec_cli("--main", "electrical.html", "reconcile", "--subject", "seed: the 4runner electrics",
                                 "--body", f"copied from {u} @ {sha}; dependencies none; seals none stand")
-            self.assertIn("inherit 3", out)
-            for _ in range(40):                                   # the seeding session answers each item
+            self.assertIn("inherit 5", out)
+            for item_no in range(40):                             # the seeding session answers each item
                 rc, out = lspec_cli("--main", "electrical.html", "reconcile", "--next")
                 tok = re.search(r"token: (\w+)", out)
                 if not tok:
@@ -4733,7 +4814,7 @@ class CopyMain(unittest.TestCase):
                     self.assertIn("keep is for an item left as copied; this one is changed", out2)
                     reply = ["modify", "the", "donor", "build", "is", "this", "project's", "own", "history"]
                 else:
-                    reply = DEFAULT_ANSWERS[kind](0)
+                    reply = DEFAULT_ANSWERS[kind](item_no)
                 rc, out2 = lspec_cli("--main", "electrical.html", "reconcile", "--tick", tok.group(1), *reply_argv(n, out, reply))
                 self.assertIn("answered [", out2, out2)
             rc, out = lspec_cli("--main", "electrical.html", "reconcile"); self.assertEqual(rc, 0, out)
@@ -4799,7 +4880,7 @@ class DerivedView(unittest.TestCase):
         decision_row(d, 'dl-x'); sh('git', 'add', '-A', cwd=d)
         rc, out = settle(d, 'docs: decide')
         self.assertEqual(rc, 0, out)
-        edit(d, 'main.html', 'Open: none.', 'Open: one.'); sh('git', 'add', '-A', cwd=d)
+        edit(d, 'main.html', 'Open: none.', 'Open: zero items.'); sh('git', 'add', '-A', cwd=d)
         rc, out = cli(d, 'reconcile')
         self.assertEqual(rc, 1); self.assertIn('derived 1', out)      # reopened by the status edit
         answer_all(d); self.assertEqual(cli(d, 'reconcile')[0], 0)
@@ -4896,6 +4977,183 @@ class DerivedView(unittest.TestCase):
         decision_row(d, 'dl-x'); sh('git', 'add', '-A', cwd=d)
         self.assertIn('derived', [i['kind'] for i in evaluate_in(d, 'docs: decide')[1]])
         self.assertNotIn('derived', [i['kind'] for i in evaluate_in(d, 'review: main.html#claim')[1]])
+
+
+class MechanicalStatus(unittest.TestCase):
+    """The computable parts of P14's derived view fail mechanically; the
+    remaining prose still goes through the semantic derived item."""
+
+    def test_open_total_comes_from_unresolved_rows_and_exactly_tracks_changes(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, 'motor.html', '</main>',
+             '<table><tr id="watch-fan"><td><code>watch-fan</code> fan</td><td>g</td><td>measure</td></tr>'
+             '<tr id="watch-old"><td><code>watch-old</code> old</td><td>g</td>'
+             '<td>CLOSED <strong>CLOSED</strong> 2026-01-01</td></tr></table></main>')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('Open says 0; derived 1 unresolved item(s)', out)
+        self.assertIn('motor.html#watch-fan', out)
+        self.assertNotIn('derived expectation is 2', out)
+        edit(d, 'main.html', 'Open: nothing.',
+             'Open: one item (<a href="motor.html#watch-fan">watch-fan</a>).')
+        sh('git', 'add', '-A', cwd=d)
+        self.assertEqual(cli(d, 'check', '--staged')[0], 0)
+        edit(d, 'motor.html', '<td>measure</td></tr><tr id="watch-old">',
+             '<td><strong>CLOSED</strong> 2026-11-12: measured</td></tr><tr id="watch-old">')
+        edit(d, 'main.html', 'Open: one item (<a href="motor.html#watch-fan">watch-fan</a>).',
+             'Open: nothing.')
+        sh('git', 'add', '-A', cwd=d)
+        self.assertEqual(cli(d, 'check', '--staged')[0], 0)
+
+    def test_open_source_set_cannot_drop_an_unresolved_row(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, 'motor.html', '</main>',
+             '<table><tr id="watch-a"><td><code>watch-a</code> a</td><td>g</td><td>fix</td></tr>'
+             '<tr id="watch-b"><td><code>watch-b</code> b</td><td>g</td><td>fix</td></tr></table></main>')
+        edit(d, 'main.html', 'Open: nothing.',
+             'Open: two items (<a href="motor.html#watch-a">watch-a</a>).')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('Open sources disagree', out)
+        self.assertIn('missing: motor.html#watch-b', out)
+
+    def test_locked_counts_and_references_use_actual_decision_log_rows(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        decision_row(d, 'dl-x')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('Locked says none; derived 1 locked decision row(s), split rows excluded', out)
+        edit(d, 'main.html', 'Locked: nothing.',
+             'Locked: two decisions (<a href="#dl-x">dl-x</a> and the motor split).')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)                                      # a split row is no lock
+        self.assertIn('Locked says 2 decision(s); derived 1', out)
+        edit(d, 'main.html', 'two decisions (<a href="#dl-x">dl-x</a> and the motor split)',
+             'one decision (<a href="#dl-x">dl-x</a>; the <a href="#dl-split-motor">motor split</a>)')
+        sh('git', 'add', '-A', cwd=d)
+        self.assertEqual(cli(d, 'check', '--staged')[0], 0)          # a split row may be cited
+        edit(d, 'main.html', '<h2 id="log">Decision Log</h2>',
+             '<table><tr id="dl-outside"><td><code>dl-outside</code> x</td><td>r</td><td>w</td></tr></table>'
+             '<h2 id="log">Decision Log</h2>')
+        edit(d, 'main.html', 'the <a href="#dl-split-motor">motor split</a>',
+             '<a href="#dl-outside">dl-outside</a>')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('outside the id=log section: dl-outside', out)
+        self.assertIn('cites main.html#dl-outside, which is not a current decision row', out)
+
+    def test_split_rows_count_the_same_way_for_none_and_a_stated_count(self):
+        self.assertEqual(run()[0], 0)                                # only dl-split-motor: nothing
+        rc, out = run(locked='one decision.')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('Locked says 1 decision(s); derived 0', out)
+
+    def test_a_date_is_never_an_open_count(self):
+        rc, out = run(open_='none; next review Nov 12.')
+        self.assertEqual(rc, 0, out)
+        rc, out = run(open_='one item, due 2026.', motor_extra=self.WATCH)
+        self.assertEqual(rc, 0, out)
+        # the date equals the true total, yet the stated count is zero: refused
+        rc, out = run(open_='nothing; due Nov 1.', motor_extra=self.WATCH)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('Open says 0; derived 1', out)
+
+    def test_an_open_clause_stating_no_count_is_not_counted(self):
+        rc, out = run(open_='the reach measurement.')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('derived-open', out)
+
+    def test_per_source_counts_are_summed(self):
+        rc, out = run(open_='none in <a href="main.html">main</a>, one in '
+                            '<a href="motor.html">the motor spec</a> (<a href="motor.html#watch-fan">watch-fan</a>).',
+                      motor_extra=self.WATCH)
+        self.assertEqual(rc, 0, out)
+        rc, out = run(open_='none in main.html, two in motor.html.', motor_extra=self.WATCH)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('Open says 2; derived 1', out)
+
+    def test_only_mains_status_line_is_derived(self):
+        motor = self.WATCH + '<p id="status">Status: x. Locked: nothing. Open: nothing. Top risk: none.</p>'
+        rc, out = run(open_='one item (<a href="motor.html#watch-fan">watch-fan</a>).', motor_extra=motor)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('motor.html#status', out)
+
+    WATCH = '<table><tr id="watch-fan"><td><code>watch-fan</code> fan</td><td>g</td><td>measure</td></tr></table>'
+
+    def test_top_risk_interpretation_is_not_a_generated_template(self):
+        rc, out = run(main_extra='</table><p id="risk-note">A nuanced risk.</p><table>')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('derived-risk', out)
+
+
+class CoreParts(unittest.TestCase):
+    """dl-seedcore: what main must carry, what is advised, and the decision
+    log and fence any spec holding decision rows keeps."""
+
+    ROWS = '<table><tr id="dl-fan"><td><code>dl-fan</code> a fan</td><td>none</td><td>heat</td></tr></table>'
+
+    def test_main_requires_the_parts_the_gate_and_method_depend_on(self):
+        for eid, old, new in (('directive', '<p id="directive">', '<p>'),
+                              ('conventions', '<p id="conventions">', '<p>'),
+                              ('fence', '<h2 id="fence">', '<h2>'),
+                              ('log', '<h2 id="log">', '<h2>')):
+            d = repo()
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+            edit(d, 'main.html', old, new)
+            rc, out = cli(d, 'check')
+            self.assertEqual(rc, 1, eid)
+            self.assertIn(f'main lacks id={eid}', out)
+
+    def test_params_record_and_open_are_not_required(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        for old in ('<h2 id="params">Key Parameters</h2><p>No separate parameters.</p>',
+                    '<h2 id="record">Record</h2><p>Git.</p>',
+                    '<h2 id="open">Open Items</h2><p>None.</p>'):
+            edit(d, 'main.html', old, '')
+        rc, out = cli(d, 'check')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('no id=params', out)                           # advised, as a note
+        self.assertIn('no id=record', out)
+        self.assertNotIn('id=open', out)
+        self.assertLess(out.index('PASS'), out.index('no id=params'))
+
+    def test_supporting_spec_with_decisions_keeps_a_log_and_fence(self):
+        rc, out = run(motor_extra=self.ROWS)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('motor.html: holds decision rows but no id=log', out)
+        self.assertIn('motor.html: holds decision rows but no id=fence', out)
+        rc, out = run(motor_extra='<h4 id="log">Locked selections</h4>' + self.ROWS
+                      + '<h4 id="fence">Out of scope</h4><p>Cooling.</p>',
+                      locked='<a href="motor.html#dl-fan">dl-fan</a>.')
+        self.assertEqual(rc, 0, out)
+        rc, out = run(motor_extra=self.ROWS + '<h4 id="log">Locked selections</h4>'
+                      '<h4 id="fence">Out of scope</h4><p>Cooling.</p>',
+                      locked='<a href="motor.html#dl-fan">dl-fan</a>.')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('outside the id=log section: dl-fan', out)
+
+    def test_supporting_spec_without_decisions_needs_neither(self):
+        rc, out = run(motor_extra='<p id="custom">Only explanation.</p>')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('seed-shape', out)
+
+    def test_graduation_supplies_missing_required_paragraphs(self):
+        parent = lspec.Spec('main.html', MAIN.format(extra='').replace(
+            '<p id="directive">Ethos: keep the fixture minimal.</p>', ''))
+        text, _ = lspec.convert_to_main(MOTOR.format(extra=''), parent, 'motor.html')
+        self.assertIn('<p id="directive">Ethos: [ADAPT', text)
+        self.assertIn('<p id="conventions">Conventions: read main whole.</p>', text)
+        for eid in ('log', 'fence'):
+            self.assertIn(f'id="{eid}"', text)
 
 
 # ------------------------------------------------ consolidated view check (dl-viewcheck)
@@ -5788,6 +6046,8 @@ class ChangeFeedback(unittest.TestCase):
     def test_file_rename_does_not_report_removed_decisions(self):
         d = self.fixture()
         self.add_decision(d)
+        edit(d, 'main.html', 'Locked: nothing.', 'Locked: <a href="#dl-old">dl-old</a>.')
+        commit(d, 'docs: cite the lock')
         rc, out = cli(d, 'mv', 'main.html', 'renamed.html')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.removed_items(d, 'renamed.html'), [])
@@ -6289,7 +6549,7 @@ class Checklist(unittest.TestCase):
         self.assertIn('6 answered,', cli(d, 'reconcile')[1])
         edit(d, 'main.html', 'Main', 'Main heading'); sh('git', 'add', '-A', cwd=d)
         out = cli(d, 'reconcile')[1]
-        self.assertIn('5 answered, 1 to answer,', out)   # unrelated answers kept;
+        self.assertIn('6 answered, 1 to answer,', out)   # unrelated answers kept;
         self.assertIn('judgment items open: described 1', out)   # an edited passage is asked again
         answer_all(d)
         edit(d, 'motor.html', '105 kW', '100 kW'); sh('git', 'add', '-A', cwd=d)
@@ -6562,7 +6822,8 @@ class Checklist(unittest.TestCase):
         rc, out = run(motor_extra='<p id="watch-x" data-watch-until="' + FUTURE + '">x</p>')
         self.assertEqual(rc, 1); self.assertIn('it belongs on a watch entry', out)
         rc, out = run(motor_extra='<table><tr id="watch-fan" data-watch-until="' + FUTURE + '">'
-                                  '<td><code>watch-fan</code> a</td><td>b</td><td>c</td></tr></table>')
+                                  '<td><code>watch-fan</code> a</td><td>b</td><td>c</td></tr></table>',
+                      open_='one item (<a href="motor.html#watch-fan">watch-fan</a>).')
         self.assertEqual(rc, 0, out)
         d = self.fixture()
         edit(d, 'motor.html', '</main>', '<table><tr id="watch-a" data-watch-until="' + FUTURE + '">'
@@ -6652,7 +6913,7 @@ class Checklist(unittest.TestCase):
         self.assertEqual(kinds.index('described'), kinds.index('decided') + 1)
         it = next(i for i in items if i['kind'] == 'described')
         self.assertNotIn('105 kW', it['excerpt'])
-        self.assertIn('e.g. in code', it['question'])
+        self.assertIn('A reworded copy remains a copy', it['question'])
         kinds = [it['kind'] for it in self.items(d, 'review: main.html#claim')]
         self.assertNotIn('described', kinds)
 
@@ -6662,7 +6923,7 @@ class Checklist(unittest.TestCase):
         kinds = [it['kind'] for it in self.items(d, 'docs: add notes')]
         self.assertNotIn('described', kinds)
 
-    def test_described_takes_confirmed_only(self):
+    def test_described_requires_a_bound_disposition(self):
         d = self.fixture()
         edit(d, 'motor.html', '120 kW', '105 kW')
         items = self.items(d, 'docs: derate')
@@ -6671,11 +6932,74 @@ class Checklist(unittest.TestCase):
         cwd = os.getcwd(); os.chdir(d)
         try:
             V = lambda *words: lspec.validate(it, given(list(words)), ctx, set())
-            self.assertEqual(V('confirmed')[1], 'Reconciled: no description duplicated')
             with self.assertRaisesRegex(ValueError, 'not a legal answer'):
-                V('none')
-            with self.assertRaisesRegex(ValueError, 'takes no --reason'):
-                V('confirmed', 'it', 'is', 'fine')
+                V('confirmed')                                 # acknowledgment is no disposition
+            self.assertNotIn('removed', lspec.ANSWERS['described'])   # a cut passage is never asked
+            with self.assertRaisesRegex(ValueError, 'needs --reason'):
+                V('retained', 'motor.html#power')
+            reason = ('the', 'drive', 'rating', 'is', 'a', 'requirement', 'no', 'code', 'owns')
+            answer, trailer = V('retained', 'motor.html#power', *reason)
+            self.assertEqual(answer, ['retained', 'motor.html#power', ' '.join(reason)])
+            self.assertIn('spec-owned passage motor.html#power retained', trailer)
+            self.assertIn(' '.join(reason), trailer)            # the reason is recorded for review
+            with self.assertRaisesRegex(ValueError, 'does not name the passage'):
+                V('retained', 'main.html#claim', *reason)
+        finally:
+            os.chdir(cwd)
+
+    def test_described_is_not_asked_of_a_deleted_passage(self):
+        """A passage the commit deletes cannot remain a copy: cutting it is the
+        disposition, so no item is raised for it."""
+        d = self.fixture()
+        edit(d, 'motor.html', '<p id="power">120 kW, see <a href="main.html#claim">main</a>.</p>', '')
+        names = [i['title'] for i in self.items(d, 'docs: remove copied rating') if i['kind'] == 'described']
+        self.assertFalse(any('motor.html#power' in n for n in names), names)
+
+    def test_described_pointer_is_reduced_and_targets_an_existing_artifact(self):
+        d = self.fixture()
+        edit(d, 'motor.html', '<p id="power">120 kW, see <a href="main.html#claim">main</a>.</p>',
+             '<p id="power">The parser computes drive power as 120 kW and compares it with the requested limit.</p>')
+        commit(d, 'docs: describe the parser')
+        edit(d, 'motor.html',
+             'The parser computes drive power as 120 kW and compares it with the requested limit.',
+             'Drive power is owned by <a href="motor.py">motor.py</a>.')
+        Path(d, 'motor.py').write_text('POWER_KW = 120\n')
+        items = self.items(d, 'docs: point at the parser')
+        ctx = evaluate_in(d, 'docs: point at the parser')[0]
+        it = next(i for i in items if i['kind'] == 'described')
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            answer = given(['pointed', 'motor.html#power'])
+            self.assertEqual(lspec.validate(it, answer, ctx, set())[0],
+                             ['pointed', 'motor.html#power'])
+        finally:
+            os.chdir(cwd)
+        edit(d, 'motor.html', '<a href="motor.py">motor.py</a>', '<a href="missing.py">missing.py</a>')
+        items = self.items(d, 'docs: point at the parser')
+        ctx = evaluate_in(d, 'docs: point at the parser')[0]
+        it = next(i for i in items if i['kind'] == 'described')
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            with self.assertRaisesRegex(ValueError, 'existing non-spec artifact'):
+                lspec.validate(it, given(['pointed', 'motor.html#power']), ctx, set())
+        finally:
+            os.chdir(cwd)
+
+    def test_described_pointer_is_refused_on_a_new_passage(self):
+        """A new passage has no HEAD copy to be shorter than, so a full copy plus
+        one link cannot pass as pointed."""
+        d = self.fixture()
+        Path(d, 'motor.py').write_text('POWER_KW = 120\n')
+        edit(d, 'motor.html', '</main>',
+             '<p id="parser">The parser computes drive power as 120 kW, compares it with the '
+             'requested limit and logs the result; see <a href="motor.py">motor.py</a>.</p></main>')
+        items = self.items(d, 'docs: describe the parser')
+        ctx = evaluate_in(d, 'docs: describe the parser')[0]
+        it = next(i for i in items if i['kind'] == 'described' and 'parser' in i['title'])
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            with self.assertRaisesRegex(ValueError, 'is new'):
+                lspec.validate(it, given(['pointed', 'motor.html#parser']), ctx, set())
         finally:
             os.chdir(cwd)
 
@@ -6894,7 +7218,8 @@ class OldInstances(unittest.TestCase):
     """The new tool reads instances seeded from older versions."""
 
     def test_data_changes_is_reported_retired_not_failed(self):
-        rc, out = run(main_extra='<tr id="dl-x" data-changes="main.html#claim"><td><code>dl-x</code> s</td><td>r</td><td>w</td></tr>')
+        rc, out = run(main_extra='<tr id="dl-x" data-changes="main.html#claim"><td><code>dl-x</code> s</td><td>r</td><td>w</td></tr>',
+                      locked='<a href="#dl-x">dl-x</a>.')
         self.assertEqual(rc, 0, out)
         self.assertIn('data-changes is retired', out)
         d = lrepo()

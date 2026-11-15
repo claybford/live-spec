@@ -4625,6 +4625,13 @@ class Graduation(unittest.TestCase):
             os.chdir(cwd)
         self.assertEqual(rc, 0, out)
         self.assertIn("converted to a main", out)
+        # the links the new repository's check will refuse, listed with their
+        # passages and the ways to settle them; graduation decides none
+        self.assertIn("links out of the new repository:", out)
+        self.assertRegex(out, r"electrical\.html#kp-bus  from #\S+ \(line \d+\)")
+        self.assertIn("sizing.html  from", out)
+        for way in ("link back", "re-point", "restate", "import", "remove"):
+            self.assertRegex(out, rf"\n  {way}\s")
         b = os.path.join(os.path.dirname(u), "bat-" + os.path.basename(u))
         text = Path(b, "battery.html").read_text()
         self.assertIn('id="status"', text); self.assertIn("data-commit-types", text)
@@ -4983,29 +4990,45 @@ class MechanicalStatus(unittest.TestCase):
     """The computable parts of P14's derived view fail mechanically; the
     remaining prose still goes through the semantic derived item."""
 
-    def test_open_total_comes_from_unresolved_rows_and_exactly_tracks_changes(self):
+    def test_open_total_comes_from_the_rows_and_closing_is_deleting(self):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
-        edit(d, 'motor.html', '</main>',
-             '<table><tr id="watch-fan"><td><code>watch-fan</code> fan</td><td>g</td><td>measure</td></tr>'
-             '<tr id="watch-old"><td><code>watch-old</code> old</td><td>g</td>'
-             '<td>CLOSED <strong>CLOSED</strong> 2026-01-01</td></tr></table></main>')
+        fan = '<tr id="watch-fan"><td><code>watch-fan</code> fan</td><td>g</td><td>measure</td></tr>'
+        old = ('<tr id="watch-old"><td><code>watch-old</code> old</td><td>g</td>'
+               '<td><strong>CLOSED</strong> 2026-01-01</td></tr>')
+        edit(d, 'motor.html', '</main>', f'<table>{fan}{old}</table></main>')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('[closed-row] motor.html#watch-old is marked CLOSED', out)   # history: delete it
+        edit(d, 'motor.html', old, '')
         sh('git', 'add', '-A', cwd=d)
         rc, out = cli(d, 'check', '--staged')
         self.assertEqual(rc, 1)
         self.assertIn('Open says 0; derived 1 unresolved item(s)', out)
         self.assertIn('motor.html#watch-fan', out)
-        self.assertNotIn('derived expectation is 2', out)
         edit(d, 'main.html', 'Open: nothing.',
              'Open: one item (<a href="motor.html#watch-fan">watch-fan</a>).')
         sh('git', 'add', '-A', cwd=d)
         self.assertEqual(cli(d, 'check', '--staged')[0], 0)
-        edit(d, 'motor.html', '<td>measure</td></tr><tr id="watch-old">',
-             '<td><strong>CLOSED</strong> 2026-11-12: measured</td></tr><tr id="watch-old">')
+        # closing in place is refused; closing by deleting the row passes
+        edit(d, 'motor.html', '<td>measure</td>', '<td><strong>CLOSED</strong> 2026-11-12: measured</td>')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'check', '--staged')
+        self.assertEqual(rc, 1)
+        self.assertIn('[closed-row] motor.html#watch-fan', out)
+        edit(d, 'motor.html', '<tr id="watch-fan"><td><code>watch-fan</code> fan</td><td>g</td>'
+             '<td><strong>CLOSED</strong> 2026-11-12: measured</td></tr>', '')
         edit(d, 'main.html', 'Open: one item (<a href="motor.html#watch-fan">watch-fan</a>).',
              'Open: nothing.')
         sh('git', 'add', '-A', cwd=d)
         self.assertEqual(cli(d, 'check', '--staged')[0], 0)
+
+    def test_a_prose_mention_of_closed_is_not_a_closed_row(self):
+        rc, out = run(motor_extra='<table><tr id="watch-notes"><td><code>watch-notes</code> the '
+                      "upstream keeps CLOSED notes</td><td>g</td><td>fix</td></tr></table>",
+                      open_='one item (<a href="motor.html#watch-notes">watch-notes</a>).')
+        self.assertEqual(rc, 0, out)
 
     def test_open_source_set_cannot_drop_an_unresolved_row(self):
         d = repo()
@@ -5154,6 +5177,30 @@ class CoreParts(unittest.TestCase):
         self.assertIn('<p id="conventions">Conventions: read main whole.</p>', text)
         for eid in ('log', 'fence'):
             self.assertIn(f'id="{eid}"', text)
+
+    def test_graduation_from_a_main_shaped_like_live_spec_is_valid(self):
+        """live-spec.html declares its commit types inside its conventions
+        paragraph and has an out-of-scope paragraph opening 'Tooling
+        specifics'. Neither may yield a duplicate part or a false tooling
+        instruction, and the graduate must carry no structural failure."""
+        parent = lspec.Spec('live-spec.html', Path(lspec.__file__).with_name('live-spec.html').read_text(encoding='utf-8'))
+        text, _ = lspec.convert_to_main(Path(lspec.__file__).with_name('serve.html').read_text(encoding='utf-8'), parent, 'serve.html')
+        self.assertEqual(text.count('id="conventions"'), 1)
+        self.assertNotIn('Tooling specifics', text)
+        # links copied from the parent's paragraphs point at the parent's file
+        self.assertNotRegex(text.split('id="about"')[0], r'href="#')
+        self.assertIn('href="live-spec.html#p18"', text)
+        grad = lspec.Spec('serve.html', text)
+        self.assertEqual(len(lspec.commit_type_decls(grad)), 1)
+        self.assertEqual(lspec.seed_shape_failures(None, Path('serve.html'), grad), [])
+        self.assertEqual(lspec.decision_shape_failures(Path('serve.html'), grad, True), [])
+        ids = re.findall(r'\bid="([^"]+)"', text)
+        self.assertEqual(sorted({i for i in ids if ids.count(i) > 1}), [])
+
+    def test_demotion_keeps_prose_that_only_opens_with_tooling(self):
+        text, removed = lspec.demote_main(Path(lspec.__file__).with_name('live-spec.html').read_text(encoding='utf-8'))
+        self.assertIn('Tooling specifics', text)
+        self.assertNotIn('the tooling instruction', removed)
 
 
 # ------------------------------------------------ consolidated view check (dl-viewcheck)

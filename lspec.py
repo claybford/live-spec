@@ -2392,6 +2392,7 @@ def check_structure(col, specimens=True, markers=True):
         if p == main and not imported(p):
             fails += seed_shape_failures(col, p, s)
         fails += decision_shape_failures(p, s, p == main and not imported(p))
+        fails += closed_row_failures(p, s)
     for p, s in col.specs.items():
         r = rel(p)
         own = fails
@@ -4074,6 +4075,19 @@ def explicitly_closed(spec, eid):
     return bool(
         re.search(r"<strong\b[^>]*>\s*CLOSED(?:\b|\s*:)", spec.element(eid), re.I)
     )
+
+
+def closed_row_failures(path, spec):
+    """A closed row is history, and history lives in git (dl-watchreg,
+    dl-twohomes): an owned row marked CLOSED is deleted in a commit naming it,
+    its diagnosis moved first to a diagnostic row if it recurred."""
+    return [
+        f"[closed-row] {addr(path, eid)} is marked CLOSED: a closed item is history; "
+        "delete the row in a commit naming it, moving a recurring diagnosis to the "
+        "diagnostic register first (live-spec.html#dl-watchreg)"
+        for eid in spec.ids
+        if spec.tags.get(eid) == "tr" and explicitly_closed(spec, eid)
+    ]
 
 
 def open_rows(col):
@@ -8954,8 +8968,13 @@ OPERATING_BLOCKS = (
 COMMIT_TYPES_ATTR_RE = re.compile(
     r"<([A-Za-z][\w-]*)\b[^>]*\sdata-commit-types\b[^>]*>", re.I
 )
+# The tooling instruction is labelled: "Tooling:", the seed's "Tooling [ADAPT:
+# lspec]:", or a resolved "Tooling lspec:" / "Tooling (lspec):". Prose that only
+# opens with the word ("Tooling specifics ... are out of scope") is not one.
 TOOLING_START_RE = re.compile(
-    r"<(p|li|dd|dt|td|div)\b[^>]*>\s*(?:<strong>\s*)?Tooling\b", re.I
+    r"<(p|li|dd|dt|td|div)\b[^>]*>\s*(?:<strong>\s*)?Tooling"
+    r"(?:\s*\[[^\]<]*\]|\s*\([^)<]*\)|\s+[\w.-]+)?\s*(?:</strong>\s*)?:",
+    re.I,
 )
 UNSAFE_IN_BLOCK_RE = re.compile(r"\sid\s*=|<(?:h[1-6]|table|tr)\b", re.I)
 
@@ -9615,18 +9634,10 @@ def operating_parts(spec):
     the one declaring commit types, and the tooling instruction. What
     demotion removes, graduation adds — copied from the parent, whose rules
     the graduate inherits (dl-rule-locality)."""
-    out = []
-    for eid in OPERATING_PARTS:
-        if eid in spec.elems:
-            out.append(spec.element(eid))
-    for pat in (
-        r"<p\b[^>]*>(?:(?!</p>).)*?data-commit-types.*?</p>",
-        r"<p\b[^>]*>\s*(?:<strong>)?Tooling\b.*?</p>",
-    ):
-        m = re.search(pat, spec.body, re.S)
-        if m:
-            out.append(m.group(0))
-    return out
+    # The same finder demotion removes with, so a part counted once is copied
+    # once: a conventions paragraph that also declares the commit types (as
+    # live-spec.html's does) is one part, not two.
+    return [spec.raw[a:b] for _, a, b in operating_spans(spec.raw)]
 
 
 def footer_comment(raw):
@@ -9636,11 +9647,23 @@ def footer_comment(raw):
     return m.group(0).strip() if m else None
 
 
-def convert_to_main(text, parent, tool_hint):
+def retarget_local_links(part, parent_href):
+    """A part copied out of the parent: its in-page links (#x) meant the
+    parent's own ids, so they become PARENT#x, links out the new repository's
+    first session settles, not anchors silently missing from the graduate."""
+    return re.sub(
+        r"""(\bhref=)(["'])#([^"']+)\2""",
+        lambda m: f"{m[1]}{m[2]}{parent_href}#{m[3]}{m[2]}",
+        part,
+    )
+
+
+def convert_to_main(text, parent, tool_hint, parent_href=None):
     """TEXT, a supporting spec, converted into a main: the parent's operating
     parts inserted after its first heading, the status line reset to slots
     the seeding session fills, and the tooling instruction naming the new
     main. -> (text, notes)."""
+    parent_href = parent_href or os.path.basename(str(parent.path))
     parts = operating_parts(parent)
     # The required core paragraphs (dl-seedcore): the parent's, else a slot the
     # seeding session fills, so the graduate never starts failing check.
@@ -9666,7 +9689,8 @@ def convert_to_main(text, parent, tool_hint):
     for part in parts:
         if 'id="status"' in part:
             continue
-        if re.search(r"^\s*<p\b[^>]*>\s*(?:<strong>)?Tooling\b", part):
+        part = retarget_local_links(part, parent_href)
+        if TOOLING_START_RE.match(part.lstrip()):
             part = re.sub(
                 r"lspec\.py start [^\s<]+", f"lspec.py start {tool_hint}", part
             )
@@ -9738,6 +9762,66 @@ def convert_to_main(text, parent, tool_hint):
     return text, notes
 
 
+def browse_url(source, commit, path):
+    """A web address of PATH at COMMIT in SOURCE's repository, or None when
+    SOURCE is a local path or an unknown host."""
+    m = re.match(r"^(?:https?://(?:[^@/]+@)?|git@)([^/:]+)[/:](.+?)(?:\.git)?/?$", source)
+    if not m:
+        return None
+    host, repo = m[1].lower(), m[2]
+    if host in ("github.com", "codeberg.org") or "gitea" in host:
+        return f"https://{host}/{repo}/blob/{commit}/{path}"
+    if "gitlab" in host:
+        return f"https://{host}/{repo}/-/blob/{commit}/{path}"
+    return None
+
+
+def links_out(text, dest, name):
+    """{target: [passage ids]} for each link in the graduated TEXT whose file
+    does not exist in DEST: links into the old parent, which the new
+    repository's check refuses until its first session settles them."""
+    spec = Spec(name, text)
+    out = {}
+    for link in spec.links:
+        href = link["href"].strip()
+        if link.get("rel") == "external" or re.match(r"^[A-Za-z][\w+.-]*:|^#|^//", href):
+            continue
+        file = href.split("#", 1)[0]
+        if not file or file == name or os.path.exists(os.path.join(dest, file)):
+            continue
+        line = text.count("\n", 0, link["off"]) + 1
+        where = f"#{link['src']} (line {line})" if link["src"] else f"line {line}"
+        out.setdefault(href, []).append(where)
+    return out
+
+
+def print_links_out(found, source, sha):
+    """The links a graduate carries out of its new repository, and the ways
+    its first session settles each (graduation never decides them)."""
+    if not found:
+        return
+    total = sum(len(v) for v in found.values())
+    print(
+        f"links out of the new repository: {total} link(s) to {len(found)} target(s); "
+        "its check fails on each until its first session settles it:"
+    )
+    for href in sorted(found):
+        print(f"  {href}  from {', '.join(found[href])}")
+    first = sorted(found)[0]
+    url = browse_url(source, sha, first.split("#", 1)[0])
+    back = (
+        f'<a rel="external" href="{url}' + (f'#{first.split("#", 1)[1]}' if "#" in first else "") + '">'
+        if url
+        else f'rel="external" href="<the parent\'s address at {sha[:12]}>/{first}"'
+    )
+    print("settle each, passage by passage:")
+    print(f"  link back   pinned to the graduated revision, e.g. {back}")
+    print("  re-point    to the same content in the new repository, where it came along (the tool, AGENTS.md, this file)")
+    print("  restate     in the passage what it relies on, when that is now the graduate's own to keep")
+    print("  import      the target, when it is a unit the import rules admit (portability.html#unit-rule)")
+    print("  remove      the link, when the passage stands without it")
+
+
 def graduate_prepare(col, args):
     """Half one: the new repository, seeded from FILE as committed in this
     parent at --at (default HEAD), its file converted into a main, the
@@ -9766,7 +9850,12 @@ def graduate_prepare(col, args):
     name = args.name or os.path.splitext(os.path.basename(path))[0]
     if not import_name_ok(name):
         raise ImportRefused(f"{name!r}: a name is a word (letters, digits, . _ -)")
-    text, notes = convert_to_main(spec.raw, col.specs[col.main], os.path.basename(path))
+    text, notes = convert_to_main(
+        spec.raw,
+        col.specs[col.main],
+        os.path.basename(path),
+        posix(os.path.relpath(col.main, os.path.dirname(path))),
+    )
     os.makedirs(dest, exist_ok=True)
     git("init", "-q", cwd=dest)
     if args.remote:
@@ -9792,7 +9881,8 @@ def graduate_prepare(col, args):
     )
     for n in notes:
         print(f"  {status('note')}: {n}")
-    print("next, in the new repository: fill the status line's [ADAPT] slots, then")
+    print_links_out(links_out(text, dest, os.path.basename(path)), repo_source(root), sha)
+    print("next, in the new repository: fill the status line's [ADAPT] slots, settle the links out, then")
     print("  " + cmd(f"python3 lspec.py start {os.path.basename(path)}"))
     print(
         "  "
@@ -10823,10 +10913,11 @@ rows keeps them inside its id=log section, and a supporting one also carries
 log and fence; a spec without decision rows needs neither. Mirrored imports
 are upstream's. In main's status line, a stated Open count (a number before an
 item noun, or before "in" and a collection file; leading none/nothing is zero)
-must equal the unresolved open items, explicit CLOSED rows excluded; linked
+must equal the open items; linked
 open items must be all of them; a clause stating no count is not counted.
 Locked's none or stated count must match the decision rows, split rows
-excluded, and every dl- row it cites must exist.
+excluded, and every dl- row it cites must exist. A closed item is history: an
+owned row marked <strong>CLOSED</strong> fails until it is deleted.
 An instance carrying lspec.py must carry the rest of the tool set beside it —
 lspec.css, serve.sh, serve.bat, .gitattributes, hooks/ and find's model; a
 missing one fails (the seed's tooling paragraph).
@@ -10876,7 +10967,8 @@ tooling, open items, record) to that commit's seed text, keeping the
 instance's own [ADAPT] answers; give main's directive, conventions, decision
 log and scope fence their ids (id=log and id=fence on the existing headings),
 and the same two to every supporting spec holding decision rows, each such
-spec's rows inside its log; set the footer line to that commit with the
+spec's rows inside its log; delete every row marked CLOSED in a commit
+naming it (a closed item is history, kept by git); set the footer line to that commit with the
 attribution copied as it stands there (github.com/claybford/live-spec @ COMMIT.
 NAME, YEAR. MIT.); commit under an ordinary type — never seed:, which discards
 the review history. A footer naming a commit whose seed text the instance does

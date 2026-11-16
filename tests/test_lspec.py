@@ -282,6 +282,21 @@ class Units(unittest.TestCase):
             with mock.patch.object(lspec, '__file__', str(lf)):
                 self.assertNotEqual(lspec.checker_sha256(), hashes[1])     # content still binds
 
+    def test_parser_tag_survives_a_no_file_execution(self):
+        """A hook can execute HEAD:lspec.py with no __file__; parser_tag must
+        fall back to the working repository's lspec.py instead of raising
+        NameError from the atexit baseline flush (2026-11-15)."""
+        old_file, old_tag, cwd = lspec.__file__, lspec._PARSER_TAG, os.getcwd()
+        try:
+            del lspec.__file__
+            lspec._PARSER_TAG = None
+            os.chdir(os.path.dirname(old_file))
+            self.assertRegex(lspec.parser_tag(), r"^[0-9a-f]{16}-\d+$")
+        finally:
+            lspec.__file__ = old_file
+            lspec._PARSER_TAG = old_tag
+            os.chdir(cwd)
+
     def test_incomplete_history_is_one_line(self):
         shallow = [{'dependent': ('m', 'c'), 'target': ('t', 'p'), 'kind': 'unknown',
                     'note': 'shallow clone', 'incomplete': 'shallow clone'}]

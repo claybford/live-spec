@@ -724,8 +724,12 @@ def parser_tag():
     cached parse is reused only under the tag that wrote it."""
     global _PARSER_TAG
     if _PARSER_TAG is None:
+        # A hook can execute HEAD:lspec.py with no __file__; its working
+        # repository root is then the tool's directory for this read, as
+        # required_tooling does.
+        tool = globals().get("__file__") or os.path.abspath("lspec.py")
         _PARSER_TAG = (
-            file_sha256(__file__)[:16]
+            file_sha256(tool)[:16]
             + "-"
             + f"{sys.version_info[0]}{sys.version_info[1]}"
         )

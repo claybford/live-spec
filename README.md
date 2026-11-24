@@ -19,6 +19,16 @@ better.
   own decision log. It is also its own example: a live-system spec applying the
   pattern to itself, with its git history as the external record. Open it in a
   browser or read the HTML; it is one file and degrades to plain markup offline.
+- **`parallel.html`** records how agents announce work, own repairs, and review
+  the result that enters the target branch. Project instances carry the operating
+  rules in `lspec.py`. Use `lspec announce --help` before concurrent edits and
+  `lspec board rules` for the complete workflow. An outstanding shared repair
+  has one owner, including when two clones begin the same review independently.
+  Repair claims default to the project remote. Fork-only writers can enroll
+  their writable forks in the project’s `.lspec/repair-remotes` file.
+- **`hooks/pre-receive`** is an optional landing check for a self-hosted Git
+  server. A hosted project can require `lspec verify-integration` on the current
+  merge candidate through its existing checks or merge queue.
 - **`background.html`** — how the pattern maps across hardware, software, process,
   agentic and project work; the anti-patterns; why HTML. Read it when adapting the
   pattern to a new domain.

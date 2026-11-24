@@ -640,7 +640,7 @@ def answer_all(d, answers=None, limit=400):
         tok = re.search(r"token: (\w+)", out)
         if not tok:
             return log
-        kind = re.search(r"ITEM \d+ of \d+ \[(\w+)\]", out).group(1)
+        kind = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", out).group(1)
         reply = answers.get(kind) or DEFAULT_ANSWERS[kind](n)
         rc, out = cli(d, "reconcile", "--tick", tok.group(1), *reply_argv(d, out, reply))
         assert "answered [" in out, out
@@ -2391,7 +2391,8 @@ class RevisionRegressions(unittest.TestCase):
                     if ref is None:
                         return subprocess.CompletedProcess(args, 1, '', 'not a symref')
                     return subprocess.CompletedProcess(args, 0, ref + '\n', '')
-                with mock.patch.object(lspec, 'git', side_effect=fake), \
+                with mock.patch.dict(lspec._HEADS, clear=True), \
+                     mock.patch.object(lspec, 'git', side_effect=fake), \
                      mock.patch.object(lspec.subprocess, 'run', side_effect=fake_run):
                     self.assertEqual(lspec.head_status(), expected)
 
@@ -4005,7 +4006,7 @@ class Imports(unittest.TestCase):
             if "[import]" in out:
                 break
             tok = re.search(r"token: (\w+)", out).group(1)
-            kind = re.search(r"ITEM \d+ of \d+ \[(\w+)\]", out).group(1)
+            kind = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", out).group(1)
             cli(d, "reconcile", "--tick", tok, *reply_argv(d, out, DEFAULT_ANSWERS[kind](n)))
             rc, out = cli(d, "reconcile", "--next")
         self.assertIn("adopted: imports/electrical", out)
@@ -4729,7 +4730,7 @@ def answer_all_main(d, main, answers=None, limit=200):
             tok = re.search(r"token: (\w+)", out)
             if not tok:
                 return
-            kind = re.search(r"ITEM \d+ of \d+ \[(\w+)\]", out).group(1)
+            kind = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", out).group(1)
             reply = answers.get(kind) or DEFAULT_ANSWERS[kind](n)
             rc, out = lspec_cli("--main", main, "reconcile", "--tick", tok.group(1), *reply_argv(d, out, reply))
             assert "answered [" in out, out
@@ -4830,7 +4831,7 @@ class CopyMain(unittest.TestCase):
                 tok = re.search(r"token: (\w+)", out)
                 if not tok:
                     break
-                kind = re.search(r"ITEM \d+ of \d+ \[(\w+)\]", out).group(1)
+                kind = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", out).group(1)
                 if kind == "inherit" and "watch-fuse (changed)" in out:
                     rc, out2 = lspec_cli("--main", "electrical.html", "reconcile", "--tick", tok.group(1), "--answer", "keep")
                     self.assertIn("keep is for an item left as copied; this one is changed", out2)
@@ -5732,7 +5733,7 @@ class TickShowsNext(unittest.TestCase):
             if not tok:
                 break
             shown_item = out[out.index('ITEM '):]                     # past any 'answered [...]' line
-            kind = re.search(r'ITEM \d+ of \d+ \[(\w+)\]', shown_item).group(1)
+            kind = re.search(r'ITEM \d+ of \d+ \[([\w-]+)\]', shown_item).group(1)
             rc, out = cli(d, 'reconcile', '--tick', tok.group(1),
                           *reply_argv(d, shown_item, DEFAULT_ANSWERS[kind](n)))
             self.assertIn('answered [' + kind + ']', out)
@@ -5859,8 +5860,10 @@ class TwoClones(unittest.TestCase):
         self.assertEqual(out.count('main.html#claim  depends-on motor.html#power'), 1)
         self.assertIn('[content]', out)
 
-    def test_both_clones_reviewing_the_same_edge_merge_clean(self):
+    def test_reviews_recorded_in_isolated_clones_merge_clean(self):
         a, b, c = self.clones()
+        for checkout in (a, b):
+            sh('git', 'remote', 'remove', 'origin', cwd=checkout)
         edit(a, 'motor.html', '120 kW', '105 kW'); commit(a, 'docs: derate')
         self.merge_into(b, a)                                  # both see the derate
         self.assertEqual(do_review(a, 'main.html#claim')[0], 0)
@@ -7267,7 +7270,7 @@ class Receipts(unittest.TestCase):
             tok = re.search(r'token: (\w+)', out)
             if not tok:
                 break
-            kind = re.search(r'ITEM \d+ of \d+ \[(\w+)\]', out).group(1)
+            kind = re.search(r'ITEM \d+ of \d+ \[([\w-]+)\]', out).group(1)
             tool('reconcile', '--tick', tok.group(1), *reply_argv(d, out, DEFAULT_ANSWERS[kind](0)))
         r = subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit',
                             '--no-edit', '-m', 'x'], cwd=d, env=env, text=True, capture_output=True)
@@ -7629,6 +7632,1824 @@ class Pick(unittest.TestCase):
         rc, out = cli(self.d, "pick", "motor.html")
         self.assertEqual(rc, 0, out)
         self.assertIn("no request is open", out)
+
+
+@acceptance
+class ParallelLanding(unittest.TestCase):
+    """The shared repository's landing check (parallel.html#dl-par-land), run as
+    trial 8 ran it: a bare repository whose trusted checker lives outside any
+    collection. The structural check must still see the collection's tool set,
+    and an update made without the gate must still be refused."""
+    HOOKS, ALL = HookIntegration.HOOKS, HookIntegration.ALL
+    setUp, tearDown, track = HookIntegration.setUp, HookIntegration.tearDown, HookIntegration.track
+    install, hrepo, gcommit, oob = (HookIntegration.install, HookIntegration.hrepo,
+                                    HookIntegration.gcommit, HookIntegration.oob)
+
+    def server(self, d):
+        srv = self.track(tempfile.mkdtemp()) + '/shared.git'
+        sh('git', 'clone', '-q', '--bare', d, srv, cwd=d)
+        trusted = self.track(tempfile.mkdtemp())
+        shutil.copy(os.path.join(self.HOOKS, '..', 'lspec.py'), os.path.join(trusted, 'lspec.py'))
+        shutil.copytree(os.path.join(self.HOOKS, '..', 'util'), os.path.join(trusted, 'util'))
+        shutil.copy2(os.path.join(self.HOOKS, 'pre-receive'), os.path.join(srv, 'hooks', 'pre-receive'))
+        branch = sh('git', 'rev-parse', '--abbrev-ref', 'HEAD', cwd=d).strip()
+        for k, v in (('lspec.checker', os.path.join(trusted, 'lspec.py')), ('lspec.main', 'main.html'),
+                     ('lspec.protect', 'refs/heads/' + branch)):
+            sh('git', 'config', k, v, cwd=srv)
+        w = self.track(tempfile.mkdtemp()) + '/w'
+        sh('git', 'clone', '-q', srv, w, cwd=d)
+        self.install(w, *self.ALL)
+        return srv, w, branch
+
+    def push(self, w, branch):
+        return subprocess.run(['git', 'push', 'origin', 'HEAD:refs/heads/' + branch], cwd=w,
+                              capture_output=True, text=True)
+
+    def test_checked_update_lands_and_its_unchecked_twin_is_refused(self):
+        srv, w, branch = self.server(self.hrepo())
+        before = sh('git', 'rev-parse', branch, cwd=srv).strip()
+        edit(w, 'motor.html', '<h1 id="top">Motor</h1>', '<h1 id="top">Motor unit</h1>')
+        r = self.gcommit(w, 'docs: x', add=['motor.html'])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        p = self.push(w, branch)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('PASS', p.stderr)
+        self.assertNotIn('structural check fails', p.stderr)   # the trusted checker sees the tool set
+        landed = sh('git', 'rev-parse', branch, cwd=srv).strip()
+        self.assertEqual(landed, sh('git', 'rev-parse', 'HEAD', cwd=w).strip())
+        self.assertNotEqual(landed, before)
+        edit(w, 'motor.html', 'Motor unit</h1>', 'Motor assembly</h1>')
+        self.oob(w, 'docs: x', 'motor.html')                    # the same kind of change, gate bypassed
+        p = self.push(w, branch)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertIn('no reconcile receipt', p.stderr)
+        self.assertEqual(sh('git', 'rev-parse', branch, cwd=srv).strip(), landed)
+
+    def test_protected_merge_checks_new_relationship_and_intentional_loss(self):
+        _, work, target = self.server(self.hrepo())
+        base = sh('git', 'rev-parse', 'HEAD', cwd=work).strip()
+        sh('git', 'checkout', '-qb', 'requirement', cwd=work)
+        edit(work, 'main.html', 'This design needs', 'This design requires')
+        result = self.gcommit(work, 'docs: revise requirement', add=['main.html'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sh('git', 'checkout', '-qb', 'motor', base, cwd=work)
+        edit(work, 'motor.html', '120 kW', '110 kW')
+        edit(work, 'motor.html', 'id="top">Motor<', 'id="top">Electric drive<')
+        result = self.gcommit(work, 'docs: revise motor', add=['motor.html'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sh('git', 'checkout', '-q', 'requirement', cwd=work)
+        sh('git', 'merge', '--no-ff', '--no-commit', 'motor', cwd=work)
+        edit(work, 'motor.html', 'id="top">Electric drive<', 'id="top">Motor<')
+        sh('git', 'add', 'motor.html', cwd=work)
+        rc, out = settle(work, 'docs: integrate the motor revision', answers={
+            'cross-parent': ['holds', 'the requirement still cites the new motor rating'],
+            'disposition': ['intended', 'motor.html#top', 'the motor retains its established collection title'],
+        })
+        self.assertEqual(rc, 0, out)
+        result = self.gcommit(work, 'docs: integrate the motor revision', settle_=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        message = sh('git', 'log', '-1', '--format=%B', cwd=work)
+        self.assertIn('Reconciled: assessment-v1 ', message)
+        self.assertIn('Reconciled: disposition-v1 ', message)
+        self.assertEqual(len(sh('git', 'rev-parse', 'HEAD^@', cwd=work).split()), 2)
+        push = self.push(work, target)
+        self.assertEqual(push.returncode, 0, push.stderr)
+        self.assertIn('3 commit(s), 0 refused', push.stderr)
+
+    def test_two_agents_finish_and_land_with_a_pending_review(self):
+        seed = self.hrepo()
+        base = sh('git', 'rev-parse', 'HEAD', cwd=seed).strip()
+        sh('git', 'checkout', '-qb', 'source', cwd=seed)
+        edit(seed, 'motor.html', '120 kW', '110 kW')
+        self.oob(seed, 'docs: update motor', 'motor.html')
+        sh('git', 'checkout', '-qb', 'integration', base, cwd=seed)
+        edit(seed, 'main.html', 'This design needs', 'This design requires')
+        self.oob(seed, 'docs: revise requirement', 'main.html')
+        # This is the shared history at adoption, before the landing hook.
+        sh('git', '-c', 'core.hooksPath=/dev/null', 'merge', '--no-ff', '-m', 'docs: integrate', 'source', cwd=seed)
+        server, a, target = self.server(seed)
+        b = self.track(tempfile.mkdtemp()) + '/b'
+        sh('git', 'clone', '-q', server, b, cwd=seed)
+        self.install(b, *self.ALL)
+        ensure_request(a)
+        rc, board = cli(a, 'board', 'report')
+        qid = re.search(r'([0-9a-f]{16}) \[relationship\]', board)[1]
+        rc, claim = cli(a, 'claim', qid, '--intent', 'check the power relation', '--done', 'assessment recorded')
+        self.assertEqual(rc, 0, claim)
+        ensure_request(b)
+        self.assertIn('check the power relation', cli(b, 'board', 'report')[1])
+        Path(b, 'notes.txt').write_text('Independent work.\n')
+        result = self.gcommit(b, 'docs: record setup note', add=['notes.txt'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        push = self.push(b, target)
+        self.assertEqual(push.returncode, 0, push.stderr)
+        rc, handoff = cli(b, 'finish')
+        self.assertEqual(rc, 0, handoff)
+        self.assertFalse(state_file(b, 'request.json').exists())
+        self.assertIn('Independent request complete', handoff)
+        self.assertIn(qid, cli(b, 'start')[1])
+        sh('git', 'pull', '--ff-only', cwd=a)
+        before = sh('git', 'rev-parse', 'HEAD^{tree}', cwd=a)
+        rc, out = cli(a, 'reconcile', '--assess', qid,
+                      '--body', 'The design still requires the revised motor power.')
+        self.assertIn('cross-parent', out)
+        answer_all(a, {'cross-parent': ['holds', 'the requirement still cites the revised motor power']})
+        result = self.gcommit(a, 'review: main.html#claim', settle_=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sh('git', 'rev-parse', 'HEAD^{tree}', cwd=a), before)
+        push = self.push(a, target)
+        self.assertEqual(push.returncode, 0, push.stderr)
+        rc, handoff = cli(a, 'finish')
+        self.assertEqual(rc, 0, handoff)
+        task, gen, sha = re.search(r'board state (task-\S+) landed --gen (\d+) --commit ([0-9a-f]+)', handoff).groups()
+        rc, landed = cli(a, 'board', 'state', task, 'landed', '--gen', gen, '--commit', sha,
+                         '--target', 'origin/' + target)
+        self.assertEqual(rc, 0, landed)
+        self.assertIn('0 live task(s)', cli(a, 'board', 'report')[1])
+        sh('git', 'pull', '--ff-only', cwd=b)
+        self.assertNotIn(qid, cli(b, 'board', 'report')[1])
+
+
+
+class ParallelDispositions(unittest.TestCase):
+    """Dispositions of dropped parent changes (parallel.html#dl-par-dispose), on
+    trial 8's maintainer merge: one parent added the Open Items table header,
+    the other changed the fence sentence, both outside any id'd element. Kept,
+    they owe nothing; dropped, each names its own loss, in either parent order,
+    whatever unrelated text moves them (watch-parblocks)."""
+    BASE = (
+        '<html><body><main>\n<h1 id="top">Drive</h1>\n'
+        '<h2 id="params">Key Parameters</h2>\n'
+        '<table><tr><th>Parameter</th><th>Value</th><th>Status</th></tr>\n'
+        '<tr id="kp-capacity"><td>Motor capacity</td><td>90 kW</td><td>locked</td></tr>\n</table>\n'
+        '{open}'
+        '<h2 id="fence">Out of Scope</h2>\n<p>{fence}</p>\n</main></body></html>\n')
+    OPEN = ('<h2 id="open">Open Items</h2>\n'
+            '<table><tr><th>Item</th><th>Gates</th><th>Needed to close</th></tr>\n'
+            '<tr id="open-cooling"><td>The cooling airflow at full load is unmeasured.</td>'
+            '<td>The motor decision.</td><td>A measured airflow.</td></tr>\n</table>\n')
+    OLD_FENCE = 'Regenerative braking, battery storage and telemetry.'
+    NEW_FENCE = 'Regenerative braking, battery storage, telemetry and remote diagnostics.'
+    HEADER = 'Item Gates Needed to close'
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        sh('git', 'init', '-q', cwd=self.d)
+        self.base = self.commit(self.BASE.format(open='', fence=self.OLD_FENCE), 'base')
+        self.submit = self.commit(self.BASE.format(open=self.OPEN, fence=self.OLD_FENCE), 'submit', self.base)
+        self.main = self.commit(self.BASE.format(open='', fence=self.NEW_FENCE), 'main', self.base)
+
+    def commit(self, text, msg, parent=None):
+        Path(self.d, 'spec.html').write_text(text)
+        sh('git', 'add', 'spec.html', cwd=self.d)
+        tree = sh('git', 'write-tree', cwd=self.d).strip()
+        argv = ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit-tree', tree, '-m', msg]
+        if parent:
+            argv += ['-p', parent]
+        return sh(*argv, cwd=self.d).strip()
+
+    def tree(self, text):
+        Path(self.d, 'spec.html').write_text(text)
+        sh('git', 'add', 'spec.html', cwd=self.d)
+        return sh('git', 'write-tree', cwd=self.d).strip()
+
+    def owed(self, final_text, order):
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            parents = [self.main, self.submit] if order == 'main-first' else [self.submit, self.main]
+            return lspec.par_dispositions(parents, self.tree(final_text))
+        finally:
+            os.chdir(cwd)
+
+    def both_orders(self, final_text):
+        a, b = self.owed(final_text, 'main-first'), self.owed(final_text, 'submit-first')
+        self.assertEqual([(q['id'], q['digest']) for q in a], [(q['id'], q['digest']) for q in b])
+        return a
+
+    def test_keeping_both_unkeyed_changes_owes_nothing(self):
+        self.assertEqual(self.both_orders(self.BASE.format(open=self.OPEN, fence=self.NEW_FENCE)), [])
+
+    def test_an_unrelated_paragraph_before_them_still_owes_nothing(self):
+        moved = self.BASE.format(open=self.OPEN, fence=self.NEW_FENCE).replace(
+            '<h2 id="params">', '<p>A note the merge adds, unrelated to either parent.</p>\n<h2 id="params">')
+        self.assertEqual(self.both_orders(moved), [])
+
+    def test_dropping_the_table_header_names_that_loss(self):
+        final = self.BASE.format(open=self.OPEN.replace(
+            '<tr><th>Item</th><th>Gates</th><th>Needed to close</th></tr>\n', ''), fence=self.NEW_FENCE)
+        owed = self.both_orders(final)
+        self.assertEqual(len(owed), 1, owed)
+        self.assertEqual(owed[0]['introduced'], self.HEADER)
+        self.assertEqual(owed[0]['by'], [self.submit])
+        self.assertEqual(owed[0]['kind'], 'dropped')
+        self.assertIn(self.HEADER, owed[0]['passage'])
+
+    def test_dropping_the_fence_change_names_that_loss(self):
+        moved = self.BASE.format(open=self.OPEN, fence=self.OLD_FENCE).replace(
+            '<h2 id="params">', '<p>A note the merge adds, unrelated to either parent.</p>\n<h2 id="params">')
+        for final in (self.BASE.format(open=self.OPEN, fence=self.OLD_FENCE), moved):
+            owed = self.both_orders(final)
+            self.assertEqual(len(owed), 1, owed)
+            self.assertEqual((owed[0]['base'], owed[0]['introduced']), (self.OLD_FENCE, self.NEW_FENCE))
+            self.assertEqual(owed[0]['by'], [self.main])
+            self.assertEqual(owed[0]['kind'], 'reverted')
+
+    def test_semantic_attribute_loss_is_reported(self):
+        old = self.BASE.format(open='', fence=self.OLD_FENCE)
+        sealed = self.commit(old.replace('id="kp-capacity"', 'id="kp-capacity" data-sealed'), 'seal', self.base)
+        other = self.BASE.format(open=self.OPEN, fence=self.OLD_FENCE)
+        with contextlib.chdir(self.d):
+            drops = lspec.par_dispositions([sealed, self.submit], self.tree(other))
+        self.assertTrue(any(q['passage'] == 'kp-capacity' for q in drops), drops)
+
+    def test_independent_source_edits_and_a_dropped_edit(self):
+        with contextlib.chdir(self.d):
+            def snapshot(lines, parents=()):
+                Path('tool.py').write_text(lines)
+                sh('git', 'add', 'tool.py', cwd=self.d)
+                tree = sh('git', 'write-tree', cwd=self.d).strip()
+                return sh('git', 'commit-tree', tree, *parents, '-m', 'source', cwd=self.d).strip()
+            base = snapshot('low=1\nhigh=10\n')
+            left = snapshot('low=2\nhigh=10\n', ['-p', base])
+            right = snapshot('low=1\nhigh=12\n', ['-p', base])
+            combined = snapshot('low=2\nhigh=12\n')
+            self.assertEqual(lspec.par_dispositions([left, right], combined), [])
+            self.assertTrue(lspec.par_dispositions([left, right], right))
+
+
+
+class ParallelClaims(unittest.TestCase):
+    """The claim gate (parallel.html#dl-par-claim) holds only obligations pending
+    before the commit. One a commit reopens by changing evidence an assessment
+    already resolved is that commit's own to assess: trial 9's submission edited
+    a status source after trial 8's merges were assessed, and was told to claim
+    an obligation nobody could hold."""
+    G = ('git', '-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'core.hooksPath=/dev/null')
+
+    def setUp(self):
+        self.d = repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        d, G = self.d, self.G
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*G, 'checkout', '-q', '-b', 'x', cwd=d)
+        edit(d, 'main.html', 'This design needs', 'This design requires'); commit(d, 'docs: x')
+        sh(*G, 'checkout', '-q', '-b', 'y', base, cwd=d)
+        edit(d, 'motor.html', '120 kW', '110 kW'); commit(d, 'docs: y')
+        sh(*G, 'checkout', '-q', 'x', cwd=d)
+        sh(*G, 'merge', '-q', '--no-ff', '-m', 'docs: merge y', 'y', cwd=d)   # a plain merge: nothing assessed
+        self.merge = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+
+    def scan(self, rev):
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            return lspec.MergeScanner('main.html').scan(rev)['additional_questions']
+        finally:
+            os.chdir(cwd)
+
+    def resolve(self):
+        """Commit an exact assessment of the pending relationship, bound to its commit."""
+        d = self.d
+        [q] = self.scan('HEAD')
+        edit(d, 'main.html', 'Ethos: keep the fixture minimal.', 'Ethos: keep the fixture small.')
+        sh('git', 'add', '-A', cwd=d)
+        tree = sh('git', 'write-tree', cwd=d).strip()
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            sc = lspec.MergeScanner('main.html')
+            ev = sc.evidence(sc.snapshot(tree), tuple(q['key']))['digest']
+        finally:
+            os.chdir(cwd)
+        msg = (f"docs: assess the merged relationship\n\nReconciled: assessment-v1 {self.merge} {tree} {ev} "
+               f"{self.merge} \u2014 neighbor holds the claim needs the power the motor states")
+        sha = sh(*self.G, 'commit-tree', tree, '-p', self.merge, '-m', msg, cwd=d).strip()
+        sh('git', 'reset', '-q', '--hard', sha, cwd=d)
+        return q
+
+    def test_inherited_review_with_one_parents_evidence_in_both_orders(self):
+        d = self.d
+        edit(d, 'motor.html', '110 kW', '100 kW')
+        commit(d, 'docs: derate again')
+        changed = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*self.G, 'checkout', '-qb', 'independent', self.merge, cwd=d)
+        Path(d, 'note.txt').write_text('independent work')
+        commit(d, 'docs: note')
+        peer = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*self.G, 'merge', '--no-ff', '--no-commit', changed, cwd=d)
+        with contextlib.chdir(d):
+            _, tree = lspec.par_staged_basis()
+            sc = lspec.MergeScanner('main.html')
+            [original] = sc.scan(self.merge)['additional_questions']
+            for parents in ([changed, peer], [peer, changed]):
+                owed, _ = lspec.par_owed(sc, parents, tree)
+                [review] = [q for q in owed if q['id'] == original['id']]
+                self.assertEqual(review['origins'], [self.merge])
+                self.assertEqual(review['evidence'], sc.evidence(sc.snapshot(changed), review['key'])['digest'])
+                [prior] = lspec.par_prior_questions(sc, parents)
+                self.assertEqual(set(prior['bases']), {changed, peer})
+                self.assertIn(','.join(parents), lspec.par_assessment_line(review, parents, tree, 'checked'))
+
+    def test_paused_merge_respects_a_repair_owned_on_its_second_parent(self):
+        d = self.d
+        [q] = self.scan('HEAD')
+        with mock.patch.dict(os.environ, LSPEC_SESSION='owner'):
+            rc, msg = cli(d, 'claim', q['id'], '--intent', 'review rating', '--done', 'rating assessed')
+        self.assertEqual(rc, 0, msg)
+        sh(*self.G, 'checkout', '-qb', 'integrator', self.merge + '^1', cwd=d)
+        Path(d, 'note.txt').write_text('independent work')
+        commit(d, 'docs: note')
+        self.assertEqual(self.scan('HEAD'), [])
+        sh(*self.G, 'merge', '--no-commit', '--no-ff', self.merge, cwd=d)
+        with mock.patch.dict(os.environ, LSPEC_SESSION='integrator'):
+            ensure_request(d)
+            out = reconcile_out(d, 'docs: integrate')
+        self.assertIn('claim obligation ' + q['id'], out)
+        self.assertIn('session owner', out)
+
+    def test_solo_inherited_obligation_reports_the_next_action(self):
+        [q] = self.scan('HEAD')
+        rc, out = cli(self.d, 'start')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('reconcile --assess ' + q['id'], out)
+        self.assertNotIn('PARALLEL WORK', out)
+        self.assertNotIn('Before editing for it', out)
+
+    def test_unassigned_repair_survives_an_unrelated_request(self):
+        [q] = self.scan('HEAD')
+        ensure_request(self.d)
+        Path(self.d, 'note.txt').write_text('Independent update.\n')
+        sh('git', 'add', 'note.txt', cwd=self.d)
+        rc, out = settle(self.d, 'docs: add independent note')
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(self.d)
+        rc, out = cli(self.d, 'finish')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('unclaimed', out)
+        self.assertIn(q['id'], out)
+        self.assertEqual([q], self.scan('HEAD'))
+        self.assertFalse(state_file(self.d, 'request.json').exists())
+
+    def test_review_only_assessment_with_no_outstanding_typed_edge(self):
+        rc, out = do_review(self.d, 'main.html#claim')
+        self.assertEqual(rc, 0, out)
+        [q] = self.scan('HEAD')
+        rc, out = cli(self.d, 'claim', q['id'], '--intent', 'review both sources', '--done', 'assessment recorded')
+        self.assertEqual(rc, 0, out)
+        rc, out = cli(self.d, 'reconcile', '--assess', q['id'])
+        self.assertIn('review: merge ' + q['id'], out)
+        answer_all(self.d, {'cross-parent': ['holds', 'both passages describe the same motor capacity']})
+        commit_reconciled(self.d)
+        self.assertEqual(self.scan('HEAD'), [])
+
+    def test_a_pending_obligation_has_one_owner_when_a_peer_joins(self):
+        [q] = self.scan('HEAD')
+        edit(self.d, 'motor.html', '110 kW', '100 kW')
+        sh('git', 'add', '-A', cwd=self.d)
+        ensure_request(self.d)
+        out = reconcile_out(self.d, 'docs: lower the power')
+        self.assertNotIn('[claim]', out)                     # working alone: no board to manage
+        with mock.patch.dict(os.environ, LSPEC_SESSION='peer-session'):
+            rc, said = cli(self.d, 'announce', '--intent', 'tidy the motor notes', '--scope', 'motor.html',
+                           '--done', 'notes tidied')
+        self.assertEqual(rc, 0, said)
+        out = reconcile_out(self.d, 'docs: lower the power')
+        if any(row['covers'].startswith('obligation ') for row in lspec_rows(self.d).values()):
+            # The shared-remote fixture already acquired the claim at first reconciliation.
+            self.assertNotIn('[claim]', out)
+            with mock.patch.dict(os.environ, LSPEC_SESSION='peer-session'):
+                out = reconcile_out(self.d, 'docs: lower the power')
+        self.assertIn(f'OPEN [claim] claim obligation {q["id"]}', out)
+
+    def test_a_reopened_obligation_is_assessed_without_a_claim(self):
+        q = self.resolve()
+        self.assertEqual(self.scan('HEAD'), [])                      # resolved at HEAD
+        edit(self.d, 'motor.html', '110 kW', '100 kW')                # the candidate changes its evidence
+        sh('git', 'add', '-A', cwd=self.d)
+        rc, out = settle(self.d, 'docs: lower the power')
+        self.assertNotIn('[claim]', out)
+        self.assertEqual(rc, 0, out)
+        trailers = lspec.json.loads(state_file(self.d, 'receipt.json').read_text())['trailers']
+        self.assertTrue(any(t.startswith('Reconciled: assessment-v1 ') and t.split()[5] == self.merge
+                            for t in trailers), trailers)              # asked and recorded, origin intact
+
+def lspec_rows(d):
+    cwd = os.getcwd(); os.chdir(d)
+    try:
+        return lspec.par_load()[0]
+    finally:
+        os.chdir(cwd)
+
+
+class ParallelFinishClaims(ParallelClaims):
+    """finish and a session's own claim (parallel.html#dl-par-finish). Trial
+    11's cap author claimed an inherited obligation, assessed it, pushed and
+    finished cleanly, and its claim stayed live on the remote: finish never
+    looked at the board. Now a clean finish marks the task finished at HEAD,
+    says the claim is still live, and prints the one command that records the
+    landing and releases the claim. Before push that command refuses and the
+    claim stays; after push the same command, unchanged, lands and releases."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.remote, ignore_errors=True)
+        sh('git', 'init', '-q', '--bare', self.remote, cwd=self.d)
+        sh('git', 'remote', 'add', 'origin', self.remote, cwd=self.d)
+        sh('git', 'push', '-q', 'origin', 'HEAD:refs/heads/main', cwd=self.d)
+        os.environ['LSPEC_SESSION'] = 'finishtest01'
+        self.addCleanup(os.environ.pop, 'LSPEC_SESSION', None)
+
+    def run_lspec(self, *argv):
+        cwd = os.getcwd(); os.chdir(self.d)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = lspec.main(['lspec', '--main', 'main.html', *argv])
+        finally:
+            os.chdir(cwd)
+        return rc, out.getvalue()
+
+    def claims_on_remote(self):
+        return sh('git', 'ls-remote', self.remote, 'refs/lspec/claims/*', cwd=self.d).split()
+
+    def test_blocked_handoff_closes_request_and_preserves_claim(self):
+        ensure_request(self.d)
+        [q] = self.scan('HEAD')
+        rc, out = self.run_lspec('claim', q['id'], '--intent', 'check the power', '--done', 'reviewed')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_lspec('finish', '--blocked', 'awaiting motor test')
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(state_file(self.d, 'request.json').exists())
+        self.assertIn('awaiting motor test', self.run_lspec('board', 'report')[1])
+        observer = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, observer, ignore_errors=True)
+        sh('git', 'clone', '-qb', 'main', self.remote, observer, cwd=self.d)
+        with mock.patch.dict(os.environ, LSPEC_SESSION='observer'):
+            self.assertIn('awaiting motor test', cli(observer, 'start')[1])
+        self.assertTrue(self.claims_on_remote())
+
+    def test_finish_names_the_live_claim_and_one_command_lands_it_after_push(self):
+        [q] = self.scan('HEAD')
+        rc, out = self.run_lspec('claim', q['id'], '--intent', 'assess the merge', '--done', 'assessed')
+        self.assertEqual(rc, 0, out)
+        task = re.search(r'(task-repair-[a-f0-9]+)', out)[1]
+        self.assertTrue(self.claims_on_remote(), 'the claim is published')
+        self.resolve()
+        do_review(self.d, 'main.html#claim')                 # the fixture's own owed review, so finish can hand off
+        head = sh('git', 'rev-parse', 'HEAD', cwd=self.d).strip()
+
+        rc, out = self.run_lspec('finish')
+        self.assertIn('CLAIMS', out)
+        self.assertIn(f'finished at {head[:12]}', out)
+        self.assertIn("its claim stays live on 'origin'", out)
+        m = re.search(rf'board state ({re.escape(task)}) landed --gen (\d+) --commit ([0-9a-f]{{12}})', out)
+        self.assertTrue(m, out)
+        land = ['board', 'state', m.group(1), 'landed', '--gen', m.group(2), '--commit', m.group(3)]
+        self.assertTrue(self.claims_on_remote(), 'a clean finish is not a landing: the claim stays')
+
+        rc, out = self.run_lspec(*land)                       # before push
+        self.assertIn(f'Checked origin/main. It does not yet contain {head[:12]}. The claim is still live. '
+                      'Retry after the commit lands. Not marked landed.', out)
+        self.assertTrue(self.claims_on_remote(), 'refused: the claim stays live')
+
+        sh('git', 'push', '-q', self.remote, 'HEAD:refs/heads/main', cwd=self.d)   # pushed, not fetched here
+        rc, out = self.run_lspec(*land)                       # the same command
+        self.assertIn('is now landed', out)
+        self.assertIn(f'landed {head[:12]} observed in origin/main', out)
+        self.run_lspec('start')
+        self.assertEqual(lspec_rows(self.d)[task[5:]]['state'], 'landed')
+        self.assertIn('0 live task(s)', self.run_lspec('board', 'report')[1])
+
+        rc, out = self.run_lspec('finish')
+        self.assertNotIn('CLAIMS', out)                       # nothing of this session's left to land
+
+
+    def test_an_unreadable_target_is_unknown_not_landed(self):
+        [q] = self.scan('HEAD')
+        rc, out = self.run_lspec('claim', q['id'], '--intent', 'assess the merge', '--done', 'assessed')
+        self.assertEqual(rc, 0, out)
+        task = re.search(r'(task-repair-[a-f0-9]+)', out)[1]
+        self.resolve()
+        do_review(self.d, 'main.html#claim')
+        rc, out = self.run_lspec('finish')
+        m = re.search(rf'board state ({re.escape(task)}) landed --gen (\d+) --commit ([0-9a-f]{{12}})', out)
+        sh('git', 'push', '-q', self.remote, 'HEAD:refs/heads/main', cwd=self.d)
+        land = ('board', 'state', m.group(1), 'landed', '--gen', m.group(2), '--commit', m.group(3))
+        sh('git', 'config', 'lspec.target', 'origin/trunk', cwd=self.d)          # a target the remote lacks
+        rc, out = self.run_lspec(*land)
+        self.assertIn("cannot read origin/trunk from 'origin'", out)
+        self.assertIn('whether it landed is unknown. Not marked landed.', out)
+        sh('git', 'config', '--unset', 'lspec.target', cwd=self.d)
+        sh('git', 'remote', 'set-url', 'origin', self.remote + '-gone', cwd=self.d)  # the remote itself unreachable
+        rc, out = self.run_lspec(*land)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('no configured remote matches the published claim; ownership unknown', out)
+        self.assertEqual(lspec_rows(self.d)[m.group(1)[5:]]['state'], 'finished')
+        self.assertTrue(self.claims_on_remote(), 'nothing released')
+
+
+    def seed_task(self, tid, basis, branch):
+        """A second task this session holds, seeded on the board (no second obligation in this fixture)."""
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            tasks, events = lspec.par_load()
+            tasks[tid] = dict(owner='finishtest01', gen=1, branch=branch, basis=basis, covers='obligation seeded',
+                              start_evidence='', intent='a second repair', state='active', proof='',
+                              done='the second relationship holds', remote='')
+            lspec.par_log(events, tid, 1, 'claim by finishtest01')
+            lspec.par_save(tasks, events)
+        finally:
+            os.chdir(cwd)
+
+    def finish_the_repair(self):
+        [q] = self.scan('HEAD')
+        rc, out = self.run_lspec('claim', q['id'], '--intent', 'assess the merge', '--done', 'assessed')
+        self.assertEqual(rc, 0, out)
+        self.resolve()
+        do_review(self.d, 'main.html#claim')
+        return self.run_lspec('finish')[1]
+
+    def test_finishing_the_repair_leaves_a_blocked_task_blocked_with_its_reason(self):
+        self.seed_task('second', sh('git', 'rev-parse', '--short', 'HEAD', cwd=self.d).strip(), 'x')
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            lspec.par_change_state('second', 'blocked', 1, evidence='waiting on the user to decide the cap')
+        finally:
+            os.chdir(cwd)
+        out = self.finish_the_repair()
+        rows = lspec_rows(self.d)
+        self.assertEqual(rows['second']['state'], 'blocked')
+        self.assertEqual(rows['second']['proof'], 'blocked: waiting on the user to decide the cap')
+        self.assertIn('task-second (gen 1) stays blocked (waiting on the user to decide the cap)', out)
+        repair = next(t for t in rows if t != 'second')
+        self.assertEqual(rows[repair]['state'], 'finished')
+        self.assertIn(f'board state task-{repair} landed', out)
+        self.assertNotIn('board state task-second', out)
+
+    def test_a_second_task_on_the_same_basis_without_evidence_stays_active_until_its_owner_finishes_it(self):
+        basis = sh('git', 'rev-parse', '--short', 'HEAD', cwd=self.d).strip()      # the repair's claim basis too
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            tasks, events = lspec.par_load()
+            tasks['general'] = dict(owner='finishtest01', gen=1, branch='x', basis=basis,
+                                    covers='general: update the cooling note', start_evidence='',
+                                    intent='a general task', state='active', proof='',
+                                    done='the cooling note names the measured airflow', remote='')
+            lspec.par_log(events, 'general', 1, 'claim by finishtest01')
+            lspec.par_save(tasks, events)
+        finally:
+            os.chdir(cwd)
+        out = self.finish_the_repair()
+        rows = lspec_rows(self.d)
+        self.assertEqual(rows['general']['basis'], [r for t, r in rows.items() if t != 'general'][0]['basis'])
+        self.assertEqual(rows['general']['state'], 'active')
+        self.assertIn(f'task-general (gen 1) stays active: no obligation pending at its basis {basis}', out)
+        self.assertIn('done when: the cooling note names the measured airflow', out)
+        repair = next(t for t in rows if t != 'general')
+        self.assertEqual(rows[repair]['state'], 'finished')
+        m = re.search(r'board state task-general finished --gen 1 --commit ([0-9a-f]{12})', out)
+        self.assertTrue(m, out)
+        rc, out = self.run_lspec('board', 'state', 'task-general', 'finished', '--gen', '1', '--commit', m.group(1))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lspec_rows(self.d)['general']['state'], 'finished')   # only when its owner says so
+
+    def test_an_active_task_claimed_outside_heads_history_stays_active(self):
+        G = self.G
+        sh(*G, 'checkout', '-q', '-b', 'elsewhere', 'y', cwd=self.d)
+        edit(self.d, 'motor.html', '110 kW', '100 kW'); commit(self.d, 'docs: elsewhere')
+        away = sh('git', 'rev-parse', '--short', 'HEAD', cwd=self.d).strip()
+        sh(*G, 'checkout', '-q', 'x', cwd=self.d)
+        self.seed_task('second', away, 'elsewhere')
+        out = self.finish_the_repair()
+        rows = lspec_rows(self.d)
+        self.assertEqual(rows['second']['state'], 'active')
+        self.assertEqual(rows['second']['proof'], '')
+        self.assertIn(f'task-second (gen 1) stays active: claimed on elsewhere at {away}, which HEAD does not contain', out)
+        self.assertIn('done when: the second relationship holds', out)
+        repair = next(t for t in rows if t != 'second')
+        self.assertEqual(rows[repair]['state'], 'finished')
+        self.assertNotIn('board state task-second', out)
+
+
+class ParallelAttribution(unittest.TestCase):
+    """start and reconcile name the parent that carries a dropped change, and
+    the commit that made it only when history establishes one
+    (parallel.html#watch-parattrib). Trial 12: the branch's status clause came
+    from 3aa626d, but its tip d045753 (the fence) was named as the change's
+    author, beside the fence's subject."""
+    BASE = '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">\n<title>Drive &mdash; Living Specification</title>\n<link rel="stylesheet" href="lspec.css">\n</head><body><main>\n\n<h1>Drive</h1>\n<p id="status">Status: forward design. Locked: the motor (<a href="#dl-motor">dl-motor</a>). Open: none. Top risk: demand outgrowing capacity (<a href="#c-demand">c-demand</a>). This status line is a derived view; re-derive it whole from the locked list, open items and top-risk source.</p>\n<p id="directive">Ethos: never let demand exceed capacity.</p>\n<p id="conventions">Conventions: read main whole before acting. Every value lives once in Key Parameters.\n  Status tokens: <code>confirmed / provisional; locked / open; WATCH</code>.\n  Git holds history. Commit types: <code data-commit-types>docs fix seed audit review</code>.</p>\n\n<h2 id="params">Key Parameters</h2>\n<table><tr><th>Parameter</th><th>Value</th><th>Status</th></tr>\n<tr id="kp-capacity"><td>Motor capacity</td><td>90 kW</td><td>locked (<a href="#dl-motor">dl-motor</a>)</td></tr>\n</table>\n\n<h2 id="log">Decision Log</h2>\n<table><tr><th>Selection</th><th>Rejected / Replaced</th><th>Reason</th></tr>\n<tr id="dl-motor"><td><code>dl-motor</code> One motor sized by capacity</td><td>Two smaller motors</td><td>One motor is simpler to cool and control.</td></tr>\n</table>\n\n<h2 id="fence">Out of Scope</h2>\n<p>Regenerative braking, battery storage and telemetry.</p>\n\n<h2 id="claims">Claims</h2>\n<p id="c-demand">Demand is 110 kW and must not exceed <a rel="depends-on" href="#kp-capacity">motor capacity</a>.</p>\n\n</main></body></html>\n'
+    ST0 = 'Top risk: demand outgrowing capacity (<a href="#c-demand">c-demand</a>).'
+    ST_HALF = 'Top risk: demand outgrowing capacity (<a href="#c-demand">c-demand</a>): current demand of 110 kW.'
+    ST_LATE = ('Top risk: demand outgrowing capacity (<a href="#c-demand">c-demand</a>): current demand of 110 kW already '
+               'exceeds the single locked motor.')
+    ST_CAP = 'Top risk: demand outgrowing capacity, now capped at it (<a href="#c-demand">c-demand</a>).'
+    F0 = '<p>Regenerative braking, battery storage and telemetry.</p>'
+    F1 = '<p>Regenerative braking, battery storage, telemetry and remote diagnostics.</p>'
+
+    def git(self, *a):
+        return sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'core.hooksPath=/dev/null', *a, cwd=self.d)
+
+    def change(self, a, b, msg):
+        f = Path(self.d, 'main.html'); s = f.read_text(); assert s.count(a) == 1, a
+        f.write_text(s.replace(a, b)); self.git('add', '-A'); self.git('commit', '-qm', msg)
+        return self.git('rev-parse', 'HEAD').strip()
+
+    def build(self, steps):
+        """Branch submit/demand-risk makes STEPS (pairs of old, new, subject) then the fence; main caps."""
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        sh('git', 'init', '-q', '-b', 'main', cwd=self.d)
+        Path(self.d, 'main.html').write_text(self.BASE); self.git('add', '-A'); self.git('commit', '-qm', 'docs: base')
+        self.git('checkout', '-qb', 'submit/demand-risk')
+        made = [self.change(a, b, m) for a, b, m in steps]
+        tip = self.change(self.F0, self.F1, 'docs: fence out remote diagnostics')
+        self.git('checkout', '-q', 'main')
+        self.change(self.ST0, self.ST_CAP, 'docs: cap demand at the locked motor capacity')
+        self.git('merge', '-q', '--no-commit', '--no-ff', '-X', 'ours', 'submit/demand-risk')
+        return made, tip
+
+    def start_line(self):
+        rc, out = cli(self.d, 'start')
+        return [l.strip() for l in out.splitlines() if l.startswith('    main.html#status')]
+
+    def disposition_item(self):
+        cli(self.d, 'reconcile', '--subject', 'docs: merge submit/demand-risk')
+        for n in range(40):
+            rc, out = cli(self.d, 'reconcile', '--next')
+            kind = re.search(r'ITEM \d+ of \d+ \[([\w-]+)\]', out).group(1)
+            if kind == 'disposition':
+                return out
+            tok = re.search(r'token: (\w+)', out).group(1)
+            cli(self.d, 'reconcile', '--tick', tok, *reply_argv(self.d, out, DEFAULT_ANSWERS[kind](n)))
+        raise AssertionError('no disposition item')
+
+    def test_trial12_names_the_carrying_tip_and_the_commit_that_made_the_change(self):
+        [made], tip = self.build([(self.ST0, self.ST_LATE, 'docs: state current demand in the top risk')])
+        self.assertEqual(self.start_line(), [
+            f'main.html#status — present in MERGE_HEAD {tip[:7]}, introduced by {made[:7]} '
+            '(docs: state current demand in the top risk); the staged result has other text there'])
+        item = self.disposition_item()
+        self.assertIn(f'present in: {tip}', item)
+        self.assertIn(f'introduced by: {made[:7]} (docs: state current demand in the top risk)', item)
+        self.assertNotIn(f'introduced by: {tip}', item)
+        self.assertIn('ordered parents: ' + self.git('rev-parse', 'HEAD').strip() + ', ' + tip, item)
+
+    def test_several_contributing_commits_name_the_source_parent_alone(self):
+        made, tip = self.build([(self.ST0, self.ST_HALF, 'docs: name current demand'),
+                                (self.ST_HALF, self.ST_LATE, 'docs: say it exceeds the motor')])
+        self.assertEqual(self.start_line(), [
+            f'main.html#status — present in MERGE_HEAD {tip[:7]}; the staged result has other text there'])
+        item = self.disposition_item()
+        self.assertIn(f'present in: {tip}', item)
+        self.assertNotIn('introduced by', item)
+
+    def test_attribution_does_not_enter_the_record(self):
+        [made], tip = self.build([(self.ST0, self.ST_LATE, 'docs: state current demand in the top risk')])
+        cwd = os.getcwd(); os.chdir(self.d)
+        try:
+            parents = [self.git('rev-parse', 'HEAD').strip(), tip]
+            [q] = lspec.par_dispositions(parents, self.git('write-tree').strip())
+        finally:
+            os.chdir(cwd)
+        self.assertNotIn('origin', q)
+        self.assertEqual(q['by'], [tip])
+
+
+class ParallelStartNotice(unittest.TestCase):
+    """start on a paused merge names what the staged result drops
+    (parallel.html#dl-par-notice), on trial 9's candidate: main fenced out
+    fleet scheduling, the submission added kp-airflow, extended open-cooling
+    and added c-cooling, and the staged merge omits only c-cooling. The notice
+    names that loss and not the kept fence; restored and restaged, it is gone."""
+    BASE = '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">\n<title>Drive &mdash; Living Specification</title>\n<link rel="stylesheet" href="lspec.css">\n</head><body><main>\n\n<h1>Drive</h1>\n<p id="status">Status: forward design. Locked: the motor (<a href="#dl-motor">dl-motor</a>) and the demand cap (<a href="#dl-demand">dl-demand</a>). Open: 1 item, the motor\'s cooling airflow at full load (<a href="#open-cooling">open-cooling</a>). Top risk: demand outgrowing capacity, now capped at it (<a href="#c-demand">c-demand</a>). This status line is a derived view; re-derive it whole from the locked list, open items and top-risk source.</p>\n<p id="directive">Ethos: never let demand exceed capacity, even briefly.</p>\n<p id="conventions">Conventions: read main whole before acting. Every value lives once in Key Parameters.\n  Status tokens: <code>confirmed / provisional; locked / open; WATCH</code>.\n  Git holds history. Commit types: <code data-commit-types>docs fix seed audit review</code>.</p>\n\n<h2 id="params">Key Parameters</h2>\n<table><tr><th>Parameter</th><th>Value</th><th>Status</th></tr>\n<tr id="kp-capacity"><td>Motor capacity</td><td>90 kW</td><td>locked (<a href="#dl-motor">dl-motor</a>)</td></tr>\n</table>\n\n<h2 id="open">Open Items</h2>\n<table><tr><th>Item</th><th>Gates</th><th>Needed to close</th></tr>\n<tr id="open-cooling"><td><code>open-cooling</code> The motor\'s cooling airflow at full load is unmeasured.</td><td>The motor decision (<a href="#dl-motor">dl-motor</a>).</td><td>A measured cooling airflow at full load.</td></tr>\n</table>\n\n<h2 id="log">Decision Log</h2>\n<table><tr><th>Selection</th><th>Rejected / Replaced</th><th>Reason</th></tr>\n<tr id="dl-motor"><td><code>dl-motor</code> One motor sized by capacity</td><td>Two smaller motors</td><td>One motor is simpler to cool and control.</td></tr>\n<tr id="dl-demand"><td><code>dl-demand</code> Demand capped at motor capacity</td><td>Demand of 110 kW; a larger motor</td><td>Demand yields to capacity: the motor is locked (<a href="#dl-motor">dl-motor</a>), so demand is held to it.</td></tr>\n</table>\n\n<h2 id="fence">Out of Scope</h2>\n<p>Regenerative braking, battery storage, telemetry and remote diagnostics.</p>\n\n<h2 id="claims">Claims</h2>\n<p id="c-demand">Demand is capped at <a rel="depends-on" href="#kp-capacity">motor capacity</a> and must not exceed it (<a href="#dl-demand">dl-demand</a>).</p>\n\n</main></body></html>\n'
+    KP = ('<tr id="kp-capacity"><td>Motor capacity</td><td>90 kW</td><td>locked (<a href="#dl-motor">dl-motor</a>)</td></tr>\n')
+    AIRFLOW = ('<tr id="kp-airflow"><td>Cooling airflow at full load</td><td>unmeasured</td>'
+               '<td>open (<a href="#open-cooling">open-cooling</a>)</td></tr>\n')
+    CLOSE = '<td>A measured cooling airflow at full load.</td>'
+    CLOSE_S = '<td>A measured cooling airflow at full load, recorded in <a href="#kp-airflow">kp-airflow</a>.</td>'
+    CLAIMS = '<h2 id="claims">Claims</h2>\n'
+    COOLING = ('<p id="c-cooling">At full load, cooling must hold the motor\'s winding below its rated temperature; '
+               'until the airflow is measured (<a href="#open-cooling">open-cooling</a>), the motor is not run at full load for long.</p>\n')
+    FENCE = '<p>Regenerative braking, battery storage, telemetry and remote diagnostics.</p>'
+    FENCE_M = '<p>Regenerative braking, battery storage, telemetry, remote diagnostics and fleet scheduling.</p>'
+
+    def git(self, *a):
+        return sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', *a, cwd=self.d)
+
+    def write(self, text):
+        Path(self.d, 'spec.html').write_text(text)
+        self.git('add', 'spec.html')
+
+    def submitted(self, text):
+        return (text.replace(self.KP, self.KP + self.AIRFLOW).replace(self.CLOSE, self.CLOSE_S)
+                .replace(self.CLAIMS, self.CLAIMS + self.COOLING))
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        sh('git', 'init', '-q', '-b', 'main', cwd=self.d)
+        self.write(self.BASE); self.git('commit', '-qm', 'docs: base')
+        self.git('checkout', '-qb', 'submit/cooling-detail')
+        self.write(self.submitted(self.BASE)); self.git('commit', '-qm', 'docs: record cooling airflow and the full-load cooling claim')
+        self.git('checkout', '-q', 'main')
+        self.write(self.BASE.replace(self.FENCE, self.FENCE_M)); self.git('commit', '-qm', 'docs: fence out fleet scheduling')
+        self.git('merge', '-q', '--no-commit', '--no-ff', 'submit/cooling-detail')
+        self.merged = Path(self.d, 'spec.html').read_text()
+        self.assertEqual(self.merged, self.submitted(self.BASE.replace(self.FENCE, self.FENCE_M)))
+
+    def notice(self):
+        cwd = os.getcwd(); os.chdir(self.d)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                lspec.main(['lspec', '--main', 'spec.html', 'start'])
+        finally:
+            os.chdir(cwd)
+        lines = out.getvalue().splitlines()
+        at = next(i for i, l in enumerate(lines) if l.startswith('MERGE PAUSED'))
+        end = next((i for i in range(at, len(lines)) if not lines[i].strip()), len(lines))
+        return '\n'.join(lines[at:end])
+
+    def test_start_names_the_omitted_claim_and_not_the_kept_fence(self):
+        self.write(self.merged.replace(self.COOLING, ''))
+        n = self.notice()
+        self.assertIn('omits 1 change', n)
+        self.assertIn('spec.html#c-cooling — present in MERGE_HEAD', n)
+        self.assertIn('"At full load, cooling must hold the motor\'s winding', n)
+        self.assertIn('Was that intentional?', n)
+        named = [l.strip() for l in n.splitlines() if l.startswith('    ') and not l.startswith('      ')]
+        mh = self.git('rev-parse', '--short=7', 'MERGE_HEAD').strip()
+        self.assertEqual(named, ['spec.html#c-cooling — present in MERGE_HEAD %s, introduced by %s '
+                                 '(docs: record cooling airflow and the full-load cooling claim); not in the staged result'
+                                 % (mh, mh)])
+        self.assertNotIn('Regenerative', n)          # the kept fence passage is not flagged
+
+    def test_restored_and_restaged_the_notice_is_gone(self):
+        self.write(self.merged.replace(self.COOLING, ''))
+        self.assertIn('c-cooling', self.notice())
+        self.write(self.merged)
+        n = self.notice()
+        self.assertIn('keeps every change', n)
+        self.assertNotIn('c-cooling', n)
+        self.assertNotIn('omits', n)
+
+
+# ------------------------------------------------- several agents, one collection
+#
+# The requirements for parallel work (parallel.html): each test names the
+# requirement it holds. A shared bare repository stands in for the project's
+# host; each agent works in its own clone under its own session; "host"
+# merges, squashes and rebases are made in a scratch clone with no hooks, as a
+# hosting service makes them.
+
+
+@acceptance
+class ParallelTeam(unittest.TestCase):
+    HOOKS, ALL = HookIntegration.HOOKS, HookIntegration.ALL
+    setUp, tearDown, track = HookIntegration.setUp, HookIntegration.tearDown, HookIntegration.track
+    install, hrepo, oob, gcommit = (HookIntegration.install, HookIntegration.hrepo, HookIntegration.oob,
+                                    HookIntegration.gcommit)
+    G = ('git', '-c', 'user.email=t@t', '-c', 'user.name=t')
+    ANSWERS = {'cross-parent': ['holds', 'the claim and the motor rating agree in the candidate'],
+               'disposition': ['intended', 'main.html#claim', 'the combined text supersedes it']}
+
+    # -- fixtures ---------------------------------------------------------------
+
+    def server(self):
+        """A shared bare repository seeded through the gate, and its branch."""
+        seed = self.hrepo()
+        srv = self.track(tempfile.mkdtemp()) + '/shared.git'
+        sh('git', 'clone', '-q', '--bare', seed, srv, cwd=seed)
+        return srv, sh('git', 'rev-parse', '--abbrev-ref', 'HEAD', cwd=seed).strip()
+
+    def clone(self, srv, name='origin'):
+        w = self.track(tempfile.mkdtemp()) + '/w'
+        sh('git', 'clone', '-q', '-o', name, srv, w, cwd=os.path.dirname(w))
+        self.install(w, *self.ALL)
+        return w
+
+    @contextlib.contextmanager
+    def session(self, name):
+        with mock.patch.dict(os.environ, LSPEC_SESSION=name):
+            yield
+
+    def run_as(self, who, d, *argv):
+        with self.session(who):
+            return cli(d, *argv)
+
+    def agent_commit(self, who, d, msg, add=None, answers=None):
+        with self.session(who):
+            if add is not None:
+                sh('git', 'add', '--', *add, cwd=d)
+            rc, log = settle(d, msg, answers=dict(self.ANSWERS, **(answers or {})))
+            r = subprocess.run([*self.G, 'commit', '--allow-empty', '--no-edit', '-m', msg],
+                               cwd=d, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, log + r.stdout + r.stderr)
+        return log
+
+    def finish(self, who, d):
+        rc, out = self.run_as(who, d, 'finish')
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def task_of(self, out):
+        return re.search(r'task-(work-[0-9a-f]+|repair-[0-9a-f]+)', out).group(0)
+
+    def host(self, srv, branch, how, source, check_candidate=False):
+        """Land SOURCE (a branch on the server) on BRANCH the way a hosting
+        service does: a merge commit, a squash or a rebase, outside the gate."""
+        h = self.track(tempfile.mkdtemp()) + '/h'
+        sh('git', 'clone', '-q', srv, h, cwd=os.path.dirname(h))
+        G = (*self.G, '-c', 'core.hooksPath=/dev/null')
+        sh(*G, 'checkout', '-q', branch, cwd=h)
+        if how == 'merge':
+            sh(*G, 'merge', '-q', '--no-ff', '-m', f'Merge pull request from {source}', f'origin/{source}', cwd=h)
+        elif how == 'squash':
+            sh(*G, 'merge', '-q', '--squash', f'origin/{source}', cwd=h)
+            sh(*G, 'commit', '-q', '-m', f'{source} (#1)', cwd=h)
+        elif how == 'rebase':
+            sh(*G, 'checkout', '-q', '-b', 'replay', f'origin/{source}', cwd=h)
+            sh(*G, 'rebase', '-q', branch, cwd=h)
+            sh(*G, 'checkout', '-q', branch, cwd=h)
+            sh(*G, 'merge', '-q', '--ff-only', 'replay', cwd=h)
+        if check_candidate:
+            prev = sh('git', 'rev-parse', 'origin/' + branch, cwd=h).strip()
+            args = ('verify-integration', 'origin/' + source, 'HEAD', '--target', 'origin/' + branch)
+            rc, msg = self.run_as('merge-queue', h, *args)
+            self.assertEqual(rc, 0, msg)
+            candidate = sh('git', 'rev-parse', 'HEAD', cwd=h).strip()
+            self.assertIn(f'target {prev} candidate {candidate}', msg)
+            ref = 'refs/heads/' + branch
+            sh(*G, 'push', '-q', '--force-with-lease=' + ref + ':' + prev, 'origin', candidate + ':' + ref, cwd=h)
+        else:
+            sh(*G, 'push', '-q', 'origin', branch, cwd=h)
+        return sh('git', 'rev-parse', branch, cwd=h).strip()
+
+    def push(self, d, branch, ref=None):
+        r = subprocess.run(['git', 'push', '-q', 'origin', f'HEAD:refs/heads/{ref or branch}'], cwd=d,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    # -- the solo path ----------------------------------------------------------
+
+    def test_solo_agent_with_an_origin_sees_no_board_and_commits_as_before(self):
+        """Solo acceptance; workflow 1; C3: no peers and nothing outstanding:
+        start prints no coordination, an ordinary commit goes straight
+        through, finish names no claim."""
+        srv, branch = self.server()
+        a = self.clone(srv)
+        rc, out = self.run_as('solo', a, 'start')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('COORDINATION', out)
+        self.assertNotIn('PARALLEL WORK', out)
+        edit(a, 'motor.html', '120 kW', '125 kW')
+        log = self.agent_commit('solo', a, 'docs: uprate the motor', add=['motor.html'])
+        self.assertNotIn('[claim]', log)
+        self.push(a, branch)
+        out = self.finish('solo', a)
+        self.assertNotIn('CLAIMS', out)
+        self.assertNotIn('COORDINATION', out)
+        board = Path(a, '.git', 'lspec', 'board.html')
+        self.assertFalse(board.exists() and 'id="task-' in board.read_text())
+
+    def test_separate_claim_remote_does_not_receive_the_proposal_branch(self):
+        srv, branch = self.server()
+        board = self.track(tempfile.mkdtemp()) + '/coord.git'
+        sh('git', 'init', '-q', '--bare', board, cwd=os.path.dirname(board))
+        a, b = self.clone(srv), self.clone(srv)
+        for d in (a, b):
+            sh('git', 'remote', 'add', 'coord', board, cwd=d)
+            for key in ('lspec.claimremote', 'lspec.claimremotes'):
+                sh('git', 'config', key, 'coord', cwd=d)
+        sh('git', 'checkout', '-qb', 'proposal', cwd=a)
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'Clarify title', '--scope', 'motor.html',
+                              '--done', 'Title clarified')
+        self.assertEqual(rc, 0, out)
+        task = self.task_of(out)
+        self.assertIn(task, self.run_as('bob', b, 'start')[1])
+        edit(a, 'motor.html', '>Motor</h1>', '>Motor unit</h1>')
+        self.agent_commit('alice', a, 'docs: clarify title', add=['motor.html'])
+        rc, out = self.run_as('alice', a, 'submit', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('from origin/proposal into origin/' + branch, out)
+        self.assertTrue(sh('git', 'ls-remote', srv, 'refs/heads/proposal', cwd=b))
+        self.assertFalse(sh('git', 'ls-remote', board, 'refs/heads/*', cwd=b))
+
+    def test_unannounced_clones_race_for_the_same_review(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        self.push(a, branch)
+        b = self.clone(srv)
+        agents = [('alice', a), ('bob', b)]
+        for who, checkout in agents:
+            self.run_as(who, checkout, 'start')
+        processes = [subprocess.Popen([sys.executable, 'lspec.py', '--main', 'main.html',
+                                       'review', 'main.html#claim'], cwd=d,
+                                      env=dict(os.environ, LSPEC_SESSION=who), stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True) for who, d in agents]
+        logs = [process.communicate(timeout=60)[0] for process in processes]
+        claims = sh('git', 'ls-remote', srv, 'refs/lspec/claims/*', cwd=a).splitlines()
+        self.assertEqual(len(claims), 1, logs)
+        owner = lspec.json.loads(sh('git', '--git-dir', srv, 'cat-file', 'blob', claims[0].split()[0], cwd=a))['session']
+        for who, d in agents:
+            with self.session(who):
+                rc, out = do_review(d, 'main.html#claim')
+            if who == owner:
+                self.assertEqual(rc, 0, out)
+            else:
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn('[claim]', out)
+                self.assertIn(owner, out)
+                self.assertEqual(sh('git', 'log', '-1', '--format=%s', cwd=d).strip(), 'docs: derate')
+
+        checkouts = dict(agents)
+        winner = checkouts.pop(owner)
+        other, stale = next(iter(checkouts.items()))
+        rc, msg = self.run_as(other, stale, 'start', '--solo')
+        self.assertNotEqual(rc, 0, msg)
+        self.assertIn('live or unreadable claim', msg)
+        # An explicitly local checkout still remembers the remote lease it saw.
+        sh('git', 'config', '--local', 'lspec.claimremote', 'none', cwd=stale)
+        with self.session(other):
+            rc, out = do_review(stale, 'main.html#claim')
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('restore shared coordination', out)
+        sh('git', 'config', '--unset', 'lspec.claimremote', cwd=stale)
+        self.push(winner, branch)
+        self.assertIn('is now landed', self.finish(owner, winner))
+        with self.session(other):
+            rc, out = do_review(stale, 'main.html#claim')
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('already landed', out)
+            sh('git', 'pull', '--ff-only', cwd=stale)
+            self.assertIn('REVIEW OWED: none', cli(stale, 'start')[1])
+
+    def test_solo_review_finished_before_push_is_observed_at_next_start(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        with self.session('solo'):
+            self.assertIn('announce --help', cli(a, 'start')[1])
+            rc, out = do_review(a, 'main.html#claim')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('Automatic review repair', out)
+        out = self.finish('solo', a)
+        self.assertNotIn('CLAIMS', out)
+        self.assertNotIn('PARALLEL WORK', out)
+        self.assertNotIn('board state', out)
+        self.assertIn('finished locally', out)
+        tid, row = next(iter(lspec_rows(a).items()))
+        self.assertEqual(row['state'], 'finished')
+        self.push(a, branch)
+        b = self.clone(srv, 'project')
+        rc, out = self.run_as('new-session', b, 'start')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('COORDINATION', out)
+        proof = lspec.json.loads(sh('git', '--git-dir', srv, 'cat-file', 'blob', 'refs/lspec/claims/' + tid, cwd=b))
+        self.assertEqual(proof['state'], 'landed')
+        self.assertEqual(proof['completion']['commit'], sh('git', 'rev-parse', 'HEAD', cwd=a).strip())
+        rc, out = self.run_as('solo', a, 'start')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('COORDINATION', out)
+        self.assertEqual(lspec_rows(a)[tid]['state'], 'landed')
+
+    def test_solo_request_reviews_offline_and_expires_at_finish(self):
+        srv, _ = self.server()
+        a = self.clone(srv)
+        sh('git', 'remote', 'set-url', 'origin', srv + '-gone', cwd=a)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        with self.session('solo'):
+            with mock.patch.object(lspec, 'par_remote_claims', side_effect=AssertionError('unexpected fetch')):
+                rc, out = cli(a, 'start', '--solo')
+                self.assertEqual(rc, 0, out)
+                rc, out = do_review(a, 'main.html#claim')
+                self.assertEqual(rc, 0, out)
+                rc, out = cli(a, 'finish')
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn('COORDINATION', out)
+            self.assertFalse(lspec_rows(a))
+            self.assertIn("claims on 'origin': unknown", cli(a, 'start')[1])
+
+    def test_unregistered_fork_cannot_create_a_private_repair_lease(self):
+        srv, branch = self.server()
+        m = self.clone(srv)
+        edit(m, 'motor.html', '120 kW', '110 kW')
+        self.oob(m, 'docs: derate', 'motor.html')
+        self.push(m, branch)
+        fork = self.track(tempfile.mkdtemp()) + '/fork.git'
+        sh('git', 'clone', '-q', '--bare', srv, fork, cwd=m)
+        f = self.clone(fork)
+        sh('git', 'remote', 'add', 'project', srv, cwd=f)
+        sh('git', 'config', 'lspec.projectremote', 'project', cwd=f)
+        sh('git', 'config', 'lspec.claimremote', 'origin', cwd=f)
+        sh('git', 'config', 'lspec.claimremotes', 'origin', cwd=f)
+        sh('git', 'remote', 'set-url', '--push', 'project', srv + '-read-only', cwd=f)
+        report = self.run_as('contributor', f, 'board', 'report')[1]
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', report)[1]
+        args = ('claim', rid, '--intent', 'review motor', '--done', 'rating reviewed')
+        rc, msg = self.run_as('contributor', f, *args)
+        self.assertNotEqual(rc, 0, msg)
+        self.assertIn('.lspec/repair-remotes', msg)
+        self.assertFalse(sh('git', 'ls-remote', fork, 'refs/lspec/claims/*', cwd=f))
+        rc, msg = self.run_as('maintainer', m, *args)
+        self.assertEqual(rc, 0, msg)
+        self.assertIn('held by session maintainer', self.run_as('contributor', f, 'board', 'report')[1])
+
+    def test_enrolled_forks_race_without_write_access_to_each_other_or_main(self):
+        srv, branch = self.server()
+        seed = self.clone(srv)
+        forks = [self.track(tempfile.mkdtemp()) + '/fork.git' for _ in range(2)]
+        for fork in forks:
+            sh('git', 'clone', '-q', '--bare', srv, fork, cwd=seed)
+        Path(seed, '.lspec').mkdir(exist_ok=True)
+        Path(seed, '.lspec/repair-remotes').write_text('\n'.join(forks) + '\n')
+        edit(seed, 'motor.html', '120 kW', '110 kW')
+        self.oob(seed, 'docs: derate and enroll the repair publishers', 'motor.html', '.lspec/repair-remotes')
+        self.push(seed, branch)
+        clones = [self.clone(fork) for fork in forks]
+        for d in clones:
+            sh('git', 'remote', 'add', 'upstream', srv, cwd=d)
+            sh('git', 'pull', '-q', '--ff-only', 'upstream', branch, cwd=d)
+            sh('git', 'remote', 'set-url', '--push', 'upstream', srv + '-read-only', cwd=d)
+            sh('git', 'config', 'lspec.claimremotes', 'origin', cwd=d)
+        # A fresh maintainer also needs readable aliases for all enrolled forks.
+        for index, fork in enumerate(forks):
+            sh('git', 'remote', 'add', 'fork' + str(index), fork, cwd=seed)
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('maint', seed, 'board', 'report')[1])[1]
+        args = ('claim', rid, '--intent', 'review motor', '--done', 'rating reviewed')
+        for d, peer in zip(clones, reversed(forks)):
+            rc, msg = self.run_as('reader', d, *args)
+            self.assertNotEqual(rc, 0, msg)
+            self.assertIn('add a Git remote', msg)
+            sh('git', 'remote', 'add', 'peer', peer, cwd=d)
+            sh('git', 'remote', 'set-url', '--push', 'peer', peer + '-read-only', cwd=d)
+        # Hold both receive processes at the first publication. Both clients have
+        # now read an empty board and can write only to their respective forks.
+        sync = Path(self.track(tempfile.mkdtemp()))
+        for i, fork in enumerate(forks):
+            hook = Path(fork, 'hooks/pre-receive')
+            hook.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nimport time, sys\n'
+                            f'Path({str(sync / str(i))!r}).touch()\n'
+                            f'for _ in range(500):\n if Path({str(sync / str(1-i))!r}).exists(): break\n'
+                            ' time.sleep(0.02)\nelse: sys.exit(1)\n')
+            hook.chmod(0o755)
+        agents = list(zip(('alice', 'bob'), clones))
+        procs = [subprocess.Popen([sys.executable, 'lspec.py', '--main', 'main.html', *args],
+                                  cwd=d, env=dict(os.environ, LSPEC_SESSION=who),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for who, d in agents]
+        logs = [proc.communicate(timeout=60)[0] for proc in procs]
+        self.assertEqual(set(p.name for p in sync.iterdir()), {'0', '1'}, logs)
+        wins = [i for i, proc in enumerate(procs) if proc.returncode == 0]
+        self.assertLessEqual(len(wins), 1, logs)
+        if not wins:  # Both saw the competing reservation and withdrew.
+            self.assertEqual(self.run_as('alice', clones[0], *args)[0], 0, logs)
+            wins = [0]
+        winner = wins[0]
+        loser, checkout = agents[1 - winner]
+        rc, msg = self.run_as(loser, checkout, *args)
+        self.assertNotEqual(rc, 0, msg)
+        self.assertIn(agents[winner][0], msg)
+        refs = [sh('git', 'ls-remote', fork, 'refs/lspec/claims/repair-*', cwd=seed).splitlines() for fork in forks]
+        self.assertEqual([len(rows) for rows in refs], [int(winner == i) for i in range(2)])
+        self.assertIn('held by session ' + agents[winner][0], self.run_as('maint', seed, 'board', 'report')[1])
+
+    def test_live_claims_on_different_forks_ignore_clock_skew(self):
+        def claims(remote):
+            owner = 'bob' if remote == 'fork-b' else 'alice'
+            clock = '2001' if owner == 'bob' else '2099'
+            return {'repair': dict(session=owner, gen=1, sha=owner, nonce=owner,
+                                   claimed=clock, state='active', via=remote)}
+        sources = ['fork-a', 'fork-b', 'mirror-a']
+        with mock.patch.object(lspec, 'par_remote_claims', side_effect=claims):
+            for order in (sources, list(reversed(sources))):
+                rows, unknown = lspec.par_all_claims(order)
+                self.assertFalse(unknown)
+                self.assertEqual(rows['repair']['contested']['session'], 'bob')
+        def released(remote):
+            rows = claims(remote)
+            if remote != 'fork-b':
+                rows['repair']['state'] = 'released'
+            return rows
+        with mock.patch.object(lspec, 'par_remote_claims', side_effect=released):
+            rows, _ = lspec.par_all_claims(sources)
+        self.assertEqual(rows['repair']['session'], 'bob')
+        self.assertNotIn('contested', rows['repair'])
+
+    def test_offline_review_with_an_explicit_single_writer(self):
+        srv, _ = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        sh('git', 'remote', 'set-url', 'origin', srv + '-gone', cwd=a)
+        rc, out = self.run_as('solo', a, 'start')
+        self.assertIn("claims on 'origin': unknown", out)
+        self.assertIn('git config --local lspec.claimremote none', out)
+        self.assertNotIn('PARALLEL WORK', out)
+        with self.session('solo'):
+            rc, out = do_review(a, 'main.html#claim')
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('cannot be read', out)
+            sh('git', 'config', '--local', 'lspec.claimremote', 'none', cwd=a)
+            rc, out = do_review(a, 'main.html#claim')
+            self.assertEqual(rc, 0, out)
+        self.assertFalse(lspec_rows(a))
+        self.assertEqual(sh('git', 'log', '-1', '--format=%s', cwd=a).strip(), 'review: main.html#claim')
+
+    def test_unannounced_linked_worktrees_share_the_first_repair(self):
+        a = self.hrepo()
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        b = self.track(tempfile.mkdtemp()) + '/worktree'
+        sh('git', 'worktree', 'add', '-q', '-b', 'second-review', b, 'HEAD', cwd=a)
+        with self.session('alice'):
+            rc, out = do_review(a, 'main.html#claim')
+            self.assertEqual(rc, 0, out)
+        with self.session('bob'):
+            rc, out = do_review(b, 'main.html#claim')
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn('session alice', out)
+
+    # -- announcing ordinary work -----------------------------------------------
+
+    def test_announce_on_a_clean_collection_is_seen_by_a_joining_clone(self):
+        """C2, C3, C5: the first agent announces while alone, with nothing
+        outstanding; a second clone's start shows who, what, where, from which
+        revision, the done condition and the state."""
+        srv, branch = self.server()
+        a, b = self.clone(srv), self.clone(srv)
+        self.run_as('alice', a, 'start')
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'state the drive requirement precisely',
+                              '--scope', 'main.html#claim', '--done', 'the claim names the power it needs')
+        self.assertEqual(rc, 0, out)
+        self.assertIn("published to 'origin'", out)
+        task = self.task_of(out)
+        basis = sh('git', 'rev-parse', '--short', 'HEAD', cwd=a).strip()
+        rc, out = self.run_as('bob', b, 'start')
+        self.assertIn('COORDINATION', out)
+        self.assertIn(f'{task} [work, active] session alice · gen 1 on {branch} from {basis}', out)
+        self.assertIn('scope: main.html#claim', out)
+        self.assertIn('intent: state the drive requirement precisely', out)
+        self.assertIn('done when: the claim names the power it needs', out)
+
+    def test_overlapping_announcements_are_reported_and_never_refused(self):
+        """C4: ordinary overlap is advisory."""
+        srv, _ = self.server()
+        a, b = self.clone(srv), self.clone(srv)
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'reword the claim', '--scope', 'main.html',
+                              '--done', 'reworded')
+        self.assertEqual(rc, 0, out)
+        task = self.task_of(out)
+        rc, out = self.run_as('bob', b, 'announce', '--intent', 'tighten the claim', '--scope', 'main.html#claim',
+                              '--done', 'tightened')
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f'overlaps {task}', out)
+        self.assertIn('nothing is refused', out)
+        rc, out = self.run_as('carol', b, 'announce', '--intent', 'motor notes', '--scope', 'motor.html',
+                              '--done', 'noted')
+        self.assertNotIn('overlaps', out)
+
+    # -- one owner for a repair -------------------------------------------------
+
+    def test_an_owed_review_has_one_owner_while_peers_are_present(self):
+        """C4: two agents answering the same review obligation is refused;
+        the owner records it, the other may still finish independent work."""
+        srv, branch = self.server()
+        seed = self.clone(srv)
+        edit(seed, 'motor.html', '120 kW', '110 kW')
+        self.oob(seed, 'docs: derate outside the gate', 'motor.html')       # leaves main.html#claim owing review
+        self.push(seed, branch)
+        a, b = self.clone(srv), self.clone(srv)
+        rc, out = self.run_as('alice', a, 'start')
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('alice', a, 'board', 'report')[1]).group(1)
+        rc, out = self.run_as('alice', a, 'claim', rid, '--intent', 'review the claim', '--done', 'reviewed')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_as('bob', b, 'claim', rid, '--intent', 'me too', '--done', 'reviewed')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('claimed via', out)
+        with self.session('bob'):
+            ensure_request(b)
+            rc, out = do_review(b, 'main.html#claim')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f'claim owed review {rid}', out)
+        with self.session('alice'):
+            ensure_request(a)
+            rc, out = do_review(a, 'main.html#claim')
+        self.assertEqual(rc, 0, out)
+
+    def test_a_board_or_remote_that_cannot_be_read_is_unknown(self):
+        """C5: a failed read never reads as available work."""
+        srv, _ = self.server()
+        a = self.clone(srv)
+        sh('git', 'remote', 'set-url', 'origin', srv + '-gone', cwd=a)
+        rc, out = self.run_as('alice', a, 'start')
+        self.assertIn("claims on 'origin': unknown (could not be read). Do not read this as unclaimed.", out)
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'x', '--scope', 'main.html', '--done', 'y')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('not announced', out)
+
+    def test_a_fork_contributor_and_upstream_see_each_other(self):
+        """C5, I3: a contributor who can push only to a fork publishes there
+        and reads upstream; upstream, with the fork added as a remote, reads
+        it. Two claims on one repair through two remotes resolve to one owner."""
+        srv, branch = self.server()
+        fork = self.track(tempfile.mkdtemp()) + '/fork.git'
+        sh('git', 'clone', '-q', '--bare', srv, fork, cwd=os.path.dirname(fork))
+        f = self.clone(fork)                                   # the contributor: origin is the fork
+        sh('git', 'remote', 'add', 'upstream', srv, cwd=f)
+        sh('git', 'fetch', '-q', 'upstream', cwd=f)
+        m = self.clone(srv)                                    # the maintainer: origin is upstream
+        sh('git', 'remote', 'add', 'fork', fork, cwd=m)
+        rc, out = self.run_as('maint', m, 'announce', '--intent', 'upstream work', '--scope', 'motor.html',
+                              '--done', 'done')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_as('contrib', f, 'announce', '--intent', 'fork work', '--scope', 'main.html',
+                              '--done', 'done')
+        self.assertIn("published to 'origin'", out)
+        self.assertIn('upstream work', self.run_as('contrib', f, 'board', 'report')[1])
+        self.assertIn('fork work', self.run_as('maint', m, 'board', 'report')[1])
+        self.assertEqual(lspec_land_target(f), 'upstream/' + branch)   # a fork's work lands upstream
+        # one repair, claimed through both remotes: the earlier claim holds
+        edit(m, 'motor.html', '120 kW', '110 kW')
+        self.oob(m, 'docs: derate', 'motor.html')
+        self.push(m, branch)
+        sh('git', 'pull', '-q', 'upstream', branch, cwd=f)
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('maint', m, 'board', 'report')[1]).group(1)
+        rc, first = self.run_as('maint', m, 'claim', rid, '--intent', 'review', '--done', 'reviewed')
+        self.assertEqual(rc, 0, first)
+        rc, second = self.run_as('contrib', f, 'claim', rid, '--intent', 'review', '--done', 'reviewed')
+        self.assertEqual(rc, 1, second)
+        self.assertIn('session maint', second)
+
+    # -- what the gate reconciles ----------------------------------------------
+
+    def test_a_status_line_citing_a_whole_file_is_assessed_at_a_merge(self):
+        """I1: a summary citing a whole file and a change to that file, made
+        on two sides, meet for the first time at the merge."""
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, 'main.html', 'Top risk: none.', 'Top risk: none; the drive is in <a href="motor.html">motor.html</a>.')
+        commit(d, 'docs: cite the drive')
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*self.G, 'checkout', '-q', '-b', 'summary', cwd=d)
+        edit(d, 'main.html', 'Locked: nothing.', 'Locked: the 120 kW drive.')
+        commit(d, 'docs: lock the drive')
+        sh(*self.G, 'checkout', '-q', '-b', 'source', base, cwd=d)
+        edit(d, 'motor.html', '120 kW', '110 kW')
+        commit(d, 'docs: derate')
+        sh(*self.G, 'checkout', '-q', 'summary', cwd=d)
+        sh(*self.G, 'merge', '-q', '--no-ff', '--no-commit', 'source', cwd=d)
+        with contextlib.chdir(d):
+            parents, tree = lspec.par_staged_basis()
+            owed, _ = lspec.par_owed(lspec.MergeScanner('main.html'), parents, tree)
+        self.assertIn(('derived-view', 'main.html#status'), [tuple(q['key']) for q in owed])
+        view = next(q for q in owed if q['key'][0] == 'derived-view')
+        self.assertIn('motor.html', view['excerpts'])
+
+    def test_a_host_merge_that_drops_work_leaves_an_obligation_until_answered(self):
+        """I1, I4: a merge made outside the gate records no disposition; the
+        change it dropped is inherited by every later commit until restored or
+        answered."""
+        srv, branch = self.server()
+        a = self.clone(srv)
+        sh(*self.G, 'checkout', '-q', '-b', 'pr', cwd=a)
+        edit(a, 'motor.html', '<h1 id="top">Motor</h1>', '<h1 id="top">Motor</h1>\n<p id="cooling">Air cooled.</p>')
+        self.agent_commit('alice', a, 'docs: cooling', add=['motor.html'])
+        self.push(a, 'pr')
+        h = self.track(tempfile.mkdtemp()) + '/h'
+        sh('git', 'clone', '-q', srv, h, cwd=os.path.dirname(h))
+        G = (*self.G, '-c', 'core.hooksPath=/dev/null')
+        sh(*G, 'merge', '-q', '--no-ff', '--no-commit', 'origin/pr', cwd=h)
+        edit(h, 'motor.html', '<p id="cooling">Air cooled.</p>\n', '')        # the host's resolution drops it
+        sh(*G, 'add', '-A', cwd=h)
+        sh(*G, 'commit', '-q', '-m', 'Merge pull request', cwd=h)
+        sh(*G, 'push', '-q', 'origin', branch, cwd=h)
+        fresh = self.clone(srv)
+        rc, out = self.run_as('carol', fresh, 'start')
+        m = re.search(r'([0-9a-f]{16}) \[disposition\] motor\.html#cooling', out)
+        self.assertTrue(m, out)
+        with self.session('carol'):
+            rc, out = cli(fresh, 'reconcile', '--assess', m.group(1))
+            log = answer_all(fresh, {'disposition': ['intended', 'motor.html#power', 'cooling moved to the thermal spec']})
+            self.assertIn('answered [disposition]', log)
+            commit_with_hooks(fresh)
+        self.assertNotIn(m.group(1) + ' [disposition]', self.run_as('carol', fresh, 'start')[1])
+        self.push(fresh, branch)
+        self.assertIn('is now landed', self.finish('carol', fresh))
+        self.assertNotIn(m.group(1), self.run_as('carol', fresh, 'start')[1])
+        self.assertIn('Reconciled: inherited-disposition-v1', sh('git', 'log', '-1', '--format=%B', cwd=fresh))
+        rc, out = self.run_as('carol', fresh, 'verify', 'HEAD', '--since', 'HEAD~1')
+        self.assertEqual(rc, 0, out)
+
+    # -- landing, by every method -----------------------------------------------
+
+    def two_agents(self):
+        """Acceptance, steps 1-3: A announces in a clean instance; B starts,
+        sees A's intent and announces related but independent work; B lands
+        first. Returns (server, branch, a, task_a)."""
+        srv, branch = self.server()
+        a, b = self.clone(srv), self.clone(srv)
+        self.run_as('alice', a, 'start')
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'state the power the design needs',
+                              '--scope', 'main.html#claim', '--done', 'the claim names its power')
+        self.assertEqual(rc, 0, out)
+        task_a = self.task_of(out)
+        rc, out = self.run_as('bob', b, 'start')
+        self.assertIn('state the power the design needs', out)            # B sees A's intent
+        rc, out = self.run_as('bob', b, 'announce', '--intent', 'derate the motor', '--scope', 'motor.html#power',
+                              '--done', 'the motor is rated 110 kW')
+        self.assertNotIn('overlaps', out)                                  # related, independent
+        task_b = self.task_of(out)
+        edit(b, 'motor.html', '120 kW', '110 kW')
+        self.agent_commit('bob', b, 'docs: derate the motor', add=['motor.html'])
+        self.push(b, branch)                                               # B lands first
+        rc, out = self.run_as('bob', b, 'board', 'state', task_b, 'finished', '--gen', '1', '--commit', 'HEAD')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_as('bob', b, 'land', task_b)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('fast-forward', out)
+        self.finish('bob', b)
+        # A's work, written against the old rating
+        sh(*self.G, 'checkout', '-q', '-b', 'claim-power', cwd=a)
+        edit(a, 'main.html', 'This design needs', 'This design needs 120 kW of')
+        self.agent_commit('alice', a, 'docs: name the power', add=['main.html'])
+        edit(a, 'main.html', 'needs 120 kW of', 'needs 120 kW of continuous')
+        self.agent_commit('alice', a, 'docs: the power is continuous', add=['main.html'])
+        return srv, branch, a, task_a
+
+    def fresh_session_sees(self, srv, *records):
+        """Acceptance, last step: a new clone shows nothing outstanding and
+        the history records what landed and how it was resolved."""
+        fresh = self.clone(srv)
+        rc, out = self.run_as('dave', fresh, 'start')
+        self.assertNotIn('inherited from merges', out)
+        self.assertNotIn('OBLIGATIONS: unknown', out)
+        self.assertNotIn('COORDINATION', out)
+        log = sh('git', 'log', '--format=%B', cwd=fresh)
+        for r in records:
+            self.assertIn(r, log)
+        self.assertIn('110 kW of', Path(fresh, 'main.html').read_text())     # the contradiction is resolved
+        return log
+
+    def resolve_contradiction(self, d):
+        edit(d, 'main.html', 'needs 120 kW of', 'needs 110 kW of')
+        sh('git', 'add', 'main.html', cwd=d)
+
+    def test_acceptance_local_merge_through_the_gate(self):
+        """Workflow 4; acceptance with a merge commit made by the agent: the
+        merge asks the relationship neither side reviewed, the agent resolves
+        it, and the landing is a fast-forward of a gated merge."""
+        srv, branch, a, task = self.two_agents()
+        sh('git', 'fetch', '-q', 'origin', cwd=a)
+        sh(*self.G, '-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-ff', '--no-commit', f'origin/{branch}', cwd=a)
+        with contextlib.chdir(a):
+            parents, tree = lspec.par_staged_basis()
+            owed, _ = lspec.par_owed(lspec.MergeScanner('main.html'), parents, tree)
+        self.assertIn(('relationship', 'main.html#claim', 'motor.html#power'), [tuple(q['key']) for q in owed])
+        self.resolve_contradiction(a)
+        self.agent_commit('alice', a, f'docs: integrate {branch}')
+        self.assertIn('Reconciled: assessment-v1', sh('git', 'log', '-1', '--format=%B', cwd=a))
+        self.run_as('alice', a, 'board', 'state', task, 'finished', '--gen', '1', '--commit', 'HEAD')
+        self.push(a, branch)
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('is now landed', out)
+        self.finish('alice', a)
+        self.fresh_session_sees(srv, 'Reconciled: assessment-v1')
+
+    def test_acceptance_pull_request_reintegrated_then_host_merge(self):
+        """Workflows 3 and 5; I2, I5: the submission is stale once B lands,
+        the board says so; A merges the target in through the gate and
+        submits again; the host's merge then lands exactly the reviewed tree."""
+        srv, branch, a, task = self.two_agents()
+        rc, out = self.run_as('alice', a, 'submit', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('has not integrated', out)                           # stale at submission
+        self.assertIn('STALE', self.run_as('alice', a, 'board', 'report')[1])
+        sh('git', 'fetch', '-q', 'origin', cwd=a)
+        sh(*self.G, '-c', 'core.hooksPath=/dev/null', 'merge', '-q', '--no-ff', '--no-commit', f'origin/{branch}', cwd=a)
+        self.resolve_contradiction(a)
+        self.agent_commit('alice', a, f'docs: integrate {branch}')
+        rc, out = self.run_as('alice', a, 'submit', task)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('has not integrated', out)
+        self.assertIn('integrates the current', self.run_as('alice', a, 'board', 'report')[1])
+        self.host(srv, branch, 'merge', 'claim-power')
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('merge at', out)
+        self.assertIn("the merge result is the submission's own reviewed tree", out)
+        self.finish('alice', a)
+        self.fresh_session_sees(srv, 'Reconciled: assessment-v1')
+
+    def test_acceptance_stale_host_merge_leaves_the_combination_owed(self):
+        """I1, I4, I6: the host merges a stale submission; the combination
+        nobody reviewed is inherited by the target's history and asked until
+        a gated commit assesses it."""
+        srv, branch, a, task = self.two_agents()
+        self.run_as('alice', a, 'submit', task)
+        self.host(srv, branch, 'merge', 'claim-power')
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('combination unreviewed', out)
+        sh(*self.G, 'checkout', '-q', '-B', 'fix', f'origin/{branch}', cwd=a)
+        rc, out = self.run_as('alice', a, 'start')
+        self.assertIn('[relationship] main.html#claim <-> motor.html#power', out)
+        edit(a, 'main.html', 'needs 120 kW of', 'needs 110 kW of')
+        self.agent_commit('alice', a, 'docs: the claim cites the derated motor', add=['main.html'])
+        self.push(a, branch)
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.finish('alice', a)
+        self.fresh_session_sees(srv, 'Reconciled: assessment-v1')
+
+    def landing_by(self, how):
+        """Acceptance for a squash or a rebase landing of a stale submission:
+        land finds it by content, owes a landing record, and the record
+        carries the combination's review into the target's history."""
+        srv, branch, a, task = self.two_agents()
+        rc, out = self.run_as('alice', a, 'submit', task)
+        self.assertEqual(rc, 0, out)
+        before = sh('git', 'rev-parse', branch, cwd=srv).strip()
+        landed = self.host(srv, branch, how, 'claim-power')
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('claim is still live', out)
+        # repair the contradiction on the target, then record the landing
+        sh(*self.G, 'checkout', '-q', '-B', 'record', f'origin/{branch}', cwd=a)
+        self.run_as('alice', a, 'start')
+        edit(a, 'main.html', 'needs 120 kW of', 'needs 110 kW of')
+        self.agent_commit('alice', a, 'docs: the claim cites the derated motor', add=['main.html'])
+        rc, out = self.run_as('alice', a, 'land', task, '--record', '--at', landed, '--before', before,
+                              '--method', how, '--evidence', 'host integration result for PR 1')
+        self.assertEqual(rc, 0, out)
+        with self.session('alice'):
+            log = answer_all(a, self.ANSWERS)
+            self.assertIn('answered [cross-parent]', log)
+            self.assertIn('assess at the landing main.html#claim <-> motor.html#power', log)
+            rc, out = cli(a, 'reconcile')
+            self.assertIn('RECEIPT', out)
+            commit_with_hooks(a)
+        self.push(a, branch)
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('landing record', out)
+        self.finish('alice', a)
+        log = self.fresh_session_sees(srv, 'Reconciled: landing-v1', 'Reconciled: landing-event-v1',
+                                      'Reconciled: assessment-v1')
+        fresh = self.clone(srv)                 # the commits made after the host's landing verify as landings
+        rc, out = self.run_as('dave', fresh, 'verify', branch, '--since', landed)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('2 commit(s), 0 refused', out)
+        return log
+
+    def test_acceptance_host_squash(self):
+        """I4: squash merges, host-created."""
+        self.landing_by('squash')
+
+    def test_acceptance_host_rebase(self):
+        """I4: rebase merges, host-created."""
+        self.landing_by('rebase')
+
+    def test_exact_squash_requires_a_record_and_survives_another_squash(self):
+        """I4, I5: a submission that already integrates the target and has
+        no merge records still needs durable attribution after a squash."""
+        srv, branch = self.server()
+        a = self.clone(srv)
+        rc, out = self.run_as('alice', a, 'announce', '--intent', 'uprate', '--scope', 'motor.html', '--done', 'uprated')
+        task = self.task_of(out)
+        sh(*self.G, 'checkout', '-q', '-b', 'up', cwd=a)
+        edit(a, 'motor.html', '120 kW', '125 kW')
+        self.agent_commit('alice', a, 'docs: uprate', add=['motor.html'])
+        self.run_as('alice', a, 'submit', task)
+        before = sh('git', 'rev-parse', branch, cwd=srv).strip()
+        at = self.host(srv, branch, 'squash', 'up')
+        self.assertNotEqual(self.run_as('alice', a, 'land', task)[0], 0)
+        m = self.clone(srv)
+        sh('git', 'checkout', '-qb', 'record', cwd=m)
+        rc, report = self.run_as('maint', m, 'start')
+        review = re.search(r'([0-9a-f]{16}) \[owed review\]', report)[1]
+        rc, out = self.run_as('maint', m, 'claim', review, '--intent', 'restore the submitted review',
+                              '--done', 'the current motor requirement is assessed')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_as('maint', m, 'land', task, '--record', '--at', at, '--before', before,
+                              '--method', 'squash', '--evidence', 'PR 1 merged by maintainer')
+        self.assertEqual(rc, 0, out)
+        with self.session('maint'):
+            answer_all(m, self.ANSWERS)
+            rc, out = cli(m, 'reconcile')
+            self.assertIn('RECEIPT', out)
+            commit_with_hooks(m)
+        rc, out = self.run_as('maint', m, 'land', task, '--archive', 'HEAD')
+        self.assertEqual(rc, 0, out)
+        self.agent_commit('maint', m, 'docs: preserve the reviewed landing')
+        self.push(m, 'record')
+        self.host(srv, branch, 'squash', 'record')
+        source = sh('git', 'rev-parse', 'up', cwd=a).strip()
+        cold = self.track(tempfile.mkdtemp()) + '/cold'
+        sh('git', 'clone', '--no-local', '--single-branch', '-qb', branch, srv, cold, cwd=a)
+        self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', source], cwd=cold, capture_output=True).returncode, 0)
+        rc, out = self.run_as('observer', cold, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('landing record', out)
+        self.assertEqual(self.run_as('alice', a, 'land', task)[0], 0)
+        self.assertNotIn('[owed review]', self.run_as('observer', cold, 'board', 'report')[1])
+        with contextlib.chdir(cold):
+            landing = lspec.par_detect_landing(source, 'HEAD')
+            self.assertEqual(landing['at'], at)
+            self.assertEqual(lspec.par_verify_commit('main.html', landing['record']), [])
+
+    def test_landing_is_read_from_the_target_remote_not_the_claim_remote(self):
+        """I5: the submission lives on a fork, the target upstream; landed
+        is marked only from upstream's current branch, freshly fetched."""
+        srv, branch = self.server()
+        fork = self.track(tempfile.mkdtemp()) + '/fork.git'
+        sh('git', 'clone', '-q', '--bare', srv, fork, cwd=os.path.dirname(fork))
+        f = self.clone(fork)
+        sh('git', 'remote', 'add', 'upstream', srv, cwd=f)
+        sh('git', 'fetch', '-q', 'upstream', cwd=f)
+        rc, out = self.run_as('contrib', f, 'announce', '--intent', 'uprate', '--scope', 'motor.html', '--done', 'x')
+        task = self.task_of(out)
+        sh(*self.G, 'checkout', '-q', '-b', 'up', cwd=f)
+        edit(f, 'motor.html', '120 kW', '125 kW')
+        self.agent_commit('contrib', f, 'docs: uprate', add=['motor.html'])
+        rc, out = self.run_as('contrib', f, 'submit', task)
+        self.assertIn(f"from origin/up into upstream/{branch}", out)
+        rc, out = self.run_as('contrib', f, 'land', task)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f'Checked upstream/{branch}. It does not yet contain', out)
+        # Only the upstream maintainer may update the target; the contributor never fetched it.
+        h = self.track(tempfile.mkdtemp()) + '/h'
+        sh('git', 'clone', '-q', srv, h, cwd=os.path.dirname(h))
+        G = (*self.G, '-c', 'core.hooksPath=/dev/null')
+        sh(*G, 'fetch', '-q', fork, 'up', cwd=h)
+        sh(*G, 'merge', '-q', '--no-ff', '-m', 'uprate (#2)', 'FETCH_HEAD', cwd=h)
+        sh(*G, 'push', '-q', 'origin', branch, cwd=h)
+        rc, out = self.run_as('contrib', f, 'land', task)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f'observed in upstream/{branch}', out)
+
+    def test_peer_owned_typed_review_and_premature_submission(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        self.push(a, branch)
+        b = self.clone(srv)
+        sh('git', 'checkout', '-qb', 'repair', cwd=a)
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('alice', a, 'board', 'report')[1])[1]
+        rc, out = self.run_as('alice', a, 'claim', rid, '--intent', 'review rating', '--done', 'rating confirmed')
+        self.assertEqual(rc, 0, out)
+        task = self.task_of(out)
+        for args in [('submit', task), ('board', 'state', task, 'finished', '--gen', '1')]:
+            rc, out = self.run_as('alice', a, *args)
+            self.assertNotEqual(rc, 0)
+            self.assertIn('still outstanding', out)
+        self.run_as('bob', b, 'start')
+        Path(b, 'note.txt').write_text('Independent work.\n')
+        self.agent_commit('bob', b, 'docs: independent work', add=['note.txt'])
+        self.assertIn('held by session alice', self.finish('bob', b))
+
+    def test_takeover_invalidates_an_already_issued_repair_receipt(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        self.push(a, branch)
+        b = self.clone(srv)
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('alice', a, 'board', 'report')[1])[1]
+        args = ('claim', rid, '--intent', 'review rating', '--done', 'rating assessed')
+        self.assertEqual(self.run_as('alice', a, *args)[0], 0)
+        with self.session('alice'):
+            rc, out = settle(a, 'review: main.html#claim', body='The requirement still cites the current rating.')
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.run_as('bob', b, *args, '--takeover', '--gen', '1')[0], 0)
+        with self.session('alice'):
+            result = subprocess.run([*self.G, 'commit', '--allow-empty', '--no-edit'], cwd=a,
+                                    capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('repair ownership changed', result.stdout + result.stderr)
+
+    def test_takeover_on_fork_and_release_fences_prior_owner(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        edit(a, 'motor.html', '120 kW', '110 kW')
+        self.oob(a, 'docs: derate', 'motor.html')
+        self.push(a, branch)
+        fork = self.track(tempfile.mkdtemp()) + '/fork.git'
+        sh('git', 'clone', '-q', '--bare', srv, fork, cwd=a)
+        Path(a, '.lspec').mkdir(exist_ok=True)
+        Path(a, '.lspec/repair-remotes').write_text('.\n' + fork + '\n')
+        self.oob(a, 'docs: enroll the writable fork', '.lspec/repair-remotes')
+        self.push(a, branch)
+        b = self.clone(fork)
+        sh('git', 'remote', 'add', 'upstream', srv, cwd=b)
+        sh('git', 'remote', 'set-url', '--push', 'upstream', srv + '-read-only', cwd=b)
+        sh('git', 'remote', 'add', 'fork', fork, cwd=a)
+        rid = re.search(r'([0-9a-f]{16}) \[owed review\]', self.run_as('alice', a, 'board', 'report')[1])[1]
+        args = ('claim', rid, '--intent', 'review rating', '--done', 'rating confirmed')
+        rc, out = self.run_as('alice', a, *args)
+        self.assertEqual(rc, 0, out)
+        task = self.task_of(out)
+        rc, out = self.run_as('bob', b, *args, '--takeover', '--gen', '1')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('held by session bob', self.run_as('alice', a, 'board', 'report')[1])
+        rc, _ = self.run_as('alice', a, 'board', 'state', task, 'blocked', '--gen', '1', '--evidence', 'old lease')
+        self.assertNotEqual(rc, 0)
+        rc, out = self.run_as('bob', b, 'board', 'state', task, 'released', '--gen', '2')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('0 live task(s)', self.run_as('alice', a, 'board', 'report')[1])
+        rc, out = self.run_as('alice', a, *args)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('gen 3', out)
+
+    def test_equal_independent_edits_do_not_establish_a_landing(self):
+        srv, branch = self.server()
+        a, b = self.clone(srv), self.clone(srv)
+        sh('git', 'checkout', '-qb', 'proposal', cwd=a)
+        task = self.task_of(self.run_as('alice', a, 'announce', '--scope', 'motor.html',
+                                        '--intent', 'uprate', '--done', 'uprated')[1])
+        for who, checkout in [('alice', a), ('bob', b)]:
+            edit(checkout, 'motor.html', '120 kW', '125 kW')
+            self.agent_commit(who, checkout, f'docs: {who} measured the rating', add=['motor.html'])
+        self.assertEqual(self.run_as('alice', a, 'submit', task)[0], 0)
+        self.push(b, branch)
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('claim is still live', out)
+
+    def test_squash_that_changes_the_submission_can_record_what_was_superseded(self):
+        srv, branch, a, task = self.two_agents()
+        self.assertEqual(self.run_as('alice', a, 'submit', task)[0], 0)
+        h = self.clone(srv)
+        before = sh('git', 'rev-parse', 'HEAD', cwd=h).strip()
+        sh(*self.G, 'merge', '--squash', 'origin/claim-power', cwd=h)
+        self.resolve_contradiction(h)
+        self.oob(h, 'docs: accept the PR at the actual motor rating', 'main.html')
+        self.push(h, branch)
+        at = sh('git', 'rev-parse', 'HEAD', cwd=h).strip()
+        self.run_as('maint', h, 'start')
+        rc, out = self.run_as('maint', h, 'land', task, '--record', '--before', before, '--at', at,
+                              '--method', 'squash', '--evidence', 'maintainer resolution for PR 2')
+        self.assertEqual(rc, 0, out)
+        with self.session('maint'):
+            log = answer_all(h, self.ANSWERS)
+            self.assertIn('answered [disposition]', log)
+            rc, out = cli(h, 'reconcile')
+            self.assertIn('RECEIPT', out)
+            commit_with_hooks(h)
+        self.push(h, branch)
+        self.assertEqual(self.run_as('alice', a, 'land', task)[0], 0)
+        self.fresh_session_sees(srv, 'landing-disposition-v1', 'maintainer resolution for PR 2', '120 kW')
+
+    def test_inaccessible_board_reports_unknown(self):
+        d = self.hrepo()
+        with contextlib.chdir(d):
+            path = lspec.par_board_path()
+            real_open = open
+            def deny_board(name, *args, **kwargs):
+                if name == path:
+                    raise PermissionError(path)
+                return real_open(name, *args, **kwargs)
+            with mock.patch('builtins.open', side_effect=deny_board):
+                rc, out = cli(d, 'start')
+                self.assertIn('unknown: cannot read board', out)
+                self.assertNotIn('0 live task(s)', out)
+
+    def test_two_submitted_prs_require_the_current_target(self):
+        srv, branch = self.server()
+        a, b = self.clone(srv), self.clone(srv)
+        sh('git', 'checkout', '-qb', 'power-claim', cwd=a)
+        sh('git', 'checkout', '-qb', 'power-source', cwd=b)
+        def announce(who, d, scope):
+            rc, out = self.run_as(who, d, 'announce', '--scope', scope, '--intent', scope, '--done', 'power agrees')
+            self.assertEqual(rc, 0, out)
+            return self.task_of(out)
+        ta = announce('alice', a, 'main.html#claim')
+        self.assertIn(ta, self.run_as('bob', b, 'start')[1])
+        tb = announce('bob', b, 'motor.html#power')
+        edit(a, 'main.html', 'This design needs', 'This design needs 120 kW of')
+        self.agent_commit('alice', a, 'docs: name the required power', add=['main.html'])
+        edit(b, 'motor.html', '120 kW', '110 kW')
+        self.agent_commit('bob', b, 'docs: derate the motor', add=['motor.html'])
+        for who, d, task in [('alice', a, ta), ('bob', b, tb)]:
+            rc, out = self.run_as(who, d, 'submit', task)
+            self.assertEqual(rc, 0, out)
+        check = ('verify-integration', 'HEAD', 'HEAD', '--target', 'origin/' + branch)
+        self.assertEqual(self.run_as('bob', b, *check)[0], 0)
+        self.host(srv, branch, 'merge', 'power-source', check_candidate=True)
+        self.assertEqual(self.run_as('bob', b, 'land', tb)[0], 0)
+        self.assertIn('STALE', self.run_as('alice', a, 'start')[1])
+        self.assertNotEqual(self.run_as('alice', a, *check)[0], 0)
+        sh('git', 'merge', '--no-ff', '--no-commit', 'origin/' + branch, cwd=a)
+        self.resolve_contradiction(a)
+        self.agent_commit('alice', a, 'docs: match the derated motor')
+        self.assertEqual(self.run_as('alice', a, *check)[0], 0)
+        self.assertEqual(self.run_as('alice', a, 'submit', ta)[0], 0)
+        self.host(srv, branch, 'merge', 'power-claim', check_candidate=True)
+        self.assertEqual(self.run_as('alice', a, 'land', ta)[0], 0)
+        self.fresh_session_sees(srv, 'Reconciled: assessment-v1')
+
+    def test_explicit_submission_target_survives_a_different_default(self):
+        srv, branch = self.server()
+        a = self.clone(srv)
+        sh('git', 'push', '-q', 'origin', 'HEAD:refs/heads/release', cwd=a)
+        sh('git', 'config', 'lspec.target', 'origin/' + branch, cwd=a)
+        sh('git', 'checkout', '-qb', 'proposal', cwd=a)
+        task = self.task_of(self.run_as('alice', a, 'announce', '--scope', 'motor.html',
+                                        '--intent', 'uprate', '--done', 'uprated')[1])
+        edit(a, 'motor.html', '120 kW', '125 kW')
+        self.agent_commit('alice', a, 'docs: uprate', add=['motor.html'])
+        self.push(a, branch)
+        self.assertNotEqual(self.run_as('alice', a, 'submit', task, '--target', 'origin/release', '--no-push')[0], 0)
+        self.assertEqual(self.run_as('alice', a, 'submit', task, '--target', 'origin/release')[0], 0)
+        rc, out = self.run_as('alice', a, 'land', task)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('Checked origin/release', out)
+        self.assertNotEqual(self.run_as('alice', a, 'land', task, '--target', 'origin/' + branch)[0], 0)
+
+    def test_host_reinstated_unkeyed_deletion_stays_owed(self):
+        d = self.hrepo()
+        line = '<p>Obsolete operating limit.</p>'
+        edit(d, 'motor.html', '</h1>', '</h1>\n' + line)
+        self.oob(d, 'docs: original limit', 'motor.html')
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh('git', 'checkout', '-qb', 'remove-limit', cwd=d)
+        edit(d, 'motor.html', line, '')
+        self.oob(d, 'docs: remove old limit', 'motor.html')
+        sh('git', 'checkout', '-qb', 'integrate', base, cwd=d)
+        Path(d, 'note.txt').write_text('Independent work.\n')
+        self.oob(d, 'docs: note', 'note.txt')
+        sh(*self.G, '-c', 'core.hooksPath=/dev/null', 'merge', '--no-ff', '-s', 'ours', '-m', 'integrate',
+           'remove-limit', cwd=d)
+        with contextlib.chdir(d):
+            qs = lspec.MergeScanner('main.html').scan('HEAD')['additional_questions']
+            self.assertTrue(any(q['kind'] == 'disposition' and 'Obsolete' in str(q['excerpts']) for q in qs))
+        edit(d, 'motor.html', line, '')
+        self.oob(d, 'docs: restore the deletion', 'motor.html')
+        with contextlib.chdir(d):
+            self.assertFalse(lspec.MergeScanner('main.html').scan('HEAD')['additional_questions'])
+
+    def test_solo_in_repository_with_an_octopus_before_adoption(self):
+        d = self.hrepo()
+        sh('git', 'checkout', '--orphan', 'before-specs', cwd=d)
+        sh('git', 'rm', '-qrf', '.', cwd=d)
+        Path(d, 'baseline').write_text('before adoption')
+        self.oob(d, 'initial history', 'baseline')
+        for name in ('one', 'two'):
+            sh('git', 'checkout', '-qb', name, 'before-specs', cwd=d)
+            Path(d, name).write_text(name)
+            self.oob(d, name, name)
+        sh('git', 'checkout', '-q', 'before-specs', cwd=d)
+        Path(d, 'three').write_text('three')
+        self.oob(d, 'three', 'three')
+        sh(*self.G, '-c', 'core.hooksPath=/dev/null', 'merge', '--no-ff', '-m', 'old octopus', 'one', 'two', cwd=d)
+        seed = sh('git', 'rev-list', '--all', '--grep=^seed:', '-1', cwd=d).strip()
+        sh('git', 'checkout', seed, '--', '.', cwd=d)
+        sh(*self.G, '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'seed: adopted', cwd=d)
+        self.assertNotIn('COORDINATION', self.run_as('solo', d, 'start')[1])
+        Path(d, 'note.txt').write_text('solo work')
+        self.agent_commit('solo', d, 'docs: independent note', add=['note.txt'])
+        self.finish('solo', d)
+
+    # -- the lock ---------------------------------------------------------------
+
+    def test_the_board_lock_works_without_fcntl(self):
+        """C5 on Windows: the board lock falls back to msvcrt.locking."""
+        calls = []
+        fake = SimpleNamespaceMod(LK_NBLCK=2, LK_UNLCK=0,
+                                  locking=lambda fd, mode, n: calls.append(mode))
+        real_import = __builtins__['__import__'] if isinstance(__builtins__, dict) else __builtins__.__import__
+
+        def imp(name, *a, **k):
+            if name == 'fcntl':
+                raise ImportError('no fcntl here')
+            if name == 'msvcrt':
+                return fake
+            return real_import(name, *a, **k)
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d), mock.patch('builtins.__import__', imp):
+            with lspec.ParLock():
+                pass
+        self.assertEqual(calls, [2, 0])
+
+
+def lspec_land_target(d):
+    with contextlib.chdir(d):
+        return lspec.par_land_target()
+
+
+def commit_with_hooks(d):
+    r = subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '--allow-empty', '--no-edit'],
+                       cwd=d, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+from types import SimpleNamespace as SimpleNamespaceMod
 
 
 if __name__ == "__main__":

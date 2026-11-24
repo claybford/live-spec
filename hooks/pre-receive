@@ -1,0 +1,19 @@
+#!/bin/sh
+# Part of lspec (github.com/claybford/live-spec). Copyright (c) 2026 Clayton Ford.
+# MIT License; the full notice heads lspec.py.
+# lspec pre-receive: the shared repository's landing check (parallel.html#dl-par-land).
+# Runs on the server, never in a working clone. An update to a protected branch
+# requires receipts bound to their parents and tree, including any merge
+# assessments and dispositions. A host merge may wrap a checked submission
+# unchanged if it already includes the target. Claim refs and other branches pass. Install in the shared
+# repository and point it at a trusted copy of the checker, never the pushed one:
+#   # Install lspec.py and util/required.json together in /trusted/path.
+#   cp hooks/pre-receive SHARED.git/hooks/pre-receive
+#   git -C SHARED.git config lspec.checker /trusted/path/lspec.py
+#   git -C SHARED.git config lspec.main MAIN        (the collection's main)
+#   git -C SHARED.git config lspec.protect refs/heads/main   (the default)
+checker=$(git config lspec.checker) || {
+    echo "lspec landing: lspec.checker is not set on this repository; refusing every update to a protected branch"
+    exit 1
+}
+exec python3 -I "$checker" hook pre-receive

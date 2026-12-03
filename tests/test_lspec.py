@@ -7907,6 +7907,35 @@ class ParallelClaims(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def scan_git(self, rev):
+        """Git subcommands spawned by one MergeScanner scan of REV."""
+        calls = []
+        real = lspec.subprocess.run
+        def spy(a, *x, **k):
+            if a[:1] == ['git']:
+                calls.append(a[1])
+            return real(a, *x, **k)
+        with mock.patch.object(lspec.subprocess, 'run', side_effect=spy):
+            with contextlib.chdir(self.d):
+                lspec.MergeScanner('main.html').scan(rev)
+        return calls
+
+    def test_tick_reuses_the_merge_history_memo(self):
+        """A repository that ever took a merge would otherwise walk every
+        commit once per tick; the scan is memoized across processes, like the
+        review baselines, and a new head rebuilds it (diag-gatecost)."""
+        lspec.forget_history()
+        self.assertIn('show', self.scan_git('HEAD'))
+        lspec.forget_history()                   # a fresh process: only merge.json survives
+        again = self.scan_git('HEAD')
+        self.assertNotIn('show', again)
+        self.assertNotIn('rev-list', again)
+        lspec.forget_history()
+        edit(self.d, 'main.html', 'This design requires', 'This design wants')
+        commit(self.d, 'docs: retitle')
+        lspec.forget_history()
+        self.assertIn('show', self.scan_git('HEAD'))   # a new head is a new key
+
     def resolve(self):
         """Commit an exact assessment of the pending relationship, bound to its commit."""
         d = self.d

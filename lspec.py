@@ -75,8 +75,10 @@ Implementation details beyond the seed's operating rules:
   `start --resume`, which carries the floor forward so a follow-up cannot
   confirm its own sealed correction), and
   history.json (review baselines memoized under the HEAD and tool they were
-  derived from; stale under any other, deletable at any time) and specs.marshal
-  (parsed files by blob, under the parser that wrote them; deletable).
+  derived from; stale under any other, deletable at any time), merge.json
+  (parallel merge-history scans memoized under the head, roots and tool they
+  were derived from; deletable) and specs.marshal (parsed files by blob, under
+  the parser that wrote them; deletable).
   A receipt names the request that earned it (its opened_at); once a
   different request is open the hooks refuse it, so a session never commits
   on another session's answers.
@@ -702,6 +704,7 @@ def forget_history():
     the parse cache is written out first, as at process exit."""
     flush_specs()
     flush_baselines()
+    flush_merges()
     _SPECS.clear()
     _SPECS_USED.clear()
     _BASELINES_DIRTY.clear()
@@ -712,6 +715,7 @@ def forget_history():
         _LOGS,
         _FLOORS,
         _BASELINES,
+        _MERGE_SCANS,
         _SHALLOW,
         _HEADS,
         _TREES,
@@ -1420,6 +1424,82 @@ def flush_baselines():
 
 
 atexit.register(flush_baselines)
+
+
+# ---- parallel merge-history memo
+# A merge scan walks every commit reachable from its heads and reads each
+# commit's message, so a repository that ever took a merge pays that walk on
+# every gate run once parallel work is active (par_active). The walk is a
+# function of the commits it reads and this file's reading of them, not of an
+# answer: memoize it so each --tick, every one its own process, reuses what
+# start derived instead of spawning a git process per commit (diag-gatecost).
+# Transaction state (dl-state), deletable, and stale under another tool.
+
+_MERGE_SCANS = {}  # path -> {"tool":..., "scans": {key: result}}
+_MERGE_DIRTY = set()
+
+
+def merge_cache_path():
+    return state_path("merge.json")
+
+
+def merge_store():
+    """The merge-history memo of the current checkout, loaded once per
+    process. A file written under another tool starts empty; the scan key
+    names the head and roots it was derived from."""
+    path = merge_cache_path()
+    store = _MERGE_SCANS.get(path)
+    if store is None:
+        store = {"tool": parser_tag(), "scans": {}}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if (
+                isinstance(data, dict)
+                and data.get("tool") == parser_tag()
+                and isinstance(data.get("scans"), dict)
+            ):
+                store = data
+        except (OSError, ValueError):
+            pass
+        _MERGE_SCANS[path] = store
+    return store
+
+
+def merge_key(main, head, roots):
+    return "\0".join((main, head, *roots))
+
+
+def cached_merge_scan(key):
+    return merge_store()["scans"].get(key)
+
+
+def store_merge_scan(key, result):
+    """Record RESULT for KEY; written out by flush_merges. Old heads are
+    useless after a commit, so keep only the most recent scans."""
+    scans = merge_store()["scans"]
+    scans[key] = result
+    while len(scans) > 8:
+        scans.pop(next(iter(scans)))
+    _MERGE_DIRTY.add(merge_cache_path())
+
+
+def flush_merges():
+    """Write each merge-history memo this process added to, once. Best
+    effort, like the other caches: a failed write costs a walk next time."""
+    for path in list(_MERGE_DIRTY):
+        store = _MERGE_SCANS.get(path)
+        if store is None:
+            _MERGE_DIRTY.discard(path)
+            continue
+        try:
+            write_json(path, store)
+            _MERGE_DIRTY.discard(path)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            pass
+
+
+atexit.register(flush_merges)
 
 
 def _review_baseline(root, a_path, src, href, boundaries, revision):
@@ -12639,6 +12719,10 @@ class MergeScanner:
     def scan(self, ref, *, parents=None, tree=None):
         head = tree if parents is not None else self.git("rev-parse", ref + "^{commit}")
         roots = parents if parents is not None else [head]
+        key = merge_key(os.path.relpath(self.main, self.repo), head, roots)
+        memo = cached_merge_scan(key)
+        if memo is not None:
+            return memo
         rows = self.git("rev-list", "--topo-order", "--reverse", "--parents", *roots).splitlines() if roots else []
         history = {line.split()[0] for line in rows}
         for record, parent in par_archived_records(head, roots):
@@ -12723,7 +12807,10 @@ class MergeScanner:
             questions.append(dict(kind="disposition", key=d["key"], evidence=q["digest"], id=qid,
                                   excerpts={f"{q['path']}#{q['passage']}": excerpt}, origins=[d["origin"]],
                                   disposition=q))
-        return dict(head=head, additional_questions=questions, resolved=resolved, rejected_reviews=rejected)
+        result = dict(head=head, additional_questions=questions, resolved=resolved,
+                      rejected_reviews=rejected)
+        store_merge_scan(key, result)
+        return result
 
 
 def par_merge_heads():

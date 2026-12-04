@@ -1474,9 +1474,24 @@ def cached_merge_scan(key):
     return merge_store()["scans"].get(key)
 
 
+def merge_scan_view(result):
+    """The scan result as callers see it, whether walked now or read from
+    merge.json: a private copy, through JSON either way, with each item key a
+    tuple again. A hit and a fresh walk are then indistinguishable, and a
+    caller's edit cannot reach the memo."""
+    view = json.loads(json.dumps(result))
+    for item in view["additional_questions"] + view["resolved"]:
+        item["key"] = tuple(item["key"])
+    return view
+
+
 def store_merge_scan(key, result):
     """Record RESULT for KEY; written out by flush_merges. Old heads are
-    useless after a commit, so keep only the most recent scans."""
+    useless after a commit, so keep only the most recent scans. A key that
+    is not merge_key's string would never be looked up again and could not
+    be written: refuse it here, where the caller is, not at exit."""
+    if not isinstance(key, str):
+        raise TypeError(f"merge scan memo key must be a str, not {type(key).__name__}")
     scans = merge_store()["scans"]
     scans[key] = result
     while len(scans) > 8:
@@ -3559,8 +3574,12 @@ def changed_rows(ctx):
         if ctx.staged.mirrored(p):
             continue
         old = dict(ctx.head_specs[p].rows()) if p in ctx.head_specs else {}
+        lineage = getattr(ctx, "lineage", None) or {}
+        branch = dict(lineage[p].rows()) if lineage.get(p) is not None else {}
         for rid, row in s.rows():
             if rid not in old or row_decision(old[rid]) != row_decision(row):
+                if p in lineage and rid in branch and row_decision(branch[rid]) == row_decision(row):
+                    continue  # the merged branch's row, answered there
                 out[rid] = p
     return out
 
@@ -3644,8 +3663,64 @@ def gather(col, subject, request):
                     ctx.head_specs[p] = s
     ctx.changed = changed_claims(ctx.head_specs, col.specs)
     ctx.claim_changed = claims_now_differ(ctx.head_specs, col.specs, ctx.changed)
+    ctx.lineage = merge_lineage(ctx)
+    if ctx.lineage:
+        # At a merge, what the staged result shares with the merged branch
+        # was answered on that branch: only what differs from both parents
+        # is this commit's own change (dl-par-lineage).
+        mine = set(ctx.lineage)
+        other = {p: s for p, s in ctx.lineage.items() if s is not None}
+        staged = {p: s for p, s in col.specs.items() if p in mine}
+        vs_other = changed_claims(other, staged)
+        differ_other = claims_now_differ(other, staged, vs_other)
+        ctx.changed = {k: v for k, v in ctx.changed.items() if k[0] not in mine or k in vs_other}
+        ctx.claim_changed = {k: v for k, v in ctx.claim_changed.items()
+                             if k[0] not in mine or k in differ_other}
     ctx.rows = changed_rows(ctx)
     return ctx
+
+
+def merge_lineage(ctx):
+    """At a paused merge of one MERGE_HEAD: {path: spec at MERGE_HEAD, None
+    when absent there} for each spec whose history on the merged branch
+    went through the gate, else {}. Every branch commit since the merge base
+    that touched a file must carry the gate's checklist trailer for the file
+    to count; a file an ungated commit touched is left out, so the merge asks
+    about it as if the branch had never answered (dl-par-lineage)."""
+    if ctx.head_state != "ok" or ctx.baseline_error or ctx.root is None:
+        return {}
+    try:
+        heads = par_merge_heads()
+        if not heads or len(heads) != 1:
+            return {}
+        other = heads[0]
+        base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
+        log = git("log", "--diff-merges=first-parent", "--name-only",
+                  "--format=%x1e%B%x1f", f"{base}..{other}", cwd=ctx.root)
+    except (RuntimeError, ParallelError):
+        return {}
+    ungated = set()
+    for record in log.split("\x1e")[1:]:
+        body, _, names = record.partition("\x1f")
+        if not re.search(r"^Reconciled: checklist ", body, re.M):
+            ungated.update(n for n in names.split() if n)
+    out = {}
+    for p in set(ctx.head_specs) | set(ctx.staged.specs):
+        if repo_rel(p) in ungated or ctx.staged.mirrored(p):
+            continue
+        try:
+            out[p] = file_at(other, p)
+        except HistoryUnavailable:
+            continue
+    return out
+
+
+def lineage_text(ctx, p):
+    """The merged branch's lines of P, or None when P is not lineage."""
+    if p not in (getattr(ctx, "lineage", None) or {}):
+        return None
+    spec = ctx.lineage[p]
+    return set(spec.raw.splitlines()) if spec is not None else set()
 
 
 def request_items(ctx):
@@ -4840,6 +4915,19 @@ def staged_paths(ctx):
     return staged_names(ctx.root)
 
 
+def merger_wrote(ctx, p):
+    """Whether the candidate's text of P is its own: always outside a merge;
+    at one, when P is not lineage or has a line that matches neither parent
+    (written, or dropped from both). A file the merge only carries from the
+    branch is read where a question about it is asked (dl-par-lineage)."""
+    branch = lineage_text(ctx, p)
+    if branch is None:
+        return True
+    head = set(ctx.head_specs[p].raw.splitlines()) if p in ctx.head_specs else set()
+    now = set(ctx.staged.specs[p].raw.splitlines()) if p in ctx.staged.specs else set()
+    return bool(now - head - branch) or bool((head & branch) - now)
+
+
 def read_items(ctx):
     """Read whole: main, every collection file this commit edits, every file
     this request picked, and the files holding targets of dependencies
@@ -4851,7 +4939,7 @@ def read_items(ctx):
     edited = {p for (p, _), _ in ctx.changed.items() if p in col.specs}
     for n in staged_paths(ctx):
         p = canon(os.path.join(ctx.root, n))
-        if p in col.specs:
+        if p in col.specs and merger_wrote(ctx, p):
             edited.add(p)
     governing = {col.main} | edited
     for name in (ctx.request or {}).get("picked", []):  # lspec pick (dl-pick)
@@ -4953,6 +5041,12 @@ def sealed_items(ctx):
             cause = sealed_cause(ctx, p, i, staged)
             if not cause:
                 continue
+            if p in (getattr(ctx, "lineage", None) or {}):
+                branch = ctx.lineage[p]
+                same = lambda sp: (sp.sig(i) if sp is not None else None,
+                                   sp is not None and i in sp.sealed)
+                if same(branch) == same(staged):
+                    continue  # the merged branch's edit, answered there
             now = staged.sig(i) if staged is not None and i in staged.elems else None
             was, now_view = sig_views(s.sig(i), now)
             out.append(
@@ -5061,10 +5155,14 @@ def removed_row_items(ctx):
     current = {(p, rid) for p, sp in col.specs.items() for rid, _ in sp.rows()}
     moved = {(rid, norm(row)) for sp in col.specs.values() for rid, row in sp.rows()}
     out = []
+    lineage = getattr(ctx, "lineage", None) or {}
     for p, sp in sorted(ctx.head_specs.items()):
+        branch = {rid for rid, _ in lineage[p].rows()} if lineage.get(p) is not None else set()
         for rid, row in sp.rows():
             if (p, rid) in current or (rid, norm(row)) in moved:
                 continue
+            if p in lineage and rid not in branch:
+                continue  # the merged branch dropped it too: answered there
             name = addr(p, rid)
             out.append(
                 item(
@@ -5669,6 +5767,7 @@ def unanchored_links(ctx):
         s = ctx.staged.specs[p]
         diff = hunks[repo_rel(p)]
         hs = ctx.head_specs[p]
+        branch = lineage_text(ctx, p)
         old_line = new_line = 0
         for text in diff.splitlines():
             m = HUNK_RE.match(text)
@@ -5685,6 +5784,8 @@ def unanchored_links(ctx):
                 new_line += 1
             if not 0 < n <= len(spec._lines):
                 continue
+            if branch is not None and (text[1:] in branch) == (text[0] == "+"):
+                continue  # the merged branch's line, answered there
             start = spec._lines[n - 1]
             end = spec._lines[n] if n < len(spec._lines) else len(spec.raw)
             for l in spec.links:
@@ -12719,10 +12820,10 @@ class MergeScanner:
     def scan(self, ref, *, parents=None, tree=None):
         head = tree if parents is not None else self.git("rev-parse", ref + "^{commit}")
         roots = parents if parents is not None else [head]
-        key = merge_key(os.path.relpath(self.main, self.repo), head, roots)
-        memo = cached_merge_scan(key)
+        memo_key = merge_key(os.path.relpath(self.main, self.repo), head, roots)
+        memo = cached_merge_scan(memo_key)
         if memo is not None:
-            return memo
+            return merge_scan_view(memo)
         rows = self.git("rev-list", "--topo-order", "--reverse", "--parents", *roots).splitlines() if roots else []
         history = {line.split()[0] for line in rows}
         for record, parent in par_archived_records(head, roots):
@@ -12738,10 +12839,10 @@ class MergeScanner:
                 drops.extend(par_inherited_dispositions(self, sha, ps))
             # A landing record declares the combination a squash or rebase made
             # (dl-par-landing): its events are owed like a merge's.
-            for at, evidence, key in re.findall(
+            for at, evidence, recorded in re.findall(
                     r"^Reconciled: landing-event-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) (\[.*\])$", body, re.M):
                 try:
-                    k = tuple(json.loads(key))
+                    k = tuple(json.loads(recorded))
                 except ValueError:
                     rejected.append(dict(commit=sha, reason="unreadable landing event"))
                     continue
@@ -12768,15 +12869,15 @@ class MergeScanner:
                 if len(matching) != 1:
                     rejected.append(dict(commit=sha, reason="assessment evidence does not identify one item"))
                     continue
-                key, owed = matching[0], []
+                item, owed = matching[0], []
                 for origin in ([] if origins == "-" else origins.split(",")):
                     actual = sha if origin == "self" else origin
                     valid = (len(ps) == 2 if origin == "self" else actual != sha and self.ancestor(actual, sha))
-                    if not valid or not [e for e in events if e["origin"] == actual and e["key"] == key]:
+                    if not valid or not [e for e in events if e["origin"] == actual and e["key"] == item]:
                         break
                     owed.append(actual)
                 else:
-                    reviews.extend(dict(commit=sha, origin=o, key=key, digest=evidence) for o in owed)
+                    reviews.extend(dict(commit=sha, origin=o, key=item, digest=evidence) for o in owed)
                     continue
                 rejected.append(dict(commit=sha, reason="assessment origin does not match this item or ancestry"))
         current = self.snapshot(head)
@@ -12809,8 +12910,8 @@ class MergeScanner:
                                   disposition=q))
         result = dict(head=head, additional_questions=questions, resolved=resolved,
                       rejected_reviews=rejected)
-        store_merge_scan(key, result)
-        return result
+        store_merge_scan(memo_key, result)
+        return merge_scan_view(result)
 
 
 def par_merge_heads():
@@ -15236,6 +15337,7 @@ def par_items(ctx, items):
                           and q["id"] not in required_ids and tuple(q["key"]) in eligible
                           and pending[q["id"]]["evidence"] == q["evidence"]}
     governing = {name.split("#", 1)[0] for q in owed for name in q["excerpts"]}
+    governing |= {q["path"] for q in drops}  # a loss is judged too: read its file
     if governing and ctx.request:
         request = ctx.request
         try:

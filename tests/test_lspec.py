@@ -7879,6 +7879,61 @@ class ParallelDispositions(unittest.TestCase):
 
 
 
+class MergeLineage(unittest.TestCase):
+    """At a merge, the ordinary questions cover only what differs from both
+    parents; the merged branch's own work was answered on the branch unless
+    an ungated commit made it (dl-par-lineage)."""
+
+    GATED = '\n\nReconciled: checklist 0000000000 (0 answered)'
+
+    def setUp(self):
+        self.d = d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh('git', 'checkout', '-q', '-b', 'x', cwd=d)
+        edit(d, 'main.html', 'Ethos: keep the fixture minimal.', 'Ethos: keep the fixture small.')
+        commit(d, 'docs: x' + self.GATED)
+        sh('git', 'checkout', '-q', '-b', 'y', base, cwd=d)
+        self.base = base
+
+    def merge(self, branch_msg):
+        edit(self.d, 'motor.html', '120 kW', '110 kW')
+        commit(self.d, branch_msg)
+        sh('git', 'checkout', '-q', 'x', cwd=self.d)
+        sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'merge', '-q', '--no-ff', '--no-commit', 'y',
+           cwd=self.d)
+
+    def asked(self):
+        ensure_request(self.d)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            col = lspec.Collection(os.path.join(self.d, 'main.html'), basis='staged')
+            _, items, _ = lspec.evaluate(col, 'docs: merge y')
+        return {it['key'] for it in items if not it['mech']}
+
+    def test_gated_branch_work_is_not_asked_again(self):
+        self.merge('docs: y' + self.GATED)
+        asked = self.asked()
+        self.assertNotIn('described:motor.html#power', asked)
+        self.assertNotIn('read:motor.html', asked)
+        self.assertFalse([k for k in asked if k.startswith('neighbor:')], asked)
+        self.assertIn('read:main.html', asked)
+
+    def test_ungated_branch_work_is_still_asked(self):
+        self.merge('docs: y')
+        asked = self.asked()
+        self.assertIn('described:motor.html#power', asked)
+        self.assertIn('read:motor.html', asked)
+
+    def test_the_mergers_own_edit_is_asked(self):
+        self.merge('docs: y' + self.GATED)
+        edit(self.d, 'motor.html', '110 kW', '105 kW')
+        sh('git', 'add', 'motor.html', cwd=self.d)
+        asked = self.asked()
+        self.assertIn('described:motor.html#power', asked)
+        self.assertIn('read:motor.html', asked)
+
+
 class ParallelClaims(unittest.TestCase):
     """The claim gate (parallel.html#dl-par-claim) holds only obligations pending
     before the commit. One a commit reopens by changing evidence an assessment
@@ -7935,6 +7990,36 @@ class ParallelClaims(unittest.TestCase):
         commit(self.d, 'docs: retitle')
         lspec.forget_history()
         self.assertIn('show', self.scan_git('HEAD'))   # a new head is a new key
+
+    def assert_memo_reused(self):
+        """A second process reuses the first's scan of HEAD, and the reused
+        result is the one a fresh walk returns, keys as tuples."""
+        lspec.forget_history()
+        Path(self.d, '.git', 'lspec', 'merge.json').unlink(missing_ok=True)
+        with contextlib.chdir(self.d):
+            fresh = lspec.MergeScanner('main.html').scan('HEAD')
+        lspec.forget_history()                   # flushes merge.json; a fresh process
+        self.assertNotIn('show', self.scan_git('HEAD'))
+        with contextlib.chdir(self.d):
+            again = lspec.MergeScanner('main.html').scan('HEAD')
+        self.assertEqual(again, fresh)
+        for q in again['additional_questions'] + again['resolved']:
+            self.assertIsInstance(q['key'], tuple)
+
+    def test_memo_survives_an_assessment_in_history(self):
+        """An assessment-v1 trailer rebound the scan's memo key to the item
+        it assessed, a tuple: every lookup missed and merge.json never saved,
+        so each tick walked the whole history again (diag-gatecost)."""
+        self.resolve()
+        self.assert_memo_reused()
+
+    def test_memo_survives_a_landing_event_in_history(self):
+        """The landing-event loop rebound the memo key the same way, even for
+        a record the scan rejects."""
+        Path(self.d, 'note.txt').write_text('landing')
+        commit(self.d, 'docs: note\n\nReconciled: landing-event-v1 ' + '0' * 40 + ' ' + '0' * 64
+               + ' ["relationship", "a", "b"]')
+        self.assert_memo_reused()
 
     def resolve(self):
         """Commit an exact assessment of the pending relationship, bound to its commit."""

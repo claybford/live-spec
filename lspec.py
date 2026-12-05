@@ -3683,10 +3683,13 @@ def gather(col, subject, request):
 def merge_lineage(ctx):
     """At a paused merge of one MERGE_HEAD: {path: spec at MERGE_HEAD, None
     when absent there} for each spec whose history on the merged branch
-    went through the gate, else {}. Every branch commit since the merge base
-    that touched a file must carry the gate's checklist trailer for the file
-    to count; a file an ungated commit touched is left out, so the merge asks
-    about it as if the branch had never answered (dl-par-lineage)."""
+    went through the gate, else {}. A branch commit counts only for the files
+    it actually evaluated: a non-merge commit must carry a digest-valid
+    answers trailer naming read:<repo-relative path> for each file it touched;
+    otherwise the file is left out, so the merge asks about it as if the
+    branch had never answered (dl-par-lineage). A merge commit is exempt from
+    the per-file proof: a file it carries came from an origin commit in the
+    same range, and a file it resolves itself is written and carries read:."""
     if ctx.head_state != "ok" or ctx.baseline_error or ctx.root is None:
         return {}
     try:
@@ -3696,14 +3699,39 @@ def merge_lineage(ctx):
         other = heads[0]
         base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
         log = git("log", "--diff-merges=first-parent", "--name-only",
-                  "--format=%x1e%B%x1f", f"{base}..{other}", cwd=ctx.root)
+                  "--format=%x1e%P%x1f%B%x1f", f"{base}..{other}", cwd=ctx.root)
     except (RuntimeError, ParallelError):
         return {}
     ungated = set()
     for record in log.split("\x1e")[1:]:
-        body, _, names = record.partition("\x1f")
-        if not re.search(r"^Reconciled: checklist ", body, re.M):
-            ungated.update(n for n in names.split() if n)
+        parents, _, rest = record.partition("\x1f")
+        body, _, names = rest.partition("\x1f")
+        touched = [n for n in names.split() if n]
+        check = re.search(
+            r"^Reconciled: checklist ([0-9a-f]{10}) \((\d+) answered\)$", body, re.M
+        )
+        answers = None
+        records = re.findall(r"^Reconciled: answers-v1 (.*)$", body, re.M)
+        if check and len(records) == 1:
+            try:
+                parsed = json.loads(records[0])
+            except ValueError:
+                parsed = None
+            if (
+                isinstance(parsed, list)
+                and all(isinstance(a, str) for a in parsed)
+                and digest(*sorted(parsed))[:10] == check.group(1)
+                and str(len(parsed)) == check.group(2)
+            ):
+                answers = {a.split("=", 1)[0] for a in parsed}
+        if answers is None:
+            ungated.update(touched)
+            continue
+        if len(parents.split()) > 1:
+            continue  # carried files are proven by their origin commits
+        for name in touched:
+            if f"read:{name}" not in answers:
+                ungated.add(name)
     out = {}
     for p in set(ctx.head_specs) | set(ctx.staged.specs):
         if repo_rel(p) in ungated or ctx.staged.mirrored(p):
@@ -4941,6 +4969,12 @@ def read_items(ctx):
         p = canon(os.path.join(ctx.root, n))
         if p in col.specs and merger_wrote(ctx, p):
             edited.add(p)
+    # A file that has just entered the collection was in no collection an
+    # earlier gate could read; read it whole at the commit that links it
+    # (dl-collection, dl-par-lineage). At a merge HEAD is the first parent.
+    head = getattr(ctx, "head", None)
+    if head is not None:
+        edited |= {p for p in col.specs if p not in head.specs}
     governing = {col.main} | edited
     for name in (ctx.request or {}).get("picked", []):  # lspec pick (dl-pick)
         p = canon(os.path.join(ctx.root, name))

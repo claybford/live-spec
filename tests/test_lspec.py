@@ -7879,12 +7879,21 @@ class ParallelDispositions(unittest.TestCase):
 
 
 
+def gated(*answers):
+    """A digest-valid gate receipt naming ANSWERS, as a commit-body suffix."""
+    return (
+        '\n\nReconciled: checklist ' + lspec.digest(*sorted(answers))[:10]
+        + f' ({len(answers)} answered)'
+        + '\nReconciled: answers-v1 ' + json.dumps(list(answers), separators=(',', ':'))
+    )
+
+
 class MergeLineage(unittest.TestCase):
     """At a merge, the ordinary questions cover only what differs from both
-    parents; the merged branch's own work was answered on the branch unless
-    an ungated commit made it (dl-par-lineage)."""
+    parents; the merged branch's own work was answered on the branch only for
+    files its gated commits actually read (dl-par-lineage)."""
 
-    GATED = '\n\nReconciled: checklist 0000000000 (0 answered)'
+    GATED = gated('read:main.html=read-whole', 'read:motor.html=read-whole')
 
     def setUp(self):
         self.d = d = repo()
@@ -7932,6 +7941,75 @@ class MergeLineage(unittest.TestCase):
         asked = self.asked()
         self.assertIn('described:motor.html#power', asked)
         self.assertIn('read:motor.html', asked)
+
+    SPLIT_EXTRA = (
+        '<tr id="dl-split-extra"><td><code>dl-split-extra</code> '
+        '<a href="extra.html">extra.html</a> holds extra</td>'
+        '<td>keep in main</td><td>own state.</td></tr>\n'
+    )
+
+    def extra_base(self, text=None):
+        """A base branch with extra.html present but unlinked."""
+        d = self.d
+        sh('git', 'checkout', '-q', '-b', 'base2', self.base, cwd=d)
+        Path(d, 'extra.html').write_text(
+            text
+            or '<html><body><main><h1 id="top">Extra</h1>'
+               '<p id="power">200 kW</p></main></body></html>'
+        )
+        commit(d, 'docs: extra')
+        return sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+
+    def link_extra(self):
+        edit(self.d, 'main.html', '</table>', self.SPLIT_EXTRA + '</table>')
+
+    def test_a_gated_commit_that_did_not_read_the_file_is_unproven(self):
+        """A branch commit can carry a valid checklist while the file it edited
+        was outside that branch's collection, so it never answered read:<file>.
+        The merge must ask about the file (dl-par-lineage)."""
+        d = self.d
+        base2 = self.extra_base()
+        sh('git', 'checkout', '-q', '-b', 'x2', base2, cwd=d)
+        self.link_extra()
+        commit(d, 'docs: x link extra')
+        sh('git', 'checkout', '-q', '-b', 'y2', base2, cwd=d)
+        edit(d, 'extra.html', '200 kW', '210 kW')
+        commit(d, 'docs: y edit extra' + gated(
+            'read:main.html=read-whole', 'decided:commit=none', 'watched:commit=none'))
+        sh('git', 'checkout', '-q', 'x2', cwd=d)
+        sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'merge', '-q',
+           '--no-ff', '--no-commit', 'y2', cwd=d)
+        asked = self.asked()
+        self.assertIn('read:extra.html', asked)
+        self.assertIn('described:extra.html#power', asked)
+
+    def test_a_newly_linked_file_without_ids_is_read(self):
+        """read_items derives edited from changed claims; a linked file with no
+        id'd elements has none, so it must be read because it entered the
+        collection (dl-collection)."""
+        d = self.d
+        base2 = self.extra_base('<html><body><main><p>200 kW</p></main></body></html>')
+        sh('git', 'checkout', '-q', '-b', 'x2', base2, cwd=d)
+        self.link_extra()
+        sh('git', 'add', '-A', cwd=d)
+        asked = self.asked()
+        self.assertIn('read:extra.html', asked)
+
+    def test_an_ungated_link_is_read_at_the_merge(self):
+        """An ungated commit that adds a split row touches the parent, not the
+        linked file, so the per-file proof misses it; entering the collection
+        must ask a read (dl-par-lineage, dl-collection)."""
+        d = self.d
+        base2 = self.extra_base()
+        sh('git', 'checkout', '-q', '-b', 'x2', base2, cwd=d)
+        sh('git', 'checkout', '-q', '-b', 'y2', base2, cwd=d)
+        self.link_extra()
+        commit(d, 'docs: y link extra')
+        sh('git', 'checkout', '-q', 'x2', cwd=d)
+        sh('git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'merge', '-q',
+           '--no-ff', '--no-commit', 'y2', cwd=d)
+        asked = self.asked()
+        self.assertIn('read:extra.html', asked)
 
 
 class ParallelClaims(unittest.TestCase):

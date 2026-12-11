@@ -6863,6 +6863,29 @@ class Checklist(unittest.TestCase):
             os.chdir(cwd)
         self.assertNotIn('cause', [i['kind'] for i in self.items(d, 'docs: note the noise')])
 
+    def test_wrong_type_recovery_is_named_in_the_cause_item(self):
+        """A fix: subject opens the cause question even when the commit is not a
+        defect fix; the item names the recovery without touching the staged
+        candidate, while a real fix still owes its cause."""
+        d = self.fixture()
+        edit(d, 'motor.html', '120 kW', '105 kW')
+        it = next(i for i in self.items(d, 'fix: derate') if i['kind'] == 'cause')
+        self.assertIn('If this is not a defect fix, rerun reconcile with a '
+                      'truthful subject; the staged candidate need not be '
+                      'aborted, reset or changed.', it['question'])
+        self.assertIn('Is the cause established', it['question'])
+        self.assertEqual(lspec.legal_forms('cause'),
+                         ['--answer established --ref WATCH --reason "TEXT"',
+                          '--answer unverified --ref WATCH',
+                          '--answer recurrence --ref ROW'])
+        ctx = evaluate_in(d, 'fix: derate')[0]
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            with self.assertRaisesRegex(ValueError, 'needs --ref WATCH'):
+                lspec.validate(it, {'answer': 'established', 'reason': 'it is fixed'}, ctx, set())
+        finally:
+            os.chdir(cwd)
+
     def test_rewriting_the_watch_entry_reopens_the_cause_answer(self):
         """A cause answer cannot outlive a rewrite of the record it names."""
         d = self.fixture()

@@ -12732,6 +12732,42 @@ def _pgit(*args, check=True, stdin=None):
     return r.stdout.strip() if check else r
 
 
+def par_commit_bodies(shas, cwd=None):
+    """{sha: message} for SHAs, read in one `git cat-file --batch` pass.
+    Each object is size-delimited, so a message may contain blank lines,
+    separators or text that looks like a commit header without affecting the
+    next record; the message is the raw commit body after its header. A
+    missing or non-commit object is an unreadable history, never an empty
+    message (dl-par-assess keeps unknown evidence explicit)."""
+    order = list(dict.fromkeys(shas))
+    if not order:
+        return {}
+    r = subprocess.run(["git", "cat-file", "--batch"], cwd=cwd,
+                       input=("\n".join(order) + "\n").encode(), capture_output=True)
+    if r.returncode:
+        raise ParallelError(r.stderr.decode("utf-8", errors="replace").strip()
+                            or "git cat-file --batch failed")
+    out, at = {}, 0
+    for sha in order:
+        end = r.stdout.find(b"\n", at)
+        if end < 0:
+            raise ParallelError(f"history object {sha} is missing from cat-file output")
+        header = r.stdout[at:end].split()
+        if len(header) != 3 or header[1] != b"commit":
+            raise ParallelError(f"history object {sha} is missing or is not a commit")
+        try:
+            size = int(header[2])
+        except ValueError:
+            raise ParallelError(f"history object {sha} has an unreadable size")
+        start = end + 1
+        raw = r.stdout[start:start + size]
+        if len(raw) != size:
+            raise ParallelError(f"history object {sha} is truncated")
+        out[sha] = raw.partition(b"\n\n")[2].decode("utf-8", errors="replace").strip()
+        at = start + size + 1
+    return out
+
+
 # ---- merge assessments: relationships and status views ----------------------
 
 
@@ -12863,14 +12899,19 @@ class MergeScanner:
         for record, parent in par_archived_records(head, roots):
             if record not in history:
                 rows.append(f"{record} {parent}")
+        # One size-delimited read for every message in the scan, archived
+        # records included: the old loop spawned one `git show` per commit,
+        # which made a merge tick linear in the repository's whole history
+        # (diag-gatecost). Topology and parent order still come from rev-list.
+        bodies = par_commit_bodies([line.split()[0] for line in rows], cwd=self.repo)
         events, reviews, rejected = [], [], []
         drops, answered = [], {}
         for line in rows:
             sha, *ps = line.split()
-            body = self.git("show", "-s", "--format=%B", sha)
+            body = bodies[sha]
             if len(ps) > 1 and any(exists_at(self.main, rev) for rev in (sha, *ps)):
                 events.extend(self.new_at_merge(sha, ps))
-                drops.extend(par_inherited_dispositions(self, sha, ps))
+                drops.extend(par_inherited_dispositions(self, sha, ps, body))
             # A landing record declares the combination a squash or rebase made
             # (dl-par-landing): its events are owed like a merge's.
             for at, evidence, recorded in re.findall(
@@ -15172,14 +15213,17 @@ def par_landing_disposition_line(C, q, ref, reason):
     return f"Reconciled: landing-disposition-v1 {C} {q['id']} {q['digest']} {ref} — " + " ".join(reason.split())
 
 
-def par_inherited_dispositions(sc, sha, parents):
+def par_inherited_dispositions(sc, sha, parents, body=None):
     """Dispositions a merge made outside the gate still owes (I1, I4): a host
     merge records no answer, so each change it dropped stays an obligation
-    of every later commit until one restores it or answers it."""
+    of every later commit until one restores it or answers it. BODY, when the
+    caller already read the scan's messages in one batch, avoids a second
+    per-merge read."""
     if sha in _PAR_DISP_MEMO:
         return _PAR_DISP_MEMO[sha]
     tree = _par_tree(sha)
-    body = _pgit("show", "-s", "--format=%B", sha)
+    if body is None:
+        body = _pgit("show", "-s", "--format=%B", sha)
     recorded = {qid: (ps, t, evidence, ref) for qid, ps, t, evidence, ref, _ in _PAR_DISPOSITION_RE.findall(body)}
     out = []
     for q in par_dispositions(parents, tree):

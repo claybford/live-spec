@@ -8058,16 +8058,47 @@ class ParallelClaims(unittest.TestCase):
         commit once per tick; the scan is memoized across processes, like the
         review baselines, and a new head rebuilds it (diag-gatecost)."""
         lspec.forget_history()
-        self.assertIn('show', self.scan_git('HEAD'))
+        cold = self.scan_git('HEAD')
+        self.assertNotIn('show', cold)           # messages are batched, never one show each
+        self.assertIn('cat-file', cold)
         lspec.forget_history()                   # a fresh process: only merge.json survives
         again = self.scan_git('HEAD')
-        self.assertNotIn('show', again)
+        self.assertNotIn('cat-file', again)
         self.assertNotIn('rev-list', again)
         lspec.forget_history()
         edit(self.d, 'main.html', 'This design requires', 'This design wants')
         commit(self.d, 'docs: retitle')
         lspec.forget_history()
-        self.assertIn('show', self.scan_git('HEAD'))   # a new head is a new key
+        self.assertIn('cat-file', self.scan_git('HEAD'))   # a new head is a new key
+
+    def test_scan_reads_every_message_in_one_batch(self):
+        """The scan's commit messages come from one size-delimited read, not
+        a `git show` per commit; a merge with a long history must not scale
+        subprocesses with the commit count (diag-gatecost)."""
+        for i in range(3):
+            with open(os.path.join(self.d, 'main.html'), 'a', encoding='utf-8') as fh:
+                fh.write(f'\n<!-- batch {i} -->\n')
+            commit(self.d, f'docs: batch {i}')
+        lspec.forget_history()
+        calls = self.scan_git('HEAD')
+        self.assertNotIn('show', calls)
+        self.assertIn('cat-file', calls)
+
+    def test_batch_preserves_multiline_bodies_and_separators(self):
+        """A commit message containing the old record/field separators or a
+        line shaped like a commit header is still one body, exactly."""
+        message = ('docs: separators\n\n'
+                   'first line with \x1e and \x1f in it\n'
+                   'commit deadbeef looks like a header but is body text\n'
+                   'Reconciled: assessment-v1 ' + '0' * 40 + ' ' + '0' * 64 + ' - - — note\n'
+                   'last line\n')
+        sh('git', 'add', '-A', cwd=self.d)
+        subprocess.run(
+            ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q',
+             '--allow-empty', '-F', '-'],
+            input=message, text=True, cwd=self.d, check=True, capture_output=True)
+        sha = sh('git', 'rev-parse', 'HEAD', cwd=self.d).strip()
+        self.assertEqual(lspec.par_commit_bodies([sha], cwd=self.d)[sha], message.strip())
 
     def assert_memo_reused(self):
         """A second process reuses the first's scan of HEAD, and the reused
@@ -8077,7 +8108,7 @@ class ParallelClaims(unittest.TestCase):
         with contextlib.chdir(self.d):
             fresh = lspec.MergeScanner('main.html').scan('HEAD')
         lspec.forget_history()                   # flushes merge.json; a fresh process
-        self.assertNotIn('show', self.scan_git('HEAD'))
+        self.assertNotIn('cat-file', self.scan_git('HEAD'))
         with contextlib.chdir(self.d):
             again = lspec.MergeScanner('main.html').scan('HEAD')
         self.assertEqual(again, fresh)

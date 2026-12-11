@@ -13155,6 +13155,11 @@ def cmd_serve(args):
 # ---------------------------------------------------------------------------
 
 PAR_VERSION = "cross-parent-probe-1"
+PAR_STATUS_REVISION = (
+    " When merged changes affect a status source or the event context, re-evaluate "
+    "the inherited status vocabulary against all merged changes; do not carry "
+    "forward old-view labels merely because they remain in source prose."
+)
 PAR_LIVE = ("active", "blocked", "finished", "submitted")
 PAR_NEXT = {
     "active": {"blocked", "finished", "released"},
@@ -15940,6 +15945,8 @@ def par_items(ctx, items):
         it["assessment_candidate"] = binding
         it["evidence"] = _pdigest(dict(original=it["evidence"], candidate=binding, assessments=it["assessments"]))
         it["question"] += " This answer also assesses every exact item listed below; each is recorded separately."
+        if any(q["kind"] == "derived-view" for q in it["assessments"]):
+            it["question"] += PAR_STATUS_REVISION
         for q in it["assessments"]:
             it["excerpt"] = (it.get("excerpt") or "") + f"\nexact assessment {q['id']} [{q['evidence']}]\n" + "\n".join(
                 f"{n}: {t}" for n, t in q["excerpts"].items())

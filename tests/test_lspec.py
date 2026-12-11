@@ -4916,6 +4916,15 @@ class DerivedView(unittest.TestCase):
         it = next(i for i in evaluate_in(d, 'docs: watch the fan')[1] if i['kind'] == 'derived')
         self.assertIn('(changed)', it['excerpt'])          # the status line's own change is shown
 
+    def test_merge_status_guidance_stays_off_an_ordinary_derived_item(self):
+        """The merge-time vocabulary guidance rides only an assessment the
+        merge attaches; an ordinary source move keeps the existing question."""
+        d = self.fixture()
+        decision_row(d, 'dl-x'); sh('git', 'add', '-A', cwd=d)
+        it = next(i for i in evaluate_in(d, 'docs: decide')[1] if i['kind'] == 'derived')
+        self.assertNotIn('re-evaluate the inherited status vocabulary', it['question'])
+        self.assertNotIn('old-view labels', it['question'])
+
     def test_answer_reopens_when_status_or_source_text_changes(self):
         """The tick is bound to what it reviewed: a later edit to the status
         line, or to a source row's text, reopens the question."""
@@ -9174,6 +9183,43 @@ class ParallelTeam(unittest.TestCase):
         self.assertIn(('derived-view', 'main.html#status'), [tuple(q['key']) for q in owed])
         view = next(q for q in owed if q['key'][0] == 'derived-view')
         self.assertIn('motor.html', view['excerpts'])
+
+    def test_merge_derived_assessment_re_evaluates_inherited_status_vocabulary(self):
+        """I4, bench #11: when merged changes move an event or status source,
+        the existing derived-view assessment asks for semantic re-derivation
+        against every merged change instead of accepting old-view labels that
+        remain in source prose. The guidance rides that item: no additional
+        judgment item appears, and the parent/tree/evidence binding is intact."""
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, 'main.html', 'Top risk: none.',
+             'Top risk: none; the drive is in <a href="motor.html">motor.html</a>.')
+        commit(d, 'docs: cite the drive')
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*self.G, 'checkout', '-q', '-b', 'summary', cwd=d)
+        edit(d, 'main.html', 'Locked: nothing.', 'Locked: the 120 kW drive.')
+        commit(d, 'docs: lock the drive')
+        sh(*self.G, 'checkout', '-q', '-b', 'source', base, cwd=d)
+        edit(d, 'motor.html', '120 kW', '110 kW')
+        commit(d, 'docs: derate')
+        sh(*self.G, 'checkout', '-q', 'summary', cwd=d)
+        sh(*self.G, 'merge', '-q', '--no-ff', '--no-commit', 'source', cwd=d)
+        with contextlib.chdir(d):
+            parents, tree = lspec.par_staged_basis()
+        ctx, items, _ = evaluate_in(d, 'docs: merge the derate')
+        derived = [i for i in items if i['kind'] == 'derived']
+        self.assertEqual(len(derived), 1)
+        it = derived[0]
+        self.assertIn('re-evaluate the inherited status vocabulary against all merged changes',
+                      it['question'])
+        self.assertIn('do not carry forward old-view labels merely because they remain in source prose',
+                      it['question'])
+        self.assertEqual([q['kind'] for q in it.get('assessments', [])], ['derived-view'])
+        self.assertEqual([i for i in items if i['kind'] == 'cross-parent'], [])
+        self.assertEqual(it['assessment_candidate'], dict(parents=parents, tree=tree))
+        with contextlib.chdir(d):
+            self.assertEqual(lspec.validate(it, {'answer': 'rederived'}, ctx, set())[1],
+                             'Reconciled: bootloader rederived')
 
     def test_a_host_merge_that_drops_work_leaves_an_obligation_until_answered(self):
         """I1, I4: a merge made outside the gate records no disposition; the

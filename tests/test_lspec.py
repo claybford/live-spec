@@ -9672,6 +9672,181 @@ def commit_with_hooks(d):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+class SessionContinuity(unittest.TestCase):
+    """The opt-in session brief: task state only, one home plus one-hop
+    pointers, never design evidence, never auto-created or auto-cleared."""
+
+    def brief(self, d, name="session.json"):
+        common = sh("git", "rev-parse", "--git-common-dir", cwd=d).strip()
+        return Path(os.path.abspath(os.path.join(d, common)), "lspec", name)
+
+    def open(self, d, next_action="run the focused suite"):
+        rc, out = cli(
+            d,
+            "session",
+            "open",
+            "--intent",
+            "recover across repositories",
+            "--done",
+            "the next action is executable",
+            "--next",
+            next_action,
+        )
+        assert rc == 0, out
+        return out
+
+    def test_start_is_quiet_and_creates_nothing_without_opt_in(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.assertFalse(self.brief(d).exists())
+        rc, out = cli(d, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("SESSION — brief at", out)
+        self.assertFalse(self.brief(d).exists())
+        rc, out = cli(d, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SESSION — none", out)
+
+    def test_next_action_survives_a_new_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open(d)
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        r = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(lspec.__file__),
+                "--main",
+                "main.html",
+                "session",
+                "show",
+            ],
+            cwd=d,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("next: run the focused suite", r.stdout)
+        rc, out = cli(d, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("next: run the focused suite", out)
+
+    def test_a_participating_repo_reads_the_home_through_one_pointer(self):
+        a, b = repo(), repo()
+        self.addCleanup(shutil.rmtree, a, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, b, ignore_errors=True)
+        self.open(a)
+        rc, out = cli(a, "session", "link", b)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.brief(b).exists())
+        self.assertTrue(self.brief(b, "session-home").exists())
+        rc, out = cli(b, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("recover across repositories", out)
+        self.assertIn(str(self.brief(a)), out)
+        rc, out = cli(b, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("next: run the focused suite", out)
+
+    def test_mirrored_tracking_policy_is_recorded_and_enforced_regardless(self):
+        u, d = upstream(), importer()
+        self.addCleanup(shutil.rmtree, u, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        do_import(d, u, "mirrored", "tracking")
+        self.open(d)
+        rc, out = cli(d, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("import electrical: mirrored, tracking", out)
+        self.assertIn("write: never", out)
+        brief = self.brief(d)
+        data = json.loads(brief.read_text())
+        data["imports"][0]["write"] = "edit"  # a brief claiming permission
+        brief.write_text(json.dumps(data))
+        edit(d, "imports/electrical/battery.html", "100 Ah", "200 Ah")
+        sh("git", "add", "-A", cwd=d)
+        out = reconcile_out(d, "docs: tweak")
+        self.assertIn("[mirror] imports/electrical/battery.html", out)
+
+    def test_moved_basis_and_settings_are_marked_stale(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open(d)
+        commit(d, "docs: move")
+        rc, out = cli(d, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("STALE — basis moved", out)
+        rc, out = cli(d, "session", "note", "--refresh")
+        self.assertEqual(rc, 0, out)
+        rc, out = cli(d, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("STALE — basis moved", out)
+
+        u, i = upstream(), importer()
+        self.addCleanup(shutil.rmtree, u, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, i, ignore_errors=True)
+        do_import(i, u)
+        self.open(i)
+        edit(i, "main.html", "mirrored pinned</code>", "mirrored tracking</code>")
+        rc, out = cli(i, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("import electrical: settings moved", out)
+        self.assertIn("pinned -> tracking", out)
+
+    def test_pending_survives_finish_and_clear_is_explicit(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        ensure_request(d)
+        self.open(d)
+        rc, out = cli(
+            d,
+            "session",
+            "note",
+            "--pending",
+            "is the bench import editable?",
+            "--destination",
+            "portability.html#dl-session",
+            "--resolves",
+            "read its split row",
+        )
+        self.assertEqual(rc, 0, out)
+        brief = self.brief(d)
+        rc, out = cli(d, "finish")
+        self.assertIn("an active brief remains", out)
+        self.assertTrue(brief.exists())
+        rc, out = cli(d, "session", "show")
+        self.assertIn("pending p1: is the bench import editable?", out)
+        rc, out = cli(d, "session", "clear")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(brief.exists())
+        rc, out = cli(d, "session", "show")
+        self.assertIn("SESSION — none", out)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_brief_and_pointer_are_mode_0600(self):
+        a, b = repo(), repo()
+        self.addCleanup(shutil.rmtree, a, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, b, ignore_errors=True)
+        self.open(a)
+        rc, out = cli(a, "session", "link", b)
+        self.assertEqual(rc, 0, out)
+        for path in (self.brief(a), self.brief(b, "session-home")):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+
+    def test_the_session_surface_needs_no_network(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with mock.patch("socket.socket", side_effect=AssertionError("network used")):
+            self.open(d)
+            rc, out = cli(d, "session", "show")
+            self.assertEqual(rc, 0, out)
+            rc, out = cli(d, "session", "note", "--next", "offline next")
+            self.assertEqual(rc, 0, out)
+            rc, out = cli(d, "start")
+            self.assertEqual(rc, 0, out)
+
+
+
 from types import SimpleNamespace as SimpleNamespaceMod
 
 

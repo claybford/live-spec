@@ -5845,13 +5845,17 @@ def unanchored_links(ctx):
 _GITDIRS = {}  # cwd -> absolute git dir, memoized like repo_root
 
 
-def state_path(name):
+def git_dir():
     cwd = os.getcwd()
     gitdir = _GITDIRS.get(cwd)
     if gitdir is None:
         gitdir = git("rev-parse", "--absolute-git-dir").strip()
         _GITDIRS[cwd] = gitdir
-    return os.path.join(gitdir, "lspec", name)
+    return gitdir
+
+
+def state_path(name):
+    return os.path.join(git_dir(), "lspec", name)
 
 
 def read_state(name):
@@ -5887,6 +5891,464 @@ def remove_state(name):
         os.unlink(state_path(name))
     except FileNotFoundError:
         pass
+
+
+# ---- opt-in session continuity brief
+# Task state only, never design state: an untracked 0600 JSON file in the common
+# git dir's lspec state, one home and one-hop pointers from participating
+# repositories. `start` prints it; `finish` never clears it; only `session
+# clear` does. Design facts stay in specs and commits.
+
+SESSION_FORMAT = "lspec-session-1"
+SESSION_ROLES = ("operating", "upstream", "importer", "participant")
+SESSION_STATES = ("uncommitted", "staged", "committed", "submitted", "landed")
+SESSION_OWNERS = ("importer", "upstream")
+
+
+def session_common_dir():
+    """The git common dir: shared by linked worktrees, unlike the per-worktree
+    absolute git dir. Worktrees name it in a `commondir` file; no extra git call."""
+    d = os.path.abspath(git_dir())
+    marker = os.path.join(d, "commondir")
+    if os.path.isfile(marker):
+        with open(marker, encoding="utf-8") as f:
+            target = f.read().strip()
+        if target:
+            return os.path.abspath(os.path.join(d, target))
+    return d
+
+
+def session_home_path():
+    return os.path.join(session_common_dir(), "lspec", "session.json")
+
+
+def session_pointer_path():
+    return os.path.join(session_common_dir(), "lspec", "session-home")
+
+
+def _read_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def session_load():
+    """-> (path, data, origin, problem). One hop only: a pointer names the home."""
+    home = session_home_path()
+    if os.path.isfile(home):
+        data = _read_json_file(home)
+        if data is None:
+            return home, None, "home", f"{home} is unreadable; clear it to re-open"
+        return home, data, "home", None
+    ptr = session_pointer_path()
+    if os.path.isfile(ptr):
+        named = (_read_json_file(ptr) or {}).get("home")
+        if not isinstance(named, str) or not named:
+            return None, None, "pointer", f"{ptr} names no home"
+        if os.path.isfile(named):
+            data = _read_json_file(named)
+            if data is None:
+                return named, None, "pointer", f"{named} (via {ptr}) is unreadable"
+            return named, data, "pointer", None
+        return named, None, "pointer", f"pointer {ptr} names a missing home: {named}"
+    return None, None, None, None
+
+
+def _session_flat(value):
+    return " ".join(str(value or "").split())
+
+
+def session_repo_now(path):
+    try:
+        branch = git(
+            "-C", path, "rev-parse", "--abbrev-ref", "HEAD", check=False
+        ).strip()
+        head = git("-C", path, "rev-parse", "HEAD", check=False).strip()
+    except OSError:
+        return None
+    return {"branch": branch or None, "head": head or None}
+
+
+def session_import_decls(main_path):
+    """The split-row import declarations of MAIN, without loading the collection."""
+    try:
+        with open(main_path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = {}
+    for m in re.finditer(
+        r'<tr\b[^>]*\bid="dl-split-([^"]+)"[^>]*>.*?</tr>', text, re.S
+    ):
+        decl = import_decl(m.group(0))
+        if isinstance(decl, dict):
+            out[m.group(1)] = decl
+    return out
+
+
+def session_stale(data):
+    """Moved bases and import settings, re-derived locally; never network."""
+    stale, seen = [], set()
+    for r in [data.get("home") or {}] + list(data.get("repos") or []):
+        path = r.get("path")
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if not os.path.isdir(path):
+            stale.append(f"repo missing: {path}")
+            continue
+        now = session_repo_now(path)
+        if now is None:
+            stale.append(f"repo unreadable: {path}")
+            continue
+        if r.get("head") and now.get("head") != r.get("head"):
+            stale.append(
+                f"basis moved: {path} {short(r.get('head'))} -> {short(now.get('head'))}"
+            )
+        if r.get("branch") and now.get("branch") != r.get("branch"):
+            stale.append(
+                f"branch moved: {path} {r.get('branch')} -> {now.get('branch')}"
+            )
+    home = data.get("home") or {}
+    main = home.get("main")
+    if main:
+        decls = session_import_decls(os.path.join(home.get("path", ""), main))
+        if decls is not None:
+            for rec in data.get("imports") or []:
+                name = rec.get("name")
+                cur = decls.get(name)
+                if cur is None:
+                    stale.append(f"import {name}: declaration gone")
+                    continue
+                moved = [
+                    f"{k} {rec.get(k)} -> {cur.get(k)}"
+                    for k in ("edits", "version", "rev", "source")
+                    if rec.get(k) != cur.get(k)
+                ]
+                if moved:
+                    stale.append(f"import {name}: settings moved ({'; '.join(moved)})")
+    return stale
+
+
+def session_lines(data, stale, path):
+    task = data.get("task") or {}
+    out = [f"SESSION — brief at {path} (task state, not spec; opt-in)"]
+    out.append(f"  intent: {_session_flat(task.get('intent'))}")
+    out.append(f"  done: {_session_flat(task.get('done'))}")
+    out.append(f"  next: {_session_flat(task.get('next')) or '(none set)'}")
+    repos, seen = [], set()
+    for r in [data.get("home") or {}] + list(data.get("repos") or []):
+        if r.get("path") and r["path"] not in seen:
+            seen.add(r["path"])
+            repos.append(r)
+    for r in repos:
+        out.append(
+            f"  repo {r.get('path')} [{r.get('role')}] "
+            f"{r.get('branch')}@{short(r.get('head'))}"
+        )
+    for rec in data.get("imports") or []:
+        out.append(
+            f"  import {rec.get('name')}: {rec.get('edits')}, {rec.get('version')} "
+            f"@ {short(rec.get('rev'))} — write: {rec.get('write')} ({rec.get('source')})"
+        )
+    for p in data.get("pending") or []:
+        out.append(
+            f"  pending {p.get('id')}: {_session_flat(p.get('text'))} -> "
+            f"{p.get('destination')} (resolves: {p.get('resolves')})"
+        )
+    for c in data.get("changes") or []:
+        out.append(f"  change {c.get('path')} [{c.get('state')}, {c.get('owner')}]")
+    for line in stale:
+        out.append(f"  STALE — {line}")
+    out.append(
+        "  show: python3 lspec.py session show; clear: python3 lspec.py session clear"
+    )
+    return out
+
+
+def session_start_lines():
+    path, data, _origin, problem = session_load()
+    if problem:
+        return [
+            f"SESSION — {problem}; clear or re-open it with python3 lspec.py session"
+        ]
+    if data is None:
+        return []
+    return session_lines(data, session_stale(data), path)
+
+
+def session_finish_line():
+    path, data, _origin, problem = session_load()
+    if problem:
+        return f"SESSION — {problem}; finish does not clear it"
+    if data is None:
+        return ""
+    task = data.get("task") or {}
+    return (
+        f"SESSION — an active brief remains at {path} (task state, not spec); "
+        f"finish never clears it. next: {_session_flat(task.get('next')) or '(none set)'}; "
+        "clear explicitly: python3 lspec.py session clear"
+    )
+
+
+def session_show(_args):
+    path, data, origin, problem = session_load()
+    if problem:
+        print(f"SESSION — {problem}")
+        return 1
+    if data is None:
+        print(
+            "SESSION — none (opt-in: python3 lspec.py session open --intent TEXT --done TEXT)"
+        )
+        return 0
+    if getattr(_args, "json", False):
+        print(json.dumps(data, sort_keys=True, indent=2))
+        return 0
+    for line in session_lines(data, session_stale(data), path):
+        print(line)
+    print(f"  origin: {origin}")
+    return 0
+
+
+def session_open(args):
+    root = repo_root()
+    if root is None:
+        print("lspec session open: not a git checkout", file=sys.stderr)
+        return 2
+    home = session_home_path()
+    ptr = session_pointer_path()
+    if os.path.exists(home) or os.path.exists(ptr):
+        where = home if os.path.exists(home) else ptr
+        print(
+            f"lspec session open: a brief already exists at {where}; "
+            "use session show, note or clear"
+        )
+        return 2
+    intent = (args.intent or "").strip()
+    done = (args.done or "").strip()
+    if not intent or not done:
+        print("lspec session open: --intent and --done are required", file=sys.stderr)
+        return 2
+    main = args.main or default_main()
+    col = Collection(main) if main and os.path.exists(main) else None
+    now = session_repo_now(root) or {}
+    imports = []
+    if col is not None:
+        for rec in sorted(col.imports.values(), key=lambda r: r["name"]):
+            if rec["nested"]:
+                continue
+            imports.append(
+                {
+                    "repo": root,
+                    "name": rec["name"],
+                    "entry": posix(rec["entry"]),
+                    "source": rec["source"],
+                    "rev": rec["rev"],
+                    "edits": rec["edits"],
+                    "version": rec["version"],
+                    "write": "never" if rec["edits"] == "mirrored" else "local",
+                }
+            )
+    repos = []
+    for spec in getattr(args, "repo", None) or []:
+        path, _, role = spec.partition("=")
+        path = os.path.abspath(path)
+        role = role or "participant"
+        if role not in SESSION_ROLES:
+            print(f"lspec session open: role must be one of {', '.join(SESSION_ROLES)}")
+            return 2
+        if not os.path.isdir(path):
+            print(f"lspec session open: no such repository: {path}")
+            return 2
+        repos.append({"path": path, "role": role, **(session_repo_now(path) or {})})
+    data = {
+        "format": SESSION_FORMAT,
+        "session": par_session(),
+        "created": now_iso(),
+        "updated": now_iso(),
+        "home": {
+            "path": root,
+            "role": "operating",
+            "main": posix(os.path.relpath(col.main, root)) if col is not None else None,
+            "branch": now.get("branch"),
+            "head": now.get("head"),
+        },
+        "task": {
+            "intent": intent,
+            "done": done,
+            "next": (args.next or "").strip(),
+        },
+        "repos": repos,
+        "imports": imports,
+        "pending": [],
+        "changes": [],
+    }
+    write_json(home, data)
+    print(f"SESSION — opened at {home} (task state, not spec)")
+    print(f"  next: {_session_flat(data['task']['next']) or '(none set)'}")
+    print(
+        "  note: python3 lspec.py session note --next TEXT; show: python3 lspec.py session show"
+    )
+    return 0
+
+
+def session_note(args):
+    path, data, _origin, problem = session_load()
+    if data is None:
+        print(
+            f"lspec session note: {problem or 'no brief; run session open first'}",
+            file=sys.stderr,
+        )
+        return 2 if problem else 1
+    task = data.setdefault("task", {})
+    for key in ("intent", "done", "next"):
+        value = getattr(args, key, None)
+        if value is not None:
+            task[key] = value.strip()
+    if args.pending:
+        pending = data.setdefault("pending", [])
+        pending.append(
+            {
+                "id": f"p{len(pending) + 1}",
+                "text": args.pending.strip(),
+                "destination": (args.destination or "unspecified").strip(),
+                "resolves": (args.resolves or "unspecified").strip(),
+            }
+        )
+    if args.change:
+        data.setdefault("changes", []).append(
+            {
+                "path": posix(args.change),
+                "state": args.state or "uncommitted",
+                "owner": args.owner or "importer",
+            }
+        )
+    for spec in getattr(args, "repo", None) or []:
+        repo, _, role = spec.partition("=")
+        repo = os.path.abspath(repo)
+        role = role or "participant"
+        if role not in SESSION_ROLES:
+            print(f"lspec session note: role must be one of {', '.join(SESSION_ROLES)}")
+            return 2
+        rows = [r for r in data.setdefault("repos", []) if r.get("path") != repo]
+        rows.append({"path": repo, "role": role, **(session_repo_now(repo) or {})})
+        data["repos"] = rows
+    if args.refresh:
+        for r in [data.get("home") or {}] + list(data.get("repos") or []):
+            now = session_repo_now(r.get("path", ""))
+            if now:
+                r.update(now)
+        home = data.get("home") or {}
+        if home.get("main"):
+            decls = session_import_decls(
+                os.path.join(home.get("path", ""), home["main"])
+            )
+            for rec in data.get("imports") or []:
+                cur = (decls or {}).get(rec.get("name"))
+                if cur:
+                    rec.update(
+                        {k: cur[k] for k in ("source", "rev", "edits", "version")}
+                    )
+                    rec["write"] = "never" if cur["edits"] == "mirrored" else "local"
+    data["updated"] = now_iso()
+    write_json(path, data)
+    print(f"SESSION — updated {path}")
+    print(f"  next: {_session_flat(task.get('next')) or '(none set)'}")
+    return 0
+
+
+def session_clear(_args):
+    home = session_home_path()
+    ptr = session_pointer_path()
+    if os.path.exists(home):
+        try:
+            os.unlink(home)
+        except OSError as exc:
+            print(f"lspec session clear: {exc}", file=sys.stderr)
+            return 2
+        if os.path.exists(ptr):
+            named = (_read_json_file(ptr) or {}).get("home")
+            if named == home:
+                try:
+                    os.unlink(ptr)
+                except OSError:
+                    pass
+        print(f"SESSION — cleared {home}")
+        return 0
+    if os.path.exists(ptr):
+        named = (_read_json_file(ptr) or {}).get("home")
+        if named and os.path.isfile(named):
+            print(
+                f"lspec session clear: the home is elsewhere ({named}); run clear there"
+            )
+            return 2
+        try:
+            os.unlink(ptr)
+        except OSError as exc:
+            print(f"lspec session clear: {exc}", file=sys.stderr)
+            return 2
+        print(f"SESSION — cleared dangling pointer {ptr}")
+        return 0
+    print("SESSION — no brief to clear")
+    return 0
+
+
+def session_link(args):
+    home = session_home_path()
+    if not os.path.isfile(home):
+        print(
+            "lspec session link: no brief here; run session open first", file=sys.stderr
+        )
+        return 2
+    if not args.path:
+        print("lspec session link: name the participating repository", file=sys.stderr)
+        return 2
+    target = os.path.abspath(args.path)
+    if not os.path.isdir(target):
+        print(f"lspec session link: no such directory: {target}", file=sys.stderr)
+        return 2
+    try:
+        common = git("rev-parse", "--git-common-dir", cwd=target).strip()
+    except (RuntimeError, OSError):
+        print(f"lspec session link: {target} is not a git checkout", file=sys.stderr)
+        return 2
+    common = os.path.abspath(os.path.join(target, common))
+    target_home = os.path.join(common, "lspec", "session.json")
+    if os.path.abspath(target_home) == os.path.abspath(home):
+        print("SESSION — that repository is the home")
+        return 0
+    if os.path.isfile(target_home):
+        print(
+            f"lspec session link: {target} already has a home brief; one home only",
+            file=sys.stderr,
+        )
+        return 2
+    write_json(
+        os.path.join(common, "lspec", "session-home"),
+        {"format": "lspec-session-pointer-1", "home": os.path.abspath(home)},
+    )
+    print(f"SESSION — linked {target} to {home}")
+    return 0
+
+
+def cmd_session(args):
+    action = args.action
+    if action == "open":
+        return session_open(args)
+    if action == "show":
+        return session_show(args)
+    if action == "note":
+        return session_note(args)
+    if action == "clear":
+        return session_clear(args)
+    if action == "link":
+        return session_link(args)
+    print("lspec session: choose open, show, note, clear or link", file=sys.stderr)
+    return 2
+
 
 
 def secret():
@@ -7434,6 +7896,9 @@ def cmd_start(args):
     col = load(args)
     in_git = repo_root() is not None
     print(stamp()[0])
+    if in_git:
+        for line in session_start_lines():
+            print(line)
     resume_lines, refusal = [], None
     if in_git:
         if getattr(args, "solo", False):
@@ -7714,6 +8179,9 @@ def cmd_finish(args):
         )
         return 2
     print(stamp()[0])
+    brief_line = session_finish_line()
+    if brief_line:
+        print(brief_line)
     changes = working_changes(root)
     print()
     if changes:
@@ -11481,6 +11949,24 @@ the new main is imported (import --help for the settings). The old parent keeps
 its file until this commit, so there is no gap. The gate asks the adoption and
 the reviews the moved targets owe: a dependency whose target moved under
 identical text is confirmed by `lspec review CLAIM` after the commit.""",
+    "session": """\
+An opt-in, durable brief for one agent's working session across repositories.
+Task state only, never design state: an untracked 0600 JSON file under the common
+git dir's lspec state, one home and one-hop pointers from participating repos.
+Design facts stay in specs and commits; the brief may be stale and is never
+evidence for a commit.
+
+  open   create the brief here (--intent, --done, optional --next and --repo)
+  show   print it; --json for the raw file
+  note   append one next action, pending interpretation, change, or repo;
+         --refresh re-derives bases and import settings
+  link   write a one-hop pointer into another repository
+  clear  delete the home brief (only the home may clear it)
+
+`start` prints an existing brief and marks moved bases or import settings
+stale; `finish` reports it and never deletes it. `lspec session` alone adds no
+state and prints nothing for an ordinary solo start.
+""",
     "import": """\
 Adopts another repository's subject-shaped content (the methodology's
 portability.html). SOURCE is a git URL or local path, ENTRY the unit's entry file in
@@ -16217,6 +16703,27 @@ def main(argv):
     bd.add_argument("--timeout", type=float, default=300)
     bd.add_argument("--interval", type=float, default=10)
     add_main(bd)
+    se = sub.add_parser(
+        "session",
+        help="opt-in session brief: open | show | note | clear | link",
+        formatter_class=raw,
+        epilog=HELP["session"],
+    )
+    se.add_argument("action", choices=["open", "show", "note", "clear", "link"])
+    se.add_argument("path", nargs="?", help="for link: the participating repository")
+    se.add_argument("--intent", metavar="TEXT", help="open: what this work is for")
+    se.add_argument("--done", metavar="TEXT", help="open: the condition that makes it finished")
+    se.add_argument("--next", metavar="TEXT", help="the one next action to resume")
+    se.add_argument("--repo", action="append", metavar="PATH[=ROLE]", help="a participating repository")
+    se.add_argument("--pending", metavar="TEXT", help="note: a provisional interpretation")
+    se.add_argument("--destination", metavar="REPO#ANCHOR", help="where that interpretation belongs")
+    se.add_argument("--resolves", metavar="CONDITION", help="what settles it")
+    se.add_argument("--change", metavar="PATH", help="note: a path and its state")
+    se.add_argument("--state", choices=SESSION_STATES)
+    se.add_argument("--owner", choices=SESSION_OWNERS)
+    se.add_argument("--refresh", action="store_true", help="re-derive bases and import settings")
+    se.add_argument("--json", action="store_true", help="show: the raw brief")
+    add_main(se)
     vi = sub.add_parser("verify-integration", help="check a PR candidate against the current target before landing")
     vi.add_argument("submission", metavar="SUBMISSION")
     vi.add_argument("candidate", metavar="CANDIDATE")
@@ -16458,6 +16965,7 @@ def main(argv):
             "submit": cmd_submit,
             "land": cmd_land,
             "board": cmd_board,
+            "session": cmd_session,
             "verify": cmd_verify,
             "verify-integration": cmd_verify_integration,
         }[args.verb](args)

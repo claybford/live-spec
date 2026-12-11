@@ -4757,8 +4757,9 @@ def review_subject_items(ctx, named, retired):
                 name + " scope",
                 f"review commit changes {name} ({kind}), " "which it does not name",
                 True,
-                detail="a review changes only the claims it names; commit this change "
-                "separately, under its own type",
+                detail="a review changes only the claims it names; keep the sound merge and "
+                "unrelated edits, commit this change separately under its own type first, "
+                "then rerun review. Do not reset or re-merge solely to satisfy review scope",
             )
         )
     return out
@@ -8594,7 +8595,9 @@ def review_preflight(col, names, claims, files, retired):
         raise ReviewRefused(
             "these files hold changes to claims the review does not name:\n"
             + "\n".join(f"  {name} ({kind})" for name, kind in offenders)
-            + "\ncommit them separately under their own type, then review"
+            + "\nkeep the sound merge and unrelated edits; commit them separately under "
+            "their own type first, then rerun review. Do not reset or re-merge solely "
+            "to satisfy review scope"
         )
 
 

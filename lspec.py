@@ -5245,7 +5245,9 @@ def cause_item(ctx, head, records):
         "fix and the condition that closes it. Is the cause established (name "
         "the entry and what established it) or unverified (name the entry)? "
         "If this failure recurred with the same diagnosis, name the "
-        "diagnostic-register row added or updated in this commit.",
+        "diagnostic-register row added or updated in this commit. If this is "
+        "not a defect fix, rerun reconcile with a truthful subject; the staged "
+        "candidate need not be aborted, reset or changed.",
     )
 
 

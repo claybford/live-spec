@@ -2946,6 +2946,26 @@ class HookIntegration(unittest.TestCase):
         rc, out = do_review(d, 'main.html#claim', message='looks fine')
         self.assertEqual(rc, 0, out)
 
+    def test_review_scope_refusal_names_non_destructive_recovery(self):
+        """A review candidate carrying an unrelated claim is still refused on
+        both surfaces, and each refusal keeps the sound work and names the
+        recovery instead of inviting a reset or re-merge."""
+        d = self.hrepo()
+        edit(d, 'motor.html', '120 kW', '105 kW')
+        self.oob(d, 'docs: derate', 'motor.html')
+        edit(d, 'main.html', 'This design needs', 'This design (checked) needs')
+        edit(d, 'main.html', '<h1 id="top">Main</h1>', '<h1 id="top">Main, rewritten</h1>')
+        rc, out = do_review(d, 'main.html#claim', message='looks fine')
+        self.assertEqual(rc, 2, out)
+        self.assertIn('main.html#top (changed)', out)
+        self.assertIn('keep the sound merge and unrelated edits', out)
+        self.assertIn('Do not reset or re-merge solely to satisfy review scope', out)
+        sh('git', 'add', '-A', cwd=d)
+        out = reconcile_out(d, 'review: main.html#claim')
+        self.assertIn('OPEN [review] review commit changes main.html#top (changed)', out)
+        self.assertIn('keep the sound merge and unrelated edits', out)
+        self.assertIn('Do not reset or re-merge solely to satisfy review scope', out)
+
     def test_review_must_name_the_dependent_claim_not_a_container(self):
         """Naming a section around the dependent would exempt every claim
         nested in it; a review names the id that holds the edge."""

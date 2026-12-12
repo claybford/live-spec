@@ -3388,8 +3388,10 @@ ANSWERS = {
     "reseed": {"reseed": (False, True)},
     "derived": {
         "rederived": (False, False),
+        "rechecked": (False, True),
         "consistent": (False, True),
         "unaffected": (False, True),
+        "deferred": (True, True),
     },
     "removed": {"replaced": (True, False), "retired": (False, True)},
     "cause": {
@@ -3432,6 +3434,7 @@ REF_NAMES = {
     "decided": "ROW",
     "pointed": "PASSAGE",
     "retained": "PASSAGE",
+    "deferred": "ROW",
     "correction": "ROW",
     "intended": "ID",
 }
@@ -5347,7 +5350,7 @@ def described_items(ctx, head):
     return out
 
 
-def derived_item(ctx, head):
+def derived_item(ctx, head, status_path=None, include_unlinked=True):
     """The bootloader is a derived view of the lock, open and risk lists
     (P14, dl-bootloader). One item checks it against its sources, asked when
     a source moves — any element a status line links, in any file of the
@@ -5372,7 +5375,9 @@ def derived_item(ctx, head):
     status = [
         (p, s)
         for p, s in col.specs.items()
-        if "status" in s.elems and not col.imported(p)
+        if "status" in s.elems
+        and not col.imported(p)
+        and (status_path is None or p == status_path)
     ]
     # What each status line links, resolved across files, in document order.
     linked, linked_by, whole_files, via_file = [], {}, {}, set()
@@ -5424,6 +5429,8 @@ def derived_item(ctx, head):
         spec = col.specs.get(p) or ctx.head_specs.get(p)
         if col.mirrored(p) and (p, eid) not in linked_by:
             continue  # upstream's rows: a source only if the line links it
+        if not include_unlinked and (p, eid) not in linked_by:
+            continue  # an unlinked global source is asked once, on the first line
         label = (
             "watch entry"
             if eid.startswith(WATCH_PREFIX)
@@ -5544,26 +5551,28 @@ def derived_item(ctx, head):
             "The status line is a derived view (P14): each clause restates a source it "
             "links, shown above. Check every clause against its source. Answer consistent "
             "(state the clause and source you checked most closely) when the line matches "
-            "every source, rederived if you regenerated it whole in this commit; a clause "
-            "that misstates its source: fix the line."
+            "every source, rederived if you regenerated it whole in this commit, or deferred "
+            "to a watch/open row naming this line; a clause that misstates its source: fix it."
         )
     elif status_changed:
         question = (
             "The status line changed and so did a source it links. Re-derive the line "
             "whole from the locked list, open table and top-risk source, in the files, and "
-            "answer rederived."
+            "answer rederived; or defer it to a watch/open row naming this line."
         )
     elif cited:
         question = (
-            "A source the status line names moved. Re-derive the line whole from the "
-            "locked list, open table and top-risk source, in the files, and answer "
-            "rederived; unaffected is not offered for a source the line names."
+            "A source this unchanged status line names moved. Re-read the whole line against "
+            "the staged sources. If its existing wording still holds, answer rechecked with "
+            "the clause and source that establish why; otherwise change and re-derive it. "
+            "Rederived and unaffected are not offered for an unchanged line with an exactly "
+            "cited moved source. You may instead defer it to a watch/open row naming this line."
         )
     else:
         question = (
-            "These sources of the bootloader moved. Was the status line re-derived whole "
-            "from the locked list, open table and top-risk source (answer rederived, after "
-            "doing it in the files), or is it unaffected by this change (state why)?"
+            "These sources of the bootloader moved while this status line stayed unchanged. "
+            "If the existing line remains true, answer unaffected by this change (state why); otherwise change "
+            "and re-derive it, or defer it to a watch/open row naming this line."
         )
     question += (
         " Open totals and locked-decision counts/references have already passed "
@@ -5584,12 +5593,42 @@ def derived_item(ctx, head):
     )
     it["status_only"] = status_only
     it["status_changed"] = bool(status_changed)
+    if status_path is not None:
+        it["status_addr"] = addr(status_path, "status")
+        it["key"] = "derived:" + it["status_addr"]
     if cited:
         it["cited"] = cited
         it["excerpt"] += "\nthe status line links changed source(s): " + ", ".join(
             cited
         )
     return it
+
+
+def derived_items(ctx, head):
+    """One derived judgment per affected status line, not per citation.
+
+    Unlinked watch/decision/sealed sources ride the first line only; exactly
+    linked sources belong to each line that cites them. The legacy singular
+    helper remains available to direct callers and small unit fixtures.
+    """
+    if subject_type(ctx.subject, "review") is not None:
+        return []
+    paths = [
+        p
+        for p, s in ctx.staged.specs.items()
+        if "status" in s.elems and not ctx.staged.imported(p)
+    ]
+    out = []
+    for index, path in enumerate(paths):
+        it = derived_item(
+            ctx,
+            head,
+            status_path=path,
+            include_unlinked=index == 0,
+        )
+        if it is not None:
+            out.append(it)
+    return out
 
 
 BR = re.compile(r"<br\s*/?>", re.I)
@@ -5751,9 +5790,7 @@ def judgment_items(ctx):
         items.append(cause_item(ctx, head, records))
     items += asked_items(ctx, head, records)
     items += import_items(ctx) + inherit_items(ctx)
-    derived = derived_item(ctx, head)
-    if derived:
-        items.append(derived)
+    items += derived_items(ctx, head)
     items += neighbor_items(ctx)
     items = par_items(ctx, items)  # parallel work: merge assessments, dispositions, claims
     order = {k: n for n, k in enumerate(QUESTION_ORDER)}
@@ -6741,8 +6778,32 @@ def validate_core(it, given, ctx, other_reasons):
     if kind == "reseed":
         return [answer, text], f"Reconciled: reseed {it['claim']} \u2014 {text}"
     if kind == "derived":
+        where = it.get("status_addr", "bootloader")
         if answer == "rederived":
+            if not it.get("status_changed"):
+                raise ValueError(
+                    "rederived is for a status line changed in this commit; an "
+                    "unchanged line takes rechecked with why it still holds, "
+                    "unaffected when no exactly cited source moved, or deferred"
+                )
             return [answer], "Reconciled: bootloader rederived"
+        if answer == "rechecked":
+            if it.get("status_changed") or not it.get("cited"):
+                raise ValueError(
+                    "rechecked is for an unchanged status line with an exactly "
+                    "cited source that moved: re-read it and record why the "
+                    "existing wording still holds"
+                )
+            return [answer, text], f"Reconciled: bootloader rechecked {where} — {text}"
+        if answer == "deferred":
+            p, rid = changed_row(ctx, ref, "watch or open item")
+            if not (rid.startswith(WATCH_PREFIX) or rid.startswith("open-")):
+                raise ValueError("deferred needs a watch- or open- row")
+            spec = ctx.staged.specs[p]
+            raw = spec.raw[slice(*spec.elems[rid])]
+            if where not in (spec.text(rid) or "") and where not in raw:
+                raise ValueError(f"{ref} does not name or link the affected status line {where}")
+            return [answer, addr(p, rid), text], f"Reconciled: bootloader deferred {where} to {addr(p, rid)} — {text}"
         if answer == "consistent":
             if not it.get("status_changed") or it.get("cited"):
                 raise ValueError(
@@ -6758,7 +6819,8 @@ def validate_core(it, given, ctx, other_reasons):
         if it.get("cited"):
             raise ValueError(
                 "the status line links " + ", ".join(it["cited"]) + ", which this "
-                "commit changed: unaffected is refused; re-derive it and answer rederived"
+                "commit changed: unaffected is refused; answer rechecked with why "
+                "the existing line still holds, change and rederive it, or defer it"
             )
         return [answer, text], f"Reconciled: bootloader unaffected \u2014 {text}"
     if kind == "sealed":
@@ -7440,14 +7502,15 @@ def print_next(col, judged):
     print()
     print(f"  {paint('answer with one of:', 'grey')}")
     for form in legal_forms(it["kind"], bool(it.get("probe"))):
-        if it["kind"] == "derived" and "rederived" not in form:
-            ok = (
-                (bool(it.get("status_changed")) and not it.get("cited"))
-                if "consistent" in form
-                else not it.get("status_changed")
-            )
-            if not ok:
-                continue  # consistent: changed line, linked sources still; unaffected: line unchanged
+        if it["kind"] == "derived":
+            if "rederived" in form and not it.get("status_changed"):
+                continue
+            if "rechecked" in form and (it.get("status_changed") or not it.get("cited")):
+                continue
+            if "consistent" in form and not (it.get("status_changed") and not it.get("cited")):
+                continue
+            if "unaffected" in form and (it.get("status_changed") or it.get("cited")):
+                continue
         print("    " + cmd(command(col, "reconcile", "--tick", tok) + " " + form))
     print()
     print(
@@ -11779,16 +11842,18 @@ checklist once none is left. Each answer is recorded as a Reconciled: trailer.
                updated
   inherit      the seed commit of a copied main, one per inherited row: keep |
                modify --reason | reopen --ref ROW | delete --reason
-  derived      a source the status line links (any file), or a watch entry,
-               decision row or sealed claim, changed: was the bootloader
-               re-derived whole? rederived | unaffected --reason; unaffected
-               is refused when a status element links a changed source. The
-               status line itself changed with no source moved: does each
-               clause match its source, all shown? consistent --reason |
-               rederived. Status-view-to-source relationships are checked
-               here, not as neighbor items (dl-viewcheck). Open totals and
-               locked-decision counts/references fail mechanically first;
-               top-risk and other interpretive prose remain semantic
+  derived      one item per affected status line: a changed line takes
+               rederived (or consistent --reason when no cited source moved);
+               an unchanged line whose exactly cited source moved takes
+               rechecked --reason, explaining why its wording still holds;
+               unaffected --reason is for an unchanged line with no exactly
+               cited moved source. deferred --ref ROW --reason defers to a
+               watch/open row added or changed here and naming the line.
+               Unaffected is refused when a status element links a changed
+               source. Status-view-to-source relationships are checked here,
+               not as neighbor items (dl-viewcheck). Open totals and locked-
+               decision counts/references fail mechanically first; top-risk
+               and other interpretive prose remain semantic
   neighbor     each unchanged claim one hop from a changed one, the status
                line's own links excepted (derived): holds (else fix the
                file). On a dependent of a target this commit changed, holds is the
@@ -15920,7 +15985,14 @@ def par_items(ctx, items):
     for q in owed:
         carrier = None
         if q["kind"] == "derived-view":
-            carrier = next((it for it in items if it["kind"] == "derived"), None)
+            carrier = next(
+                (
+                    it
+                    for it in items
+                    if it["kind"] == "derived" and it.get("status_addr") == q["key"][1]
+                ),
+                None,
+            )
         else:
             a, b = q["key"][1:]
             for it in items:

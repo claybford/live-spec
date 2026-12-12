@@ -641,7 +641,12 @@ def answer_all(d, answers=None, limit=400):
         if not tok:
             return log
         kind = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", out).group(1)
-        reply = answers.get(kind) or DEFAULT_ANSWERS[kind](n)
+        reply = answers.get(kind)
+        if reply is None and kind == "derived" and "--answer rechecked" in out:
+            reply = ["rechecked", "the", "existing", "line", "still", "holds"]
+        elif reply is None and kind == "derived" and "--answer rederived" not in out:
+            reply = ["unaffected", "the", "existing", "line", "still", "holds"]
+        reply = reply or DEFAULT_ANSWERS[kind](n)
         rc, out = cli(d, "reconcile", "--tick", tok.group(1), *reply_argv(d, out, reply))
         assert "answered [" in out, out
         log += out
@@ -4903,8 +4908,8 @@ class DerivedView(unittest.TestCase):
         ctx = evaluate_in(d, 'docs: watch the fan')[0]
         cwd = os.getcwd(); os.chdir(d)
         try:
-            self.assertEqual(lspec.validate(it, {'answer': 'rederived'}, ctx, set())[1],
-                             'Reconciled: bootloader rederived')
+            with self.assertRaisesRegex(ValueError, 'rederived is for a status line changed'):
+                lspec.validate(it, {'answer': 'rederived'}, ctx, set())
             self.assertEqual(lspec.validate(it, given(['unaffected', 'the', 'line', 'lists', 'no', 'watches']), ctx, set())[1],
                              'Reconciled: bootloader unaffected \u2014 the line lists no watches')
             with self.assertRaisesRegex(ValueError, 'needs --reason'):
@@ -4950,8 +4955,9 @@ class DerivedView(unittest.TestCase):
         try:
             with self.assertRaisesRegex(ValueError, 'unaffected is refused'):
                 lspec.validate(it, given(['unaffected', 'nothing', 'cites', 'it']), ctx, set())
-            self.assertEqual(lspec.validate(it, {'answer': 'rederived'}, ctx, set())[1],
-                             'Reconciled: bootloader rederived')
+            self.assertEqual(
+                lspec.validate(it, given(['rechecked', 'the', 'locked', 'clause', 'still', 'holds']), ctx, set())[1],
+                'Reconciled: bootloader rechecked main.html#status — the locked clause still holds')
         finally:
             os.chdir(cwd)
         edit(d, 'motor.html', '</main>', '<table><tr id="dl-y"><td><code>dl-y</code> y</td><td>r</td><td>w</td></tr></table></main>')
@@ -4963,6 +4969,87 @@ class DerivedView(unittest.TestCase):
         ctx, items, _ = evaluate_in(d, 'docs: an unlinked row')
         it = next(i for i in items if i['kind'] == 'derived')
         self.assertNotIn('changed source(s)', it['excerpt'])  # dl-y alone: unaffected stays legal
+
+    def two_line_fixture(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, 'main.html', 'Locked: nothing.',
+             'Locked: <a href="motor.html#power">motor power</a>.')
+        edit(d, 'motor.html', '</main>',
+             '<p id="status">Status: supporting. Locked: <a href="#power">power</a>. Open: none.</p></main>')
+        commit(d, 'docs: two status lines')
+        ensure_request(d)
+        edit(d, 'motor.html', '120 kW', '125 kW')
+        edit(d, 'motor.html', 'Status: supporting.', 'Status: supporting, checked.')
+        sh('git', 'add', '-A', cwd=d)
+        return d
+
+    def test_each_status_line_needs_its_own_disposition(self):
+        """Run #12's blanket discharge: a changed supporting line cannot
+        rederive an unchanged main line whose exactly cited source moved."""
+        d = self.two_line_fixture()
+        ctx, items, _ = evaluate_in(d, 'docs: change power and supporting status')
+        derived = {i['key']: i for i in items if i['kind'] == 'derived'}
+        self.assertEqual(set(derived), {'derived:main.html#status', 'derived:motor.html#status'})
+        main = derived['derived:main.html#status']
+        supporting = derived['derived:motor.html#status']
+        self.assertFalse(main['status_changed'])
+        self.assertEqual(main['cited'], ['motor.html#power'])
+        self.assertTrue(supporting['status_changed'])
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            self.assertEqual(lspec.validate(supporting, {'answer': 'rederived'}, ctx, set())[1],
+                             'Reconciled: bootloader rederived')
+            with self.assertRaisesRegex(ValueError, 'rederived is for a status line changed'):
+                lspec.validate(main, {'answer': 'rederived'}, ctx, set())
+            with self.assertRaisesRegex(ValueError, 'unaffected is refused'):
+                lspec.validate(main, given(['unaffected', 'nothing', 'else', 'changed']), ctx, set())
+            self.assertEqual(
+                lspec.validate(main, given(['rechecked', 'the', 'power', 'summary', 'still', 'holds']), ctx, set())[1],
+                'Reconciled: bootloader rechecked main.html#status — the power summary still holds')
+        finally:
+            os.chdir(cwd)
+
+    def test_rechecked_reopens_when_its_line_or_cited_source_moves(self):
+        d = self.two_line_fixture()
+        rc, out = settle(d, 'docs: change power and supporting status')
+        self.assertEqual(rc, 0, out)
+        edit(d, 'motor.html', '125 kW', '130 kW')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'reconcile')
+        self.assertEqual(rc, 1)
+        self.assertIn('derived 2', out)  # both per-line answers were source-bound
+        answer_all(d)
+        self.assertEqual(cli(d, 'reconcile')[0], 0)
+        edit(d, 'motor.html', 'Status: supporting, checked.', 'Status: supporting, rechecked.')
+        sh('git', 'add', '-A', cwd=d)
+        rc, out = cli(d, 'reconcile')
+        self.assertEqual(rc, 1)
+        self.assertIn('derived 1', out)  # the supporting line's own edit reopens only it
+
+    def test_an_unchanged_line_rechecked_is_bound_and_deferral_names_its_row(self):
+        d = self.two_line_fixture()
+        ctx, items, _ = evaluate_in(d, 'docs: change power and supporting status')
+        main = next(i for i in items if i['key'] == 'derived:main.html#status')
+        edit(d, 'main.html', '</table>\n</main>',
+             '<tr id="watch-main-status"><td><code>watch-main-status</code> defer '
+             '<a href="#status">main.html#status</a></td><td>owner</td><td>owner resolves</td></tr></table>\n</main>')
+        sh('git', 'add', '-A', cwd=d)
+        ctx, items, _ = evaluate_in(d, 'docs: defer main status')
+        main = next(i for i in items if i['key'] == 'derived:main.html#status')
+        cwd = os.getcwd(); os.chdir(d)
+        try:
+            with self.assertRaisesRegex(ValueError, 'does not name or link'):
+                bad = dict(main, status_addr='other.html#status')
+                lspec.validate(bad, given(['deferred', 'watch-main-status', 'main', 'owned', 'elsewhere']), ctx, set())
+            value, trailer = lspec.validate(
+                main, given(['deferred', 'watch-main-status', 'main', 'line', 'owned', 'elsewhere']), ctx, set())
+            self.assertEqual(value, ['deferred', 'main.html#watch-main-status', 'main line owned elsewhere'])
+            self.assertEqual(
+                trailer,
+                'Reconciled: bootloader deferred main.html#status to main.html#watch-main-status — main line owned elsewhere')
+        finally:
+            os.chdir(cwd)
 
     def test_an_ordinary_open_item_the_status_line_links_is_a_source(self):
         """A linked source is a source by construction, whatever its id: an
@@ -5341,8 +5428,9 @@ class ConsolidatedView(unittest.TestCase):
                 lspec.validate(it, given(['consistent', 'it', 'still', 'matches']), ctx, set())
             with self.assertRaisesRegex(ValueError, 'unaffected is refused'):          # as at HEAD
                 lspec.validate(it, given(['unaffected', 'nothing', 'cites', 'it']), ctx, set())
-            self.assertEqual(lspec.validate(it, {'answer': 'rederived'}, ctx, set())[1],
-                             'Reconciled: bootloader rederived')
+            self.assertEqual(
+                lspec.validate(it, given(['rechecked', 'the', 'locked', 'clause', 'still', 'holds']), ctx, set())[1],
+                'Reconciled: bootloader rechecked main.html#status — the locked clause still holds')
         finally:
             os.chdir(cwd)
         # and on a status-only change, unaffected is refused: the line itself moved
@@ -5547,9 +5635,9 @@ class ConsolidatedView(unittest.TestCase):
         """The question keys on a changed line and cited sources, as the answer
         rules do: a status edit mixed with an unlinked change is asked for
         consistent, not unaffected; a changed line with a changed linked source
-        is asked only to re-derive; a source-only move of a source the line
-        names is asked only to re-derive too, since validate refuses
-        unaffected for it."""
+        is asked to re-derive or defer; a source-only move of a source an
+        unchanged line names takes rechecked or deferral, since validate
+        refuses both a blanket rederived and unaffected for it."""
         d = self.fixture()
         edit(d, 'main.html', 'Status: forward design.<br>', 'Status: nothing remains locked.<br>')
         decision_row(d, 'dl-z'); sh('git', 'add', '-A', cwd=d)
@@ -5566,7 +5654,7 @@ class ConsolidatedView(unittest.TestCase):
         sh('git', 'add', '-A', cwd=d)
         it = next(i for i in evaluate_in(d, 'docs: source only')[1] if i['kind'] == 'derived')
         self.assertIn('main.html#dl-x', it['cited'])
-        self.assertIn('answer rederived', it['question']); self.assertNotIn('state why', it['question'])
+        self.assertIn('answer rechecked', it['question']); self.assertIn('Rederived and unaffected are not offered', it['question'])
 
 
 class WholeFileSource(unittest.TestCase):
@@ -5754,8 +5842,10 @@ class TickShowsNext(unittest.TestCase):
                 break
             shown_item = out[out.index('ITEM '):]                     # past any 'answered [...]' line
             kind = re.search(r'ITEM \d+ of \d+ \[([\w-]+)\]', shown_item).group(1)
+            reply = (['rechecked', 'the', 'existing', 'line', 'holds']
+                     if kind == 'derived' else DEFAULT_ANSWERS[kind](n))
             rc, out = cli(d, 'reconcile', '--tick', tok.group(1),
-                          *reply_argv(d, shown_item, DEFAULT_ANSWERS[kind](n)))
+                          *reply_argv(d, shown_item, reply))
             self.assertIn('answered [' + kind + ']', out)
             if 'token:' in out:
                 shown += 1
@@ -9174,6 +9264,43 @@ class ParallelTeam(unittest.TestCase):
         self.assertIn(('derived-view', 'main.html#status'), [tuple(q['key']) for q in owed])
         view = next(q for q in owed if q['key'][0] == 'derived-view')
         self.assertIn('motor.html', view['excerpts'])
+
+    def test_merge_derived_assessment_binds_to_its_own_status_line(self):
+        """Run #12: a supporting line's rederived cannot carry the main
+        line's merge assessment when both cite the changed source."""
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        decision_row(d, 'dl-x')
+        edit(d, 'main.html', 'Locked: nothing.',
+             'Locked: <a href="motor.html#power">motor power</a>, <a href="#dl-x">dl-x</a>.')
+        edit(d, 'motor.html', '</main>',
+             '<p id="status">Status: supporting. Locked: <a href="#power">power</a>. Open: none.</p></main>')
+        commit(d, 'docs: two status lines')
+        ensure_request(d)
+        base = sh('git', 'rev-parse', 'HEAD', cwd=d).strip()
+        sh(*self.G, 'checkout', '-q', '-b', 'summary', cwd=d)
+        edit(d, 'main.html', '<code>dl-x</code> s', '<code>dl-x</code> s, changed')
+        edit(d, 'motor.html', 'Status: supporting.', 'Status: supporting, changed.')
+        commit(d, 'docs: change supporting status')
+        sh(*self.G, 'checkout', '-q', '-b', 'source', base, cwd=d)
+        edit(d, 'motor.html', '120 kW', '110 kW')
+        commit(d, 'docs: derate')
+        sh(*self.G, 'checkout', '-q', 'summary', cwd=d)
+        sh(*self.G, 'merge', '-q', '--no-ff', '--no-commit', 'source', cwd=d)
+        ctx, items, _ = evaluate_in(d, 'docs: merge power and status')
+        derived = {i['key']: i for i in items if i['kind'] == 'derived'}
+        self.assertEqual(set(derived), {'derived:main.html#status', 'derived:motor.html#status'})
+        main = derived['derived:main.html#status']
+        for name, it in derived.items():
+            self.assertEqual([q['kind'] for q in it.get('assessments', [])], ['derived-view'])
+            self.assertEqual(list(it['assessments'][0]['key']), ['derived-view', name.split(':', 1)[1]])
+        with contextlib.chdir(d):
+            with self.assertRaisesRegex(ValueError, 'rederived is for a status line changed'):
+                lspec.validate(main, {'answer': 'rederived'}, ctx, set())
+            value, _ = lspec.validate(
+                main, given(['rechecked', 'the', 'power', 'summary', 'still', 'holds']), ctx, set())
+            self.assertEqual(value[0], 'rechecked')
+            self.assertTrue(main['assessment_trailers'])
 
     def test_a_host_merge_that_drops_work_leaves_an_obligation_until_answered(self):
         """I1, I4: a merge made outside the gate records no disposition; the

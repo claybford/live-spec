@@ -2382,6 +2382,9 @@ def toolset_failures(col):
     for name in GATE_HOOKS + ("post-commit",):
         if not at(os.path.join(root, "hooks", name)):
             out.append(f"[toolset] hooks/{name} is missing — {hint}")
+    # The four hooks source this selector; it is carried with the hook set.
+    if not at(os.path.join(root, "hooks", "python.sh")):
+        out.append(f"[toolset] hooks/python.sh is missing — {hint}")
     for name in MODEL_PINS:
         if not at(os.path.join(root, MODEL_DIR, name)):
             out.append(
@@ -7915,14 +7918,15 @@ def missing_hooks():
                 text = f.read()
         except OSError:
             text = ""
-        if "hook " + name not in text:
+        if "hook " + name not in text or "hooks/python.sh" not in text:
             out.append(name)
     return out
 
 
 def crlf_hooks():
-    """Installed hooks whose lines end in CRLF: the shebang reads /bin/sh plus
-    a carriage return, and git cannot run them."""
+    """Installed hooks, and the selector they source, whose lines end in
+    CRLF: the shebang reads /bin/sh plus a carriage return, and git cannot
+    run the hook (a sourced selector fails differently but just as hard)."""
     hooks = git("rev-parse", "--path-format=absolute", "--git-path", "hooks").strip()
     out = []
     for name in GATE_HOOKS + ("post-commit",):
@@ -7930,6 +7934,14 @@ def crlf_hooks():
             with open(os.path.join(hooks, name), "rb") as f:
                 if b"\r\n" in f.read():
                     out.append(name)
+        except OSError:
+            pass
+    root = repo_root()
+    if root:
+        try:
+            with open(os.path.join(root, "hooks", "python.sh"), "rb") as f:
+                if b"\r\n" in f.read():
+                    out.append("hooks/python.sh")
         except OSError:
             pass
     return out
@@ -9503,10 +9515,14 @@ def copy_tool(root, dest):
     copied = []
     tool_root = os.path.dirname(os.path.abspath(__file__))
     for name in REQUIRED_TOOLING["files"] + REQUIRED_TOOLING["directories"]:
-        # The executable, its manifest/utilities and pinned model all come from
-        # the running tool's own revision, as the model always has; the other
-        # paths come from the source repository root, as before.
-        base = tool_root if name == "lspec.py" or name.startswith("util/") else root
+        # The executable, its manifest/utilities, hooks and pinned model all
+        # come from the running tool's own revision, as the model always has;
+        # the other paths come from the source repository root, as before.
+        base = (
+            tool_root
+            if name in ("lspec.py", "hooks") or name.startswith("util/")
+            else root
+        )
         if name == "models":
             base = os.path.dirname(os.path.dirname(model_folder()))
         src = os.path.join(base, *name.split("/"))

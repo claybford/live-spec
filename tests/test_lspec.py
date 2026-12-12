@@ -35,8 +35,9 @@ os.environ.update(
     GIT_COMMITTER_EMAIL="t@t",
 )
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import lspec
 from datetime import timedelta
+
+import lspec
 
 # start and post-commit warm find's passage cache when numpy is present; the
 # suite turns that off (it would load the model in every fixture repository)
@@ -12624,6 +12625,66 @@ class ParallelCandidateErrors(unittest.TestCase):
         self.assertIn("use separate two-parent merges", message)
         self.assertIn("preserving any needed conflict resolution", message)
         self.assertIn("clearing owed reviews before each subsequent merge", message)
+
+    def test_sequential_recovery_preserves_review_ordering(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "-b", "w1", cwd=d)
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: w1")
+        sh("git", "checkout", "-q", "-b", "w2", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "125 kW")
+        commit(d, "docs: w2")
+        sh("git", "checkout", "-q", "-b", "w3", base, cwd=d)
+        Path(d, "notes.txt").write_text("third worker\n")
+        commit(d, "docs: w3")
+        sh("git", "checkout", "-q", "main", cwd=d)
+
+        sh(
+            "git",
+            "merge",
+            "-q",
+            "--no-commit",
+            "--no-ff",
+            "w1",
+            "w2",
+            "w3",
+            cwd=d,
+        )
+        with contextlib.chdir(d):
+            self.assertEqual(len(lspec.par_merge_heads()), 3)
+        out = reconcile_out(d, "docs: integrate workers")
+        self.assertIn("OPEN [parallel] the staged candidate cannot be read", out)
+        self.assertIn("use separate two-parent merges", out)
+        self.assertIn("clearing owed reviews before each subsequent merge", out)
+
+        sh("git", "merge", "--abort", cwd=d)
+        sh("git", "merge", "-q", "--ff-only", "w1", cwd=d)
+        sh("git", "merge", "-q", "--no-commit", "--no-ff", "w2", cwd=d)
+        with contextlib.chdir(d):
+            parents, _ = lspec.par_staged_basis()
+        self.assertEqual(len(parents), 2)
+        self.assertNotIn(
+            "OPEN [parallel] the staged candidate cannot be read",
+            reconcile_out(d, "docs: merge w2"),
+        )
+        # Leave the dependent review owed so the next merge must preserve it.
+        commit(d, "docs: merge w2")
+
+        sh("git", "merge", "-q", "--no-commit", "--no-ff", "w3", cwd=d)
+        out = reconcile_out(d, "docs: merge w3")
+        self.assertIn("OPEN [review] REVIEW OWED main.html#claim", out)
+        sh("git", "merge", "--abort", cwd=d)
+        rc, out = do_review(d, "main.html#claim", message="125 kW remains sufficient")
+        self.assertEqual(rc, 0, out)
+        sh("git", "merge", "-q", "--no-commit", "--no-ff", "w3", cwd=d)
+        out = reconcile_out(d, "docs: merge w3")
+        self.assertNotIn("REVIEW OWED main.html#claim", out)
+        self.assertNotIn("OPEN [parallel] the staged candidate cannot be read", out)
+        self.assertIn("This design requires", Path(d, "main.html").read_text())
+        self.assertIn("125 kW", Path(d, "motor.html").read_text())
+        self.assertEqual(Path(d, "notes.txt").read_text(), "third worker\n")
 
 
 # ------------------------------------------------- several agents, one collection

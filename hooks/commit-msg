@@ -19,4 +19,6 @@ trap 'rm -rf "$tmp"' EXIT
 tool="$tmp/lspec.py"
 git -C "$root" show :lspec.py > "$tool" 2>/dev/null || tool="$root/lspec.py"
 cd "$root"
-python3 "$tool" hook commit-msg "$msg"
+. "$root/hooks/python.sh"
+py=$(lspec_python)
+"$py" "$tool" hook commit-msg "$msg"

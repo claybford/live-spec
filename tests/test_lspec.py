@@ -3613,6 +3613,51 @@ class HoldsReview(unittest.TestCase):
 # file, and historical baselines — the seams function-level tests cannot see.
 
 
+class HookPythonLauncher(unittest.TestCase):
+    """The shared hook selector: native Windows has `python`, not python3."""
+
+    HOOKS = Path(lspec.__file__).with_name("hooks")
+    COMMIT_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit")
+
+    def selected(self, **env):
+        if shutil.which("sh") is None:
+            self.skipTest("no POSIX shell")
+        base = dict(os.environ)
+        for name in ("OS", "LSPEC_PYTHON"):
+            base.pop(name, None)
+        base.update(env)
+        r = subprocess.run(
+            ["sh", "-c", '. "$1"; lspec_python', "sh", str(self.HOOKS / "python.sh")],
+            env=base,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return r.stdout.strip()
+
+    def test_windows_selects_standard_python(self):
+        self.assertEqual(self.selected(OS="Windows_NT"), "python")
+
+    def test_posix_keeps_python3(self):
+        self.assertEqual(self.selected(), "python3")
+        self.assertEqual(self.selected(OS="Linux"), "python3")
+
+    def test_override_wins_on_every_platform(self):
+        override = "/opt/My Python/python"
+        self.assertEqual(self.selected(LSPEC_PYTHON=override), override)
+        self.assertEqual(
+            self.selected(OS="Windows_NT", LSPEC_PYTHON=override), override
+        )
+
+    def test_commit_hooks_share_the_selector(self):
+        for name in self.COMMIT_HOOKS:
+            text = (self.HOOKS / name).read_text(encoding="utf-8")
+            self.assertIn('. "$root/hooks/python.sh"', text, name)
+            self.assertIn("py=$(lspec_python)", text, name)
+            self.assertIn('"$py"', text, name)
+            self.assertNotRegex(text, r"(?m)^\s*python3\b", name)
+
+
 @acceptance
 class HookIntegration(unittest.TestCase):
     HOOKS = os.path.join(
@@ -3632,9 +3677,13 @@ class HookIntegration(unittest.TestCase):
         return d
 
     def install(self, d, *names):
+        os.makedirs(os.path.join(d, "hooks"), exist_ok=True)
+        shutil.copy2(
+            os.path.join(self.HOOKS, "python.sh"),
+            os.path.join(d, "hooks", "python.sh"),
+        )
         for n in names:
             dst = os.path.join(d, ".git", "hooks", n)
-            os.makedirs(os.path.join(d, "hooks"), exist_ok=True)
             shutil.copy2(os.path.join(self.HOOKS, n), os.path.join(d, "hooks", n))
             if os.path.lexists(dst):
                 os.unlink(dst)
@@ -11057,7 +11106,7 @@ class Find(unittest.TestCase):
         hook = (
             Path(lspec.__file__).with_name("hooks").joinpath("post-commit").read_text()
         )
-        self.assertIn("python3 lspec.py find --warm >/dev/null 2>&1 &", hook)
+        self.assertIn('"$py" lspec.py find --warm >/dev/null 2>&1 &', hook)
         self.assertIn('[ -z "$LSPEC_NO_WARM" ]', hook)
 
     def test_the_model_stays_behind_on_import(self):

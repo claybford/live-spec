@@ -729,11 +729,18 @@ class SharedLiterals(unittest.TestCase):
         src = Path(lspec.__file__).with_name("hooks")
         for name in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
             Path(hooks, name).write_bytes(Path(src, name).read_bytes())
+        Path(d, "hooks").mkdir(exist_ok=True)
+        selector = Path(d, "hooks", "python.sh")
+        selector.write_bytes(Path(src, "python.sh").read_bytes())
         self.assertNotIn("CRLF", cli(d, "start")[1])
         crlf = Path(hooks, "pre-commit")
         crlf.write_bytes(crlf.read_bytes().replace(b"\n", b"\r\n"))
         out = cli(d, "start")[1]
         self.assertIn("CRLF line endings, so git cannot run them: pre-commit", out)
+        crlf.write_bytes(crlf.read_bytes().replace(b"\r\n", b"\n"))
+        selector.write_bytes(selector.read_bytes().replace(b"\n", b"\r\n"))
+        out = cli(d, "start")[1]
+        self.assertIn("CRLF line endings, so git cannot run them: hooks/python.sh", out)
 
     def test_start_prints_the_advisory_and_stays_green(self):
         d = repo()
@@ -1640,6 +1647,7 @@ class C(unittest.TestCase):
         self.assertNotIn("lspec.css is missing", out)
         self.assertIn("[toolset] serve.sh is missing", out)
         self.assertIn("[toolset] hooks/pre-commit is missing", out)
+        self.assertIn("[toolset] hooks/python.sh is missing", out)
         self.assertIn(
             f"[toolset] models/{lspec.MODEL_NAME}/weights.npz is missing", out
         )
@@ -1659,6 +1667,7 @@ class C(unittest.TestCase):
             files.setdefault(name, "{}\n")
         for name in lspec.GATE_HOOKS + ("post-commit",):
             files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
+        files["hooks/python.sh"] = "#!/bin/sh\n"
         rc, out = run(files=files)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("[toolset]", out)
@@ -1703,6 +1712,7 @@ class Utilities(unittest.TestCase):
             self.assertIn("spec.html", (dest / "AGENTS.md").read_text())
             for name in lspec.GATE_HOOKS + ("post-commit",):
                 self.assertTrue((dest / ".git" / "hooks" / name).exists(), name)
+            self.assertTrue((dest / "hooks" / "python.sh").exists())
             self.assertFalse(Path(dest, ".venv").exists())
 
     def test_shape_prints_the_same_collection_map_data(self):
@@ -3654,6 +3664,7 @@ class HookPythonLauncher(unittest.TestCase):
             text = (self.HOOKS / name).read_text(encoding="utf-8")
             self.assertIn('. "$root/hooks/python.sh"', text, name)
             self.assertIn("py=$(lspec_python)", text, name)
+            self.assertIn("command -v lspec_python", text, name)
             self.assertIn('"$py"', text, name)
             self.assertNotRegex(text, r"(?m)^\s*python3\b", name)
 
@@ -3842,6 +3853,84 @@ class HookIntegration(unittest.TestCase):
         result = self.gcommit(d, "audit: clean event")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")  # nothing left: the hook says nothing
+
+    def test_post_commit_reads_head_checker_as_utf8_under_c_locale(self):
+        """A non-UTF-8 locale must not break HEAD:lspec.py decoding."""
+        d = self.hrepo()
+        self.install(d, "post-commit")
+        Path(d, "unfinished.txt").write_text("draft")
+        env = dict(
+            os.environ,
+            LC_ALL="C",
+            LANG="C",
+            PYTHONUTF8="0",
+            PYTHONCOERCECLOCALE="0",
+            PYTHONIOENCODING="utf-8",
+            LSPEC_PYTHON=sys.executable,
+        )
+        probe = subprocess.run(
+            [sys.executable, "-c", "import locale; print(locale.getencoding())"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if probe.stdout.strip().lower() in ("utf-8", "utf8"):
+            self.skipTest("locale encoding is UTF-8")
+        hook = Path(d, ".git", "hooks", "post-commit")
+        result = subprocess.run(
+            [str(hook)], cwd=d, env=env, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("untracked: unfinished.txt", result.stdout)
+        self.assertNotIn("UnicodeDecodeError", result.stderr)
+
+    def test_shared_hooks_fall_back_in_a_preselector_worktree(self):
+        """A linked worktree without hooks/python.sh still runs the new hooks."""
+        d = self.hrepo()
+        sh("git", "branch", "pre-selector", cwd=d)
+        # A parent that outlives the test, so tearDown (which removes d) never
+        # meets a cleanup that still needs a cwd inside the repository.
+        w = os.path.join(self.track(tempfile.mkdtemp()), "wt")
+        sh("git", "worktree", "add", "-q", w, "pre-selector", cwd=d)
+        # Make the linked worktree look like an older checkout: no selector and
+        # a minimal tool that only answers the hook protocol.
+        Path(w, "hooks", "python.sh").unlink()
+        Path(w, "lspec.py").write_text(
+            "import sys\nif __name__ == '__main__':\n    sys.exit(0)\n"
+        )
+        bypass = (
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+        )
+        sh(*bypass, "add", "-A", cwd=w)
+        sh(*bypass, "commit", "-q", "-m", "docs: pre-selector base", cwd=w)
+        Path(w, "note.txt").write_text("work\n")
+        sh("git", "add", "note.txt", cwd=w)
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "docs: worktree change",
+            ],
+            cwd=w,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("No such file or directory", result.stdout + result.stderr)
+        self.assertNotIn("lspec_python: not found", result.stdout + result.stderr)
 
     def test_fix_without_a_watch_entry_gets_no_receipt(self):
         """S4: an artifact fix with a decision row but no watch entry."""
@@ -6611,6 +6700,7 @@ class Graduation(unittest.TestCase):
         self.assertTrue(
             Path(b, "lspec.py").exists() and Path(b, "hooks", "pre-commit").exists()
         )
+        self.assertTrue(Path(b, "hooks", "python.sh").exists())
         for name in ("lspec.css", "serve.sh", "serve.bat", ".gitattributes"):
             self.assertTrue(Path(b, name).exists(), name)
         for name in ("util/required.json", "util/seed.py", "util/shape.py"):
@@ -6871,6 +6961,7 @@ class CopyMain(unittest.TestCase):
             self.assertTrue(Path(n, name).exists(), name)
         for name in lspec.GATE_HOOKS + ("post-commit",):
             self.assertTrue(Path(n, ".git", "hooks", name).exists(), name)
+        self.assertTrue(Path(n, "hooks", "python.sh").exists())
         self.assertEqual(
             lspec.model_problems(os.path.join(n, lspec.MODEL_DIR)), []
         )  # the model travels, intact
@@ -9493,7 +9584,7 @@ class StartHooks(unittest.TestCase):
         )
         hooks = Path(d, ".git", "hooks")
         Path(hooks, "pre-commit").write_text(
-            "#!/bin/sh\npython3 lspec.py check --staged --finish-receipt\n"
+            "#!/bin/sh\npython3 lspec.py hook pre-commit\n"
         )
         for name in ("prepare-commit-msg", "commit-msg"):
             shutil.copy(os.path.join(HookIntegration.HOOKS, name), hooks / name)
@@ -9524,6 +9615,7 @@ class StartHooks(unittest.TestCase):
             os.path.join(d, "hooks"),
         )
         sh("git", "init", "-q", cwd=d)
+        self.assertTrue(Path(d, "hooks", "python.sh").is_file())
         with mock.patch("os.symlink", side_effect=OSError("refused")):
             installed = lspec.install_hooks(d)
         self.assertEqual(sorted(installed), sorted(lspec.GATE_HOOKS + ("post-commit",)))

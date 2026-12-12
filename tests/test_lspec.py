@@ -12610,6 +12610,22 @@ class ParallelStartNotice(unittest.TestCase):
         self.assertNotIn("omits", n)
 
 
+class ParallelCandidateErrors(unittest.TestCase):
+    def test_octopus_refusal_names_sequential_recovery(self):
+        with mock.patch.object(lspec, "_pgit") as git, mock.patch.object(
+            lspec, "par_merge_heads", return_value=["a", "b", "c"]
+        ):
+            git.return_value.returncode = 0
+            git.return_value.stdout = "head" + chr(10)
+            with self.assertRaises(lspec.ParallelError) as caught:
+                lspec.par_staged_basis()
+        message = str(caught.exception)
+        self.assertIn("exactly one MERGE_HEAD is supported, found 3", message)
+        self.assertIn("use separate two-parent merges", message)
+        self.assertIn("preserving any needed conflict resolution", message)
+        self.assertIn("clearing owed reviews before each subsequent merge", message)
+
+
 # ------------------------------------------------- several agents, one collection
 #
 # The requirements for parallel work (parallel.html): each test names the

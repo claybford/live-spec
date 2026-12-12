@@ -13869,7 +13869,9 @@ def par_staged_basis():
     if other:
         if len(other) != 1:
             raise ParallelError(
-                f"exactly one MERGE_HEAD is supported, found {len(other)}"
+                f"exactly one MERGE_HEAD is supported, found {len(other)}; "
+                "use separate two-parent merges, preserving any needed conflict "
+                "resolution and clearing owed reviews before each subsequent merge"
             )
         parents.append(_pgit("rev-parse", "--verify", other[0] + "^{commit}"))
     return parents, _pgit("write-tree")

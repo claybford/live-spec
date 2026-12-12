@@ -557,7 +557,9 @@ def reviewed_claims(subject, body=""):
             if n.strip():
                 out[n.strip()] = "reviewed"
     claims = subject_type(subject, "review")
-    if claims is not None and not re.fullmatch(r"(?:merge [0-9a-f]{16}|landing task-[^\s,]+)", claims):
+    if claims is not None and not re.fullmatch(
+        r"(?:merge [0-9a-f]{16}|landing task-[^\s,]+)", claims
+    ):
         for n in claims.split(","):
             if n.strip():
                 out[n.strip()] = "review"
@@ -659,7 +661,9 @@ def review_log(root, revision="HEAD"):
             subject, _, trailers = body.partition("\n")
             archived.setdefault(parent, {}).update(reviewed_claims(subject, trailers))
     out = []
-    for rec in git("log", "--format=%H%x1f%s%x1f%b%x1e", revision, cwd=root).split("\x1e"):
+    for rec in git("log", "--format=%H%x1f%s%x1f%b%x1e", revision, cwd=root).split(
+        "\x1e"
+    ):
         if not rec.strip():
             continue
         sha, _, rest = rec.strip("\n").partition("\x1f")
@@ -741,9 +745,7 @@ def parser_tag():
         # required_tooling does.
         tool = globals().get("__file__") or os.path.abspath("lspec.py")
         _PARSER_TAG = (
-            file_sha256(tool)[:16]
-            + "-"
-            + f"{sys.version_info[0]}{sys.version_info[1]}"
+            file_sha256(tool)[:16] + "-" + f"{sys.version_info[0]}{sys.version_info[1]}"
         )
     return _PARSER_TAG
 
@@ -2751,7 +2753,9 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
             continue
         pair = (fp, l["src"], tp, fr)
         try:
-            base, how = review_baseline(fp, l["src"], l["href"], "HEAD" if basis == "staged" else basis)
+            base, how = review_baseline(
+                fp, l["src"], l["href"], "HEAD" if basis == "staged" else basis
+            )
             rec = {
                 "dependent": (fp, l["src"]),
                 "target": (tp, fr),
@@ -3581,7 +3585,11 @@ def changed_rows(ctx):
         branch = dict(lineage[p].rows()) if lineage.get(p) is not None else {}
         for rid, row in s.rows():
             if rid not in old or row_decision(old[rid]) != row_decision(row):
-                if p in lineage and rid in branch and row_decision(branch[rid]) == row_decision(row):
+                if (
+                    p in lineage
+                    and rid in branch
+                    and row_decision(branch[rid]) == row_decision(row)
+                ):
                     continue  # the merged branch's row, answered there
                 out[rid] = p
     return out
@@ -3676,9 +3684,14 @@ def gather(col, subject, request):
         staged = {p: s for p, s in col.specs.items() if p in mine}
         vs_other = changed_claims(other, staged)
         differ_other = claims_now_differ(other, staged, vs_other)
-        ctx.changed = {k: v for k, v in ctx.changed.items() if k[0] not in mine or k in vs_other}
-        ctx.claim_changed = {k: v for k, v in ctx.claim_changed.items()
-                             if k[0] not in mine or k in differ_other}
+        ctx.changed = {
+            k: v for k, v in ctx.changed.items() if k[0] not in mine or k in vs_other
+        }
+        ctx.claim_changed = {
+            k: v
+            for k, v in ctx.claim_changed.items()
+            if k[0] not in mine or k in differ_other
+        }
     ctx.rows = changed_rows(ctx)
     return ctx
 
@@ -3701,8 +3714,14 @@ def merge_lineage(ctx):
             return {}
         other = heads[0]
         base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
-        log = git("log", "--diff-merges=first-parent", "--name-only",
-                  "--format=%x1e%P%x1f%B%x1f", f"{base}..{other}", cwd=ctx.root)
+        log = git(
+            "log",
+            "--diff-merges=first-parent",
+            "--name-only",
+            "--format=%x1e%P%x1f%B%x1f",
+            f"{base}..{other}",
+            cwd=ctx.root,
+        )
     except (RuntimeError, ParallelError):
         return {}
     ungated = set()
@@ -3802,10 +3821,17 @@ def merge_ancestry(root):
         return "unknown", str(e) or type(e).__name__
     codes = []
     for a, b in ((head, heads[0]), (heads[0], head)):
-        r = subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=root, capture_output=True, text=True)
+        r = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", a, b],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
         if r.returncode not in (0, 1):
-            return "unknown", (f"git merge-base --is-ancestor {a[:12]} {b[:12]} exited {r.returncode}: "
-                               f"{r.stderr.strip()[:200]}")
+            return "unknown", (
+                f"git merge-base --is-ancestor {a[:12]} {b[:12]} exited {r.returncode}: "
+                f"{r.stderr.strip()[:200]}"
+            )
         codes.append(r.returncode)
     return ("related", "") if 0 in codes else ("divergent", "")
 
@@ -4394,6 +4420,8 @@ def open_claims(col, p, raw, text):
     if OPEN_NONE.match(text):
         claims.append(0)
     return claims
+
+
 LOCK_COUNT = re.compile(
     rf"(?<![\w-])({NUMBER})\s+(?:(?:locked|settled)\s+)?"
     rf"(?:decisions?(?:\s+rows?)?|selections?|locks?)\b",
@@ -4850,10 +4878,15 @@ def debt_items(ctx, named, pending):
             if q["key"] not in typed or row["kind"] == "unknown":
                 continue
             # Both ends and their relationship must survive unchanged.
-            if (all(ctx.staged.specs.get(path) and ctx.head_specs.get(path)
+            if (
+                all(
+                    ctx.staged.specs.get(path)
+                    and ctx.head_specs.get(path)
                     and ctx.staged.specs[path].sig(eid) == ctx.head_specs[path].sig(eid)
-                    for path, eid in (row["dependent"], row["target"]))
-                    and par_owners([q], view)[q["id"]][0] == "other"):
+                    for path, eid in (row["dependent"], row["target"])
+                )
+                and par_owners([q], view)[q["id"]][0] == "other"
+            ):
                 ctx.deferred_edges.add(q["key"])
     if incomplete:
         claims = [addr(*r["dependent"]) for r in incomplete]
@@ -4900,7 +4933,9 @@ def obligation_items(ctx):
     review: commit naming the claim or a seed: boundary for its file."""
     col = ctx.staged
     named, is_seed = subject_claims(ctx.subject)
-    ctx.review_named = set(named or ())  # a review: subject's claims, for the repair-claim check
+    ctx.review_named = set(
+        named or ()
+    )  # a review: subject's claims, for the repair-claim check
     if ctx.head_state != "ok":
         if ctx.head_state == "unborn":
             for fp, l, tp, fr in col.depends_on_edges():
@@ -4929,12 +4964,20 @@ def obligation_items(ctx):
     selected = getattr(ctx, "assess", None)
     landing = getattr(ctx, "landing", None)
     assessment_only = (selected and ctx.subject == f"review: merge {selected}") or (
-        landing and ctx.subject == f"review: landing task-{landing['task']}")
+        landing and ctx.subject == f"review: landing task-{landing['task']}"
+    )
     if assessment_only:
         named = set()
     out, retired = retirement_items(ctx, named, pending)
     if assessment_only and not candidate_is_empty(ctx.root):
-        out.append(item("review", "assessment scope", "a review-only merge assessment requires an unchanged tree", True))
+        out.append(
+            item(
+                "review",
+                "assessment scope",
+                "a review-only merge assessment requires an unchanged tree",
+                True,
+            )
+        )
     if named:
         out += review_subject_items(ctx, named, retired)
     return out + debt_items(ctx, named, pending)
@@ -5081,8 +5124,10 @@ def sealed_items(ctx):
                 continue
             if p in (getattr(ctx, "lineage", None) or {}):
                 branch = ctx.lineage[p]
-                same = lambda sp: (sp.sig(i) if sp is not None else None,
-                                   sp is not None and i in sp.sealed)
+                same = lambda sp: (
+                    sp.sig(i) if sp is not None else None,
+                    sp is not None and i in sp.sealed,
+                )
                 if same(branch) == same(staged):
                     continue  # the merged branch's edit, answered there
             now = staged.sig(i) if staged is not None and i in staged.elems else None
@@ -5195,7 +5240,11 @@ def removed_row_items(ctx):
     out = []
     lineage = getattr(ctx, "lineage", None) or {}
     for p, sp in sorted(ctx.head_specs.items()):
-        branch = {rid for rid, _ in lineage[p].rows()} if lineage.get(p) is not None else set()
+        branch = (
+            {rid for rid, _ in lineage[p].rows()}
+            if lineage.get(p) is not None
+            else set()
+        )
         for rid, row in sp.rows():
             if (p, rid) in current or (rid, norm(row)) in moved:
                 continue
@@ -5792,7 +5841,9 @@ def judgment_items(ctx):
     items += import_items(ctx) + inherit_items(ctx)
     items += derived_items(ctx, head)
     items += neighbor_items(ctx)
-    items = par_items(ctx, items)  # parallel work: merge assessments, dispositions, claims
+    items = par_items(
+        ctx, items
+    )  # parallel work: merge assessments, dispositions, claims
     order = {k: n for n, k in enumerate(QUESTION_ORDER)}
     return sorted(items, key=lambda it: (it["mech"], order.get(it["kind"], 99)))
 
@@ -6390,7 +6441,6 @@ def cmd_session(args):
     return 2
 
 
-
 def secret():
     path = state_path("secret")
     try:
@@ -6802,8 +6852,14 @@ def validate_core(it, given, ctx, other_reasons):
             spec = ctx.staged.specs[p]
             raw = spec.raw[slice(*spec.elems[rid])]
             if where not in (spec.text(rid) or "") and where not in raw:
-                raise ValueError(f"{ref} does not name or link the affected status line {where}")
-            return [answer, addr(p, rid), text], f"Reconciled: bootloader deferred {where} to {addr(p, rid)} — {text}"
+                raise ValueError(
+                    f"{ref} does not name or link the affected status line {where}"
+                )
+            return [
+                answer,
+                addr(p, rid),
+                text,
+            ], f"Reconciled: bootloader deferred {where} to {addr(p, rid)} — {text}"
         if answer == "consistent":
             if not it.get("status_changed") or it.get("cited"):
                 raise ValueError(
@@ -6929,7 +6985,9 @@ def issue_or_clear(col, ctx, items, state):
         )
     trailers += [it["trailer"] for it in answered if it["trailer"]]
     trailers += par[1:]
-    trailers.append("Reconciled: answers-v1 " + json.dumps(answers, separators=(",", ":")))
+    trailers.append(
+        "Reconciled: answers-v1 " + json.dumps(answers, separators=(",", ":"))
+    )
     receipt = {
         "format": 3,
         "main": repo_rel(col.main),
@@ -6988,7 +7046,11 @@ def receipt_problem():
         parents, tree = par_staged_basis()
     except ParallelError as e:
         return f"cannot establish candidate parents and tree: {e}"
-    candidate = [line for line in receipt["trailers"] if line.startswith("Reconciled: candidate ")]
+    candidate = [
+        line
+        for line in receipt["trailers"]
+        if line.startswith("Reconciled: candidate ")
+    ]
     if candidate != [f"Reconciled: candidate {','.join(parents) or '-'} {tree}"]:
         return "the ordered parents or tree changed since reconcile"
     if receipt.get("repair_leases"):
@@ -7458,7 +7520,9 @@ def print_checklist(col, ctx, items, receipt):
         print(f"  {status('note')}: {n}")
     if receipt:
         commit_command = "git commit --no-edit"
-        if (getattr(ctx, "assess", None) or getattr(ctx, "landing", None)) and candidate_is_empty(ctx.root):
+        if (
+            getattr(ctx, "assess", None) or getattr(ctx, "landing", None)
+        ) and candidate_is_empty(ctx.root):
             commit_command = "git commit --allow-empty --no-edit"
         print()
         print(
@@ -7505,9 +7569,13 @@ def print_next(col, judged):
         if it["kind"] == "derived":
             if "rederived" in form and not it.get("status_changed"):
                 continue
-            if "rechecked" in form and (it.get("status_changed") or not it.get("cited")):
+            if "rechecked" in form and (
+                it.get("status_changed") or not it.get("cited")
+            ):
                 continue
-            if "consistent" in form and not (it.get("status_changed") and not it.get("cited")):
+            if "consistent" in form and not (
+                it.get("status_changed") and not it.get("cited")
+            ):
                 continue
             if "unaffected" in form and (it.get("status_changed") or it.get("cited")):
                 continue
@@ -7553,10 +7621,16 @@ def cmd_reconcile(args):
         if args.subject is None:
             questions = par_pending(col)
             q = next((q for q in questions or () if q["id"] == args.assess), None)
-            claims = sorted({f"{repo_rel(r['dependent'][0])}#{r['dependent'][1]}"
-                             for r in owed_reviews(col, basis="staged")
-                             if q and par_review_key(r) == tuple(q["key"])})
-            state["subject"] = "review: " + (", ".join(claims) or f"merge {args.assess}")
+            claims = sorted(
+                {
+                    f"{repo_rel(r['dependent'][0])}#{r['dependent'][1]}"
+                    for r in owed_reviews(col, basis="staged")
+                    if q and par_review_key(r) == tuple(q["key"])
+                }
+            )
+            state["subject"] = "review: " + (
+                ", ".join(claims) or f"merge {args.assess}"
+            )
     if args.body is not None:
         state["body"] = args.body
     write_state("reconcile.json", state)
@@ -7976,7 +8050,9 @@ def cmd_start(args):
         request = read_state("request.json")
         last = read_state("handoff.json") or {}
         if not request and last.get("blocked"):
-            print(f"Previous handoff blocked at {short(last.get('head'))}: {last['blocked']}")
+            print(
+                f"Previous handoff blocked at {short(last.get('head'))}: {last['blocked']}"
+            )
         if request and observation_only(request):
             # Opened clean, committed nothing, answered nothing, left nothing:
             # a read. There is nothing to hand off, so no finish was owed (B4).
@@ -8263,16 +8339,30 @@ def cmd_finish(args):
         return 1
     pending = par_pending(col)
     view = par_board_view(col, pending=pending)
-    owners = {q["id"]: par_ownership(q, None if view["bad"] else view["tasks"], view["rc"], view["unknown"], view.get("publishers", ()))
-              for q in pending or ()}
-    deferred = par_deferred_keys(col.main, pending or [], owners, read_state("request.json"))
+    owners = {
+        q["id"]: par_ownership(
+            q,
+            None if view["bad"] else view["tasks"],
+            view["rc"],
+            view["unknown"],
+            view.get("publishers", ()),
+        )
+        for q in pending or ()
+    }
+    deferred = par_deferred_keys(
+        col.main, pending or [], owners, read_state("request.json")
+    )
     _, established = owed_now(col)
     for r in established:
         if r["kind"] != "unknown":
             q = par_typed_repair(r)
             if par_owners([q], view)[q["id"]][0] == "other":
                 deferred.add(q["key"])
-    established = [r for r in established if r["kind"] == "unknown" or par_review_key(r) not in deferred]
+    established = [
+        r
+        for r in established
+        if r["kind"] == "unknown" or par_review_key(r) not in deferred
+    ]
     blocking = [q for q in pending or () if tuple(q["key"]) not in deferred]
     blocked = (getattr(args, "blocked", None) or "").strip()
     par_report(col, view=view, handoff=True)
@@ -8281,27 +8371,44 @@ def cmd_finish(args):
             tasks, _ = par_load_valid()
             for tid, row in tasks.items():
                 if row["owner"] == par_session() and row["state"] == "active":
-                    print("board: " + par_change_state(tid, "blocked", row["gen"], evidence=blocked))
+                    print(
+                        "board: "
+                        + par_change_state(tid, "blocked", row["gen"], evidence=blocked)
+                    )
         except (OSError, ParallelError) as e:
             print(f"Blocked handoff incomplete: {e}. The request remains open.")
             return 1
         if established:
             print_owed(established, col=col)
         close_request(blocked)
-        print(f"{title('BLOCKED HANDOFF')} — {blocked}. Request closed; unresolved work remains visible.")
+        print(
+            f"{title('BLOCKED HANDOFF')} — {blocked}. Request closed; unresolved work remains visible."
+        )
         return 0
     if established:
-        print(f"{title('NOT HANDED OFF')} — review owed ({len(established)}); finish requires none:")
+        print(
+            f"{title('NOT HANDED OFF')} — review owed ({len(established)}); finish requires none:"
+        )
         print_owed(established, col=col)
-        print("Review each dependent against committed state and record it: "
-              + cmd(command(col, "review", *sorted({addr(*r["dependent"]) for r in established}))))
+        print(
+            "Review each dependent against committed state and record it: "
+            + cmd(
+                command(
+                    col, "review", *sorted({addr(*r["dependent"]) for r in established})
+                )
+            )
+        )
         return 1
     if pending is None or blocking:
-        print(f"{title('NOT HANDED OFF')} — inherited merge obligations still need an owner, "
-              "your assessment, or a readable claim. See the board; use finish --blocked REASON to hand off.")
+        print(
+            f"{title('NOT HANDED OFF')} — inherited merge obligations still need an owner, "
+            "your assessment, or a readable claim. See the board; use finish --blocked REASON to hand off."
+        )
         return 1
     if deferred:
-        print("Independent request complete. The repairs listed above remain open with the ownership shown.")
+        print(
+            "Independent request complete. The repairs listed above remain open with the ownership shown."
+        )
     request = read_state("request.json")
     head = head_sha()
     start = (request or {}).get("start")
@@ -9140,7 +9247,9 @@ def find_chunks(col):
 FIND_BATCH = (
     64  # passages per embed call: bounds memory, and the cache saves after each
 )
-FIND_MAX_WORKERS = 6  # each worker holds the model dequantized, about 200 MB, so 6 is about 1.2 GB
+FIND_MAX_WORKERS = (
+    6  # each worker holds the model dequantized, about 200 MB, so 6 is about 1.2 GB
+)
 
 _worker_model = None
 
@@ -9402,7 +9511,9 @@ def copy_tool(root, dest):
             base = os.path.dirname(os.path.dirname(model_folder()))
         src = os.path.join(base, *name.split("/"))
         if not os.path.exists(src):
-            raise ImportRefused(f"required tool path {name} is missing beside {rel(base)}")
+            raise ImportRefused(
+                f"required tool path {name} is missing beside {rel(base)}"
+            )
         target = os.path.join(dest, *name.split("/"))
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.isdir(src):
@@ -10609,7 +10720,8 @@ def convert_to_main(text, parent, tool_hint, parent_href=None):
         parts.insert(1, parent.element("directive"))
     else:
         parts.insert(
-            1, '<p id="directive">Ethos: [ADAPT — the one stance governing every edit].</p>'
+            1,
+            '<p id="directive">Ethos: [ADAPT — the one stance governing every edit].</p>',
         )
     if "conventions" not in parent.elems:
         parts.insert(
@@ -10703,7 +10815,9 @@ def convert_to_main(text, parent, tool_hint, parent_href=None):
 def browse_url(source, commit, path):
     """A web address of PATH at COMMIT in SOURCE's repository, or None when
     SOURCE is a local path or an unknown host."""
-    m = re.match(r"^(?:https?://(?:[^@/]+@)?|git@)([^/:]+)[/:](.+?)(?:\.git)?/?$", source)
+    m = re.match(
+        r"^(?:https?://(?:[^@/]+@)?|git@)([^/:]+)[/:](.+?)(?:\.git)?/?$", source
+    )
     if not m:
         return None
     host, repo = m[1].lower(), m[2]
@@ -10722,7 +10836,9 @@ def links_out(text, dest, name):
     out = {}
     for link in spec.links:
         href = link["href"].strip()
-        if link.get("rel") == "external" or re.match(r"^[A-Za-z][\w+.-]*:|^#|^//", href):
+        if link.get("rel") == "external" or re.match(
+            r"^[A-Za-z][\w+.-]*:|^#|^//", href
+        ):
             continue
         file = href.split("#", 1)[0]
         if not file or file == name or os.path.exists(os.path.join(dest, file)):
@@ -10748,15 +10864,23 @@ def print_links_out(found, source, sha):
     first = sorted(found)[0]
     url = browse_url(source, sha, first.split("#", 1)[0])
     back = (
-        f'<a rel="external" href="{url}' + (f'#{first.split("#", 1)[1]}' if "#" in first else "") + '">'
+        f'<a rel="external" href="{url}'
+        + (f'#{first.split("#", 1)[1]}' if "#" in first else "")
+        + '">'
         if url
         else f'rel="external" href="<the parent\'s address at {sha[:12]}>/{first}"'
     )
     print("settle each, passage by passage:")
     print(f"  link back   pinned to the graduated revision, e.g. {back}")
-    print("  re-point    to the same content in the new repository, where it came along (the tool, AGENTS.md, this file)")
-    print("  restate     in the passage what it relies on, when that is now the graduate's own to keep")
-    print("  import      the target, when it is a unit the import rules admit (portability.html#unit-rule)")
+    print(
+        "  re-point    to the same content in the new repository, where it came along (the tool, AGENTS.md, this file)"
+    )
+    print(
+        "  restate     in the passage what it relies on, when that is now the graduate's own to keep"
+    )
+    print(
+        "  import      the target, when it is a unit the import rules admit (portability.html#unit-rule)"
+    )
     print("  remove      the link, when the passage stands without it")
 
 
@@ -10819,8 +10943,12 @@ def graduate_prepare(col, args):
     )
     for n in notes:
         print(f"  {status('note')}: {n}")
-    print_links_out(links_out(text, dest, os.path.basename(path)), repo_source(root), sha)
-    print("next, in the new repository: fill the status line's [ADAPT] slots, settle the links out, then")
+    print_links_out(
+        links_out(text, dest, os.path.basename(path)), repo_source(root), sha
+    )
+    print(
+        "next, in the new repository: fill the status line's [ADAPT] slots, settle the links out, then"
+    )
     print("  " + cmd(f"python3 lspec.py start {os.path.basename(path)}"))
     print(
         "  "
@@ -11321,7 +11449,10 @@ def copy_main(col, args):
                 and tgt.startswith(root + os.sep)
                 and posix(os.path.relpath(tgt, root)) not in TOOL_FILES
                 and not tgt.startswith(
-                    tuple(os.path.join(root, d) + os.sep for d in ("hooks", "models", "util"))
+                    tuple(
+                        os.path.join(root, d) + os.sep
+                        for d in ("hooks", "models", "util")
+                    )
                 )
             ):
                 linked.add(tgt)
@@ -11548,7 +11679,10 @@ def updates_report(notices, col, version):
     from live-spec's HEAD, as suggestions naming the move; start never applies
     an update or upgrade and never blocks on one (dl-tracking, dl-versioncheck)."""
     lines = [
-        (n["line"], f"consider updating: {command(col, 'import', '--update', n['name'])}")
+        (
+            n["line"],
+            f"consider updating: {command(col, 'import', '--update', n['name'])}",
+        )
         for n in notices
         if n["state"] == "behind"
     ]
@@ -13235,28 +13369,86 @@ PAR_NEXT = {
 # kind: "work" is announced ordinary work (advisory: overlap is reported, never
 # refused); "repair" owns one outstanding obligation (exclusive). target: the
 # branch a landing is observed in, REMOTE/BRANCH (empty: the default target).
-PAR_FIELDS = ("owner", "gen", "branch", "basis", "covers", "start_evidence",
-              "intent", "state", "proof", "done", "remote", "kind", "target", "publisher", "submission_json", "automatic")
+PAR_FIELDS = (
+    "owner",
+    "gen",
+    "branch",
+    "basis",
+    "covers",
+    "start_evidence",
+    "intent",
+    "state",
+    "proof",
+    "done",
+    "remote",
+    "kind",
+    "target",
+    "publisher",
+    "submission_json",
+    "automatic",
+)
 _PAR_OLD_FIELDS = 11  # boards written before kind and target: every row a repair
 PAR_CLAIMS, PAR_SEEN = "refs/lspec/claims", "refs/lspec/remote-claims"
-PAR_OFFLINE = ("If you are the only writer across all clones for this request, lspec start --solo works offline "
-               "through finish. For a single-writer project, git config --local lspec.claimremote none "
-               "uses only the local board, including offline. Restore shared coordination with "
-               "git config --local --unset lspec.claimremote before another clone participates.")
+PAR_OFFLINE = (
+    "If you are the only writer across all clones for this request, lspec start --solo works offline "
+    "through finish. For a single-writer project, git config --local lspec.claimremote none "
+    "uses only the local board, including offline. Restore shared coordination with "
+    "git config --local --unset lspec.claimremote before another clone participates."
+)
 PAR_RULES = [
-    ("par-solo", "Ordinary commits need no board. In shared checkouts reconciliation claims an outstanding repair automatically if the board is readable and no peer is active. With active peers, claim it explicitly before answering."),
-    ("par-own", "Work in your own worktree or clone, on your own branch; never share a checkout with another session."),
-    ("par-announce", "Before editing alongside others, announce the work: lspec announce --intent TEXT --scope PATH[#ID],... --done TEXT. Overlap with another announcement is reported, never refused; read theirs and choose deliberately."),
-    ("par-board", "Read the board at start. A repair (an inherited merge obligation or an owed review) has one owner: lspec claim ID before you edit for it or answer it. Do not answer a repair another session holds."),
-    ("par-wait", "A repair another session holds: finish your independent work, or lspec board wait (bounded), then synchronize and start again, or end with lspec finish --blocked \"REASON\". Never take over silently: --takeover needs the user's agreement and names the generation you replace."),
-    ("par-unknown", "A board or claim remote that cannot be read is unknown, not unclaimed: do not claim a shared repair until it can be read. " + PAR_OFFLINE),
-    ("par-gate", "Every commit goes through the gate, merges included; the receipt names the commit's exact parents and tree. Claims and announcements are not commits."),
-    ("par-states", "Finished means reconciled at a commit; submitted means pushed for integration (lspec submit); landed means its content was observed in the target branch, by any merge method (lspec land)."),
-    ("par-target", "Integrate against the target you will join: when the target advances past a submission, merge it in through the gate and submit again. A review of yesterday's combination does not cover today's."),
-    ("par-forks", "All clones identify the same project using upstream, origin, or an explicit lspec.projectremote. Repair claims default to that repository. For fork-only writers or a shared board, commit .lspec/repair-remotes on the project default branch: one public Git URL per line, with . for the project itself. Configure a readable remote for each listed repository and publish to a listed writable one (lspec.claimremote). All participants check the entire list. Drain live repairs before removing or changing publishers, including on upgrade from per-clone configuration. Ordinary announcements and code may still go to your own fork. Set lspec.target to the intended remote/branch."),
-    ("par-check", "For PR-only landing, use the project's required check or merge queue: lspec verify-integration SUBMISSION CANDIDATE --target REMOTE/BRANCH. Update only the exact checked target tip. Re-run when it advances."),
-    ("par-rewrite", "For a squash or rebase, read the submission, previous target and landed revision from the PR or maintainer record. On a branch from the target run lspec land TASK --record --at LANDED --before PREVIOUS --method squash|rebase --evidence PR. Reconcile and commit the review. If its own PR rewrites history, lspec land TASK --archive HEAD stages the durable receipt to commit before submission. A fresh checkout can supply --submission SHA --target REMOTE/BRANCH."),
-    ("par-judge", "The board coordinates and does not judge. Merge assessments cover linked relationships and status views, whole-file citations included; dispositions cover parent changes a merge drops. Contradictions they do not reach still need judgment."),
+    (
+        "par-solo",
+        "Ordinary commits need no board. In shared checkouts reconciliation claims an outstanding repair automatically if the board is readable and no peer is active. With active peers, claim it explicitly before answering.",
+    ),
+    (
+        "par-own",
+        "Work in your own worktree or clone, on your own branch; never share a checkout with another session.",
+    ),
+    (
+        "par-announce",
+        "Before editing alongside others, announce the work: lspec announce --intent TEXT --scope PATH[#ID],... --done TEXT. Overlap with another announcement is reported, never refused; read theirs and choose deliberately.",
+    ),
+    (
+        "par-board",
+        "Read the board at start. A repair (an inherited merge obligation or an owed review) has one owner: lspec claim ID before you edit for it or answer it. Do not answer a repair another session holds.",
+    ),
+    (
+        "par-wait",
+        'A repair another session holds: finish your independent work, or lspec board wait (bounded), then synchronize and start again, or end with lspec finish --blocked "REASON". Never take over silently: --takeover needs the user\'s agreement and names the generation you replace.',
+    ),
+    (
+        "par-unknown",
+        "A board or claim remote that cannot be read is unknown, not unclaimed: do not claim a shared repair until it can be read. "
+        + PAR_OFFLINE,
+    ),
+    (
+        "par-gate",
+        "Every commit goes through the gate, merges included; the receipt names the commit's exact parents and tree. Claims and announcements are not commits.",
+    ),
+    (
+        "par-states",
+        "Finished means reconciled at a commit; submitted means pushed for integration (lspec submit); landed means its content was observed in the target branch, by any merge method (lspec land).",
+    ),
+    (
+        "par-target",
+        "Integrate against the target you will join: when the target advances past a submission, merge it in through the gate and submit again. A review of yesterday's combination does not cover today's.",
+    ),
+    (
+        "par-forks",
+        "All clones identify the same project using upstream, origin, or an explicit lspec.projectremote. Repair claims default to that repository. For fork-only writers or a shared board, commit .lspec/repair-remotes on the project default branch: one public Git URL per line, with . for the project itself. Configure a readable remote for each listed repository and publish to a listed writable one (lspec.claimremote). All participants check the entire list. Drain live repairs before removing or changing publishers, including on upgrade from per-clone configuration. Ordinary announcements and code may still go to your own fork. Set lspec.target to the intended remote/branch.",
+    ),
+    (
+        "par-check",
+        "For PR-only landing, use the project's required check or merge queue: lspec verify-integration SUBMISSION CANDIDATE --target REMOTE/BRANCH. Update only the exact checked target tip. Re-run when it advances.",
+    ),
+    (
+        "par-rewrite",
+        "For a squash or rebase, read the submission, previous target and landed revision from the PR or maintainer record. On a branch from the target run lspec land TASK --record --at LANDED --before PREVIOUS --method squash|rebase --evidence PR. Reconcile and commit the review. If its own PR rewrites history, lspec land TASK --archive HEAD stages the durable receipt to commit before submission. A fresh checkout can supply --submission SHA --target REMOTE/BRANCH.",
+    ),
+    (
+        "par-judge",
+        "The board coordinates and does not judge. Merge assessments cover linked relationships and status views, whole-file citations included; dispositions cover parent changes a merge drops. Contradictions they do not reach still need judgment.",
+    ),
 ]
 _PAR_ROW = re.compile(r'<tr id="(task|ev)-([^"]+)">(.*?)</tr>\n', re.S)
 _PAR_HEAD = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
@@ -13277,7 +13469,9 @@ class ParallelIncomplete(ParallelError):
 
 def _pdigest(value):
     return hashlib.sha256(
-        json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        json.dumps(
+            value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()
     ).hexdigest()
 
 
@@ -13298,11 +13492,17 @@ def par_commit_bodies(shas, cwd=None):
     order = list(dict.fromkeys(shas))
     if not order:
         return {}
-    r = subprocess.run(["git", "cat-file", "--batch"], cwd=cwd,
-                       input=("\n".join(order) + "\n").encode(), capture_output=True)
+    r = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=cwd,
+        input=("\n".join(order) + "\n").encode(),
+        capture_output=True,
+    )
     if r.returncode:
-        raise ParallelError(r.stderr.decode("utf-8", errors="replace").strip()
-                            or "git cat-file --batch failed")
+        raise ParallelError(
+            r.stderr.decode("utf-8", errors="replace").strip()
+            or "git cat-file --batch failed"
+        )
     out, at = {}, 0
     for sha in order:
         end = r.stdout.find(b"\n", at)
@@ -13316,7 +13516,7 @@ def par_commit_bodies(shas, cwd=None):
         except ValueError:
             raise ParallelError(f"history object {sha} has an unreadable size")
         start = end + 1
-        raw = r.stdout[start:start + size]
+        raw = r.stdout[start : start + size]
         if len(raw) != size:
             raise ParallelError(f"history object {sha} is truncated")
         out[sha] = raw.partition(b"\n\n")[2].decode("utf-8", errors="replace").strip()
@@ -13337,11 +13537,15 @@ class MergeScanner:
         self.main = str(Path(main).resolve())
         self.cache = {}
         if _pgit("rev-parse", "--is-shallow-repository") == "true":
-            raise ParallelIncomplete("this is a shallow clone; merge history is incomplete "
-                                     "(git fetch --unshallow)")
+            raise ParallelIncomplete(
+                "this is a shallow clone; merge history is incomplete "
+                "(git fetch --unshallow)"
+            )
 
     def git(self, *args, check=True):
-        p = subprocess.run(["git", *args], cwd=self.repo, capture_output=True, text=True)
+        p = subprocess.run(
+            ["git", *args], cwd=self.repo, capture_output=True, text=True
+        )
         if check and p.returncode:
             raise ParallelError(p.stderr.strip())
         return p.stdout.strip() if check else p.returncode
@@ -13359,15 +13563,22 @@ class MergeScanner:
         for path, s in c.specs.items():
             # A whole file is a source too: a status line citing it summarizes
             # all of it (I1), so its evidence is the file's whole text.
-            files[path] = dict(signature=hashlib.sha256(s.raw.encode()).hexdigest(),
-                               text=f"[whole file] {shorten(re.sub(r'<[^>]+>', ' ', s.raw), 160)}",
-                               tag=None, derived=False)
+            files[path] = dict(
+                signature=hashlib.sha256(s.raw.encode()).hexdigest(),
+                text=f"[whole file] {shorten(re.sub(r'<[^>]+>', ' ', s.raw), 160)}",
+                tag=None,
+                derived=False,
+            )
             if c.mirrored(path):
                 continue
             for eid in s.elems:
                 key = self.address(path, eid)
-                claims[key] = dict(signature=s.sig(eid), text=s.text(eid),
-                                   tag=s.tags.get(eid), derived=self.tool.within_status(s, eid))
+                claims[key] = dict(
+                    signature=s.sig(eid),
+                    text=s.text(eid),
+                    tag=s.tags.get(eid),
+                    derived=self.tool.within_status(s, eid),
+                )
         for path, s in c.specs.items():
             if c.mirrored(path):
                 continue
@@ -13396,10 +13607,21 @@ class MergeScanner:
                 kind = "depends-on" if self.tool.is_dep(link) else "link"
                 if claims[src]["tag"] in ("h1", "h2", "h3", "h4", "h5", "h6"):
                     continue
-                if dst in claims and claims[dst]["tag"] in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                if dst in claims and claims[dst]["tag"] in (
+                    "h1",
+                    "h2",
+                    "h3",
+                    "h4",
+                    "h5",
+                    "h6",
+                ):
                     continue
                 edges.add((src, dst, kind))
-        result = dict(claims=claims, views={k: sorted(v) for k, v in views.items()}, edges=sorted(edges))
+        result = dict(
+            claims=claims,
+            views={k: sorted(v) for k, v in views.items()},
+            edges=sorted(edges),
+        )
         self.cache[sha] = result
         return result
 
@@ -13418,10 +13640,20 @@ class MergeScanner:
             links = [e for e in snap["edges"] if set(e[:2]) == set(names)]
             if not links and any(n not in snap["claims"] for n in names):
                 return None
-        value = dict(version=PAR_VERSION, key=key, links=links,
-                     claims=[(n, snap["claims"].get(n, {}).get("signature")) for n in names])
-        return dict(digest=_pdigest(value), value=value,
-                    excerpts={n: snap["claims"].get(n, {}).get("text", "[missing claim]") for n in names})
+        value = dict(
+            version=PAR_VERSION,
+            key=key,
+            links=links,
+            claims=[(n, snap["claims"].get(n, {}).get("signature")) for n in names],
+        )
+        return dict(
+            digest=_pdigest(value),
+            value=value,
+            excerpts={
+                n: snap["claims"].get(n, {}).get("text", "[missing claim]")
+                for n in names
+            },
+        )
 
     def new_at_merge(self, sha, parents):
         if len(parents) != 2:
@@ -13436,8 +13668,14 @@ class MergeScanner:
             previous = [self.evidence(s, key) for s in ps]
             if any(p is not None and p["digest"] == cur["digest"] for p in previous):
                 continue
-            events.append(dict(origin=sha, key=key, created_evidence=cur["digest"],
-                               parent_evidence=[p["digest"] if p else None for p in previous]))
+            events.append(
+                dict(
+                    origin=sha,
+                    key=key,
+                    created_evidence=cur["digest"],
+                    parent_evidence=[p["digest"] if p else None for p in previous],
+                )
+            )
         return events
 
     def ancestor(self, old, new):
@@ -13450,7 +13688,13 @@ class MergeScanner:
         memo = cached_merge_scan(memo_key)
         if memo is not None:
             return merge_scan_view(memo)
-        rows = self.git("rev-list", "--topo-order", "--reverse", "--parents", *roots).splitlines() if roots else []
+        rows = (
+            self.git(
+                "rev-list", "--topo-order", "--reverse", "--parents", *roots
+            ).splitlines()
+            if roots
+            else []
+        )
         history = {line.split()[0] for line in rows}
         for record, parent in par_archived_records(head, roots):
             if record not in history:
@@ -13471,60 +13715,110 @@ class MergeScanner:
             # A landing record declares the combination a squash or rebase made
             # (dl-par-landing): its events are owed like a merge's.
             for at, evidence, recorded in re.findall(
-                    r"^Reconciled: landing-event-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) (\[.*\])$", body, re.M):
+                r"^Reconciled: landing-event-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) (\[.*\])$",
+                body,
+                re.M,
+            ):
                 try:
                     k = tuple(json.loads(recorded))
                 except ValueError:
                     rejected.append(dict(commit=sha, reason="unreadable landing event"))
                     continue
                 if at == sha or not self.ancestor(at, sha):
-                    rejected.append(dict(commit=sha, reason="landing event for a commit outside this history"))
+                    rejected.append(
+                        dict(
+                            commit=sha,
+                            reason="landing event for a commit outside this history",
+                        )
+                    )
                     continue
-                events.append(dict(origin=at, key=k, created_evidence=evidence, parent_evidence=[]))
+                events.append(
+                    dict(
+                        origin=at, key=k, created_evidence=evidence, parent_evidence=[]
+                    )
+                )
             for origin, qid, ref, reason in _PAR_INHERITED_DISP_RE.findall(body):
                 if self.ancestor(origin, sha) and origin != sha:
                     answered.setdefault((origin, qid), sha)
             for bound, tree_id, evidence, origins in re.findall(
-                    r"^Reconciled: assessment-v1 (-|[0-9a-f]{40}(?:,[0-9a-f]{40})*) "
-                    r"([0-9a-f]{40}) ([0-9a-f]{64}) "
-                    r"(-|(?:self|[0-9a-f]{40})(?:,(?:self|[0-9a-f]{40}))*) — .+$", body, re.M):
+                r"^Reconciled: assessment-v1 (-|[0-9a-f]{40}(?:,[0-9a-f]{40})*) "
+                r"([0-9a-f]{40}) ([0-9a-f]{64}) "
+                r"(-|(?:self|[0-9a-f]{40})(?:,(?:self|[0-9a-f]{40}))*) — .+$",
+                body,
+                re.M,
+            ):
                 expected = [] if bound == "-" else bound.split(",")
                 if ps != expected or tree_id != self.git("rev-parse", sha + "^{tree}"):
-                    rejected.append(dict(commit=sha, reason="assessment parents or tree mismatch"))
+                    rejected.append(
+                        dict(commit=sha, reason="assessment parents or tree mismatch")
+                    )
                     continue
                 snap = self.snapshot(sha)
                 keys = self.keys(snap) | {e["key"] for e in events}
                 for parent in ps:
                     keys |= self.keys(self.snapshot(parent))
-                matching = [k for k in keys if (ev := self.evidence(snap, k)) and ev["digest"] == evidence]
+                matching = [
+                    k
+                    for k in keys
+                    if (ev := self.evidence(snap, k)) and ev["digest"] == evidence
+                ]
                 if len(matching) != 1:
-                    rejected.append(dict(commit=sha, reason="assessment evidence does not identify one item"))
+                    rejected.append(
+                        dict(
+                            commit=sha,
+                            reason="assessment evidence does not identify one item",
+                        )
+                    )
                     continue
                 item, owed = matching[0], []
                 for origin in ([] if origins == "-" else origins.split(",")):
                     actual = sha if origin == "self" else origin
-                    valid = (len(ps) == 2 if origin == "self" else actual != sha and self.ancestor(actual, sha))
-                    if not valid or not [e for e in events if e["origin"] == actual and e["key"] == item]:
+                    valid = (
+                        len(ps) == 2
+                        if origin == "self"
+                        else actual != sha and self.ancestor(actual, sha)
+                    )
+                    if not valid or not [
+                        e for e in events if e["origin"] == actual and e["key"] == item
+                    ]:
                         break
                     owed.append(actual)
                 else:
-                    reviews.extend(dict(commit=sha, origin=o, key=item, digest=evidence) for o in owed)
+                    reviews.extend(
+                        dict(commit=sha, origin=o, key=item, digest=evidence)
+                        for o in owed
+                    )
                     continue
-                rejected.append(dict(commit=sha, reason="assessment origin does not match this item or ancestry"))
+                rejected.append(
+                    dict(
+                        commit=sha,
+                        reason="assessment origin does not match this item or ancestry",
+                    )
+                )
         current = self.snapshot(head)
         owed, resolved = {}, []
         for event in events:
             ev = self.evidence(current, event["key"])
             if ev is None:
                 continue
-            if [r for r in reviews if r["origin"] == event["origin"] and r["key"] == event["key"]
-                    and r["digest"] == ev["digest"]]:
+            if [
+                r
+                for r in reviews
+                if r["origin"] == event["origin"]
+                and r["key"] == event["key"]
+                and r["digest"] == ev["digest"]
+            ]:
                 resolved.append(event)
                 continue
             group = (event["key"], ev["digest"])
             if group not in owed:
-                owed[group] = dict(kind=event["key"][0], key=event["key"], evidence=ev["digest"],
-                                   excerpts=ev["excerpts"], origins=[])
+                owed[group] = dict(
+                    kind=event["key"][0],
+                    key=event["key"],
+                    evidence=ev["digest"],
+                    excerpts=ev["excerpts"],
+                    origins=[],
+                )
             owed[group]["origins"].append(event["origin"])
         questions = list(owed.values())
         for q in questions:
@@ -13534,13 +13828,27 @@ class MergeScanner:
             if (d["origin"], qid) in answered or _par_restored(self, head, d["q"]):
                 continue
             q = d["q"]
-            excerpt = (f"{q['kind']} at merge {d['origin'][:12]} (made outside the gate): "
-                       f"{_par_excerpt(q['introduced'] or q['base'] or '')}")
-            questions.append(dict(kind="disposition", key=d["key"], evidence=q["digest"], id=qid,
-                                  excerpts={f"{q['path']}#{q['passage']}": excerpt}, origins=[d["origin"]],
-                                  disposition=q))
-        result = dict(head=head, additional_questions=questions, resolved=resolved,
-                      rejected_reviews=rejected)
+            excerpt = (
+                f"{q['kind']} at merge {d['origin'][:12]} (made outside the gate): "
+                f"{_par_excerpt(q['introduced'] or q['base'] or '')}"
+            )
+            questions.append(
+                dict(
+                    kind="disposition",
+                    key=d["key"],
+                    evidence=q["digest"],
+                    id=qid,
+                    excerpts={f"{q['path']}#{q['passage']}": excerpt},
+                    origins=[d["origin"]],
+                    disposition=q,
+                )
+            )
+        result = dict(
+            head=head,
+            additional_questions=questions,
+            resolved=resolved,
+            rejected_reviews=rejected,
+        )
         store_merge_scan(memo_key, result)
         return merge_scan_view(result)
 
@@ -13560,7 +13868,9 @@ def par_staged_basis():
     other = par_merge_heads()
     if other:
         if len(other) != 1:
-            raise ParallelError(f"exactly one MERGE_HEAD is supported, found {len(other)}")
+            raise ParallelError(
+                f"exactly one MERGE_HEAD is supported, found {len(other)}"
+            )
         parents.append(_pgit("rev-parse", "--verify", other[0] + "^{commit}"))
     return parents, _pgit("write-tree")
 
@@ -13579,14 +13889,23 @@ def par_owed(sc, parents, tree):
     if len(parents) == 2:
         for key in keys:
             ev = sc.evidence(now, key)
-            if ev and not any((old := sc.evidence(prior, key)) and old["digest"] == ev["digest"] for prior in before):
+            if ev and not any(
+                (old := sc.evidence(prior, key)) and old["digest"] == ev["digest"]
+                for prior in before
+            ):
                 novel.add(key)
-    inherited = sc.scan(None, parents=parents, tree=tree) if parents else dict(additional_questions=[])
+    inherited = (
+        sc.scan(None, parents=parents, tree=tree)
+        if parents
+        else dict(additional_questions=[])
+    )
     debt = {tuple(q["key"]): q for q in inherited["additional_questions"]}
     selected = set(novel)
     for key, q in debt.items():
         if q["kind"] != "disposition" and any(
-                (was := sc.evidence(prior, key)) is None or was["digest"] != q["evidence"] for prior in before):
+            (was := sc.evidence(prior, key)) is None or was["digest"] != q["evidence"]
+            for prior in before
+        ):
             selected.add(key)
     questions = []
     for key in sorted(selected):
@@ -13596,8 +13915,16 @@ def par_owed(sc, parents, tree):
         origins = list(debt.get(key, {}).get("origins", []))
         if len(parents) == 2 and key in novel:
             origins.append("self")
-        questions.append(dict(id=_pdigest(list(key))[:16], key=key, kind=key[0], evidence=ev["digest"],
-                              excerpts=ev["excerpts"], origins=sorted(set(origins))))
+        questions.append(
+            dict(
+                id=_pdigest(list(key))[:16],
+                key=key,
+                kind=key[0],
+                evidence=ev["digest"],
+                excerpts=ev["excerpts"],
+                origins=sorted(set(origins)),
+            )
+        )
     return questions, inherited["additional_questions"]
 
 
@@ -13610,18 +13937,51 @@ def par_active(parents):
         return False
     if _pgit("rev-list", "--merges", "-n", "1", parents[0]):
         return True
-    return bool(_pgit("rev-list", "-n", "1", "--grep=^Reconciled: landing-v1 ", parents[0])
-                or _pgit("ls-tree", "--full-tree", parents[0], "--", PAR_ARCHIVE))
+    return bool(
+        _pgit("rev-list", "-n", "1", "--grep=^Reconciled: landing-v1 ", parents[0])
+        or _pgit("ls-tree", "--full-tree", parents[0], "--", PAR_ARCHIVE)
+    )
 
 
 # ---- discarded-change dispositions -----------------------------------------
 
 _PAR_RELATION_ATTRS = ("href", "rel", "src")
-_PAR_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+_PAR_VOID = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "source",
+    "track",
+    "wbr",
+}
 
 
-_PAR_BLOCKS = {"p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd", "pre", "blockquote",
-               "caption", "figcaption", "title", "summary"}
+_PAR_BLOCKS = {
+    "p",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "dt",
+    "dd",
+    "pre",
+    "blockquote",
+    "caption",
+    "figcaption",
+    "title",
+    "summary",
+}
 
 
 class _Passages(HTMLParser):
@@ -13653,14 +14013,20 @@ class _Passages(HTMLParser):
         return self.blocks[-1]
 
     def _relations(self, tag, a):
-        names = sorted(k for k in a if k in _PAR_RELATION_ATTRS or k == "alt" or k.startswith("data-"))
+        names = sorted(
+            k
+            for k in a
+            if k in _PAR_RELATION_ATTRS or k == "alt" or k.startswith("data-")
+        )
         rel = [f"{k}={a[k] or ''}" for k in names]
         if rel:
             self._sink().append(f" ⟨{tag} {' '.join(rel)}⟩ ")
 
     def _gap(self, tag):
         """Cells and line breaks separate words, as a reader sees them."""
-        if tag in ("td", "th", "br") and (self._owner() or any(b is not None for _, _, b in self.stack)):
+        if tag in ("td", "th", "br") and (
+            self._owner() or any(b is not None for _, _, b in self.stack)
+        ):
             self._sink().append(" ")
 
     def handle_starttag(self, tag, attrs):
@@ -13675,7 +14041,11 @@ class _Passages(HTMLParser):
             self.seen[a["id"]] = n + 1
             key = a["id"] if n == 0 else f"{a['id']}#{n + 1}"
             self.text[key] = []
-        elif tag in _PAR_BLOCKS and self._owner() is None and all(b is None for _, _, b in self.stack):
+        elif (
+            tag in _PAR_BLOCKS
+            and self._owner() is None
+            and all(b is None for _, _, b in self.stack)
+        ):
             self.blocks.append([])
             block = len(self.blocks) - 1
         self.stack.append((tag, key, block))
@@ -13701,7 +14071,11 @@ def _par_passages(path, data):
     if data is None:
         return {}
     if not path.endswith((".html", ".htm")):
-        preview = data[:200].decode(errors="replace") if b"\0" not in data[:8192] else "(binary)"
+        preview = (
+            data[:200].decode(errors="replace")
+            if b"\0" not in data[:8192]
+            else "(binary)"
+        )
         return {"(file)": hashlib.sha256(data).hexdigest() + " " + preview}
     p = _Passages()
     p.feed(data.decode(errors="replace"))
@@ -13716,12 +14090,19 @@ def _par_block_changes(base, parent):
     """Each run of unkeyed blocks a parent changed: (removed, added), matched
     by content so a block moved by an unrelated insertion is not a change."""
     import difflib
+
     sm = difflib.SequenceMatcher(None, base, parent, autojunk=False)
-    return [(tuple(base[i1:i2]), tuple(parent[j1:j2])) for op, i1, i2, j1, j2 in sm.get_opcodes() if op != "equal"]
+    return [
+        (tuple(base[i1:i2]), tuple(parent[j1:j2]))
+        for op, i1, i2, j1, j2 in sm.get_opcodes()
+        if op != "equal"
+    ]
 
 
 def _par_tree_files(tree):
-    r = subprocess.run(["git", "ls-tree", "--full-tree", "-r", "-z", tree], capture_output=True)
+    r = subprocess.run(
+        ["git", "ls-tree", "--full-tree", "-r", "-z", tree], capture_output=True
+    )
     if r.returncode:
         raise ParallelError(f"cannot list tree {tree[:12]}")
     out = {}
@@ -13753,13 +14134,19 @@ def _par_h(*parts):
 def _par_disjoint_text(base, left, right, final):
     """True only when the candidate exactly composes both sets of base-relative line edits."""
     import difflib
-    if any(data is None or b"\0" in data or len(data) > 2_000_000 for data in (base, left, right, final)):
+
+    if any(
+        data is None or b"\0" in data or len(data) > 2_000_000
+        for data in (base, left, right, final)
+    ):
         return False
     original = base.splitlines(keepends=True)
     edits = set()
     for version in (left, right):
         lines = version.splitlines(keepends=True)
-        for tag, i, j, a, b in difflib.SequenceMatcher(None, original, lines).get_opcodes():
+        for tag, i, j, a, b in difflib.SequenceMatcher(
+            None, original, lines
+        ).get_opcodes():
             if tag != "equal":
                 edits.add((i, j, tuple(lines[a:b])))
     result, offset, last_start = [], 0, -1
@@ -13780,10 +14167,14 @@ def par_dispositions(parents, tree):
     if len(parents) != 2:
         return []
     for p in parents:
-        if subprocess.run(["git", "cat-file", "-e", p + "^{commit}"], capture_output=True).returncode:
+        if subprocess.run(
+            ["git", "cat-file", "-e", p + "^{commit}"], capture_output=True
+        ).returncode:
             raise ParallelIncomplete(f"parent {p[:12]} is not in this repository")
     if _pgit("rev-parse", "--is-shallow-repository") != "false":
-        raise ParallelIncomplete("this is a shallow clone, so the merge base cannot be trusted (git fetch --unshallow)")
+        raise ParallelIncomplete(
+            "this is a shallow clone, so the merge base cannot be trusted (git fetch --unshallow)"
+        )
     bases = _pgit("merge-base", "--all", parents[0], parents[1]).split()
     if len(bases) != 1:
         raise ParallelError(f"exactly one merge base is required, found {len(bases)}")
@@ -13813,8 +14204,11 @@ def par_dispositions(parents, tree):
     for path in T[0].keys() & T[1].keys() & T["base"].keys() & T["final"].keys():
         entries = [T[side][path] for side in ("base", 0, 1, "final")]
         ids = [oid for mode, oid in entries]
-        if (not path.endswith((".html", ".htm")) and len(set(ids)) == 4
-                and all(mode.startswith("100") for mode, _ in entries)):
+        if (
+            not path.endswith((".html", ".htm"))
+            and len(set(ids)) == 4
+            and all(mode.startswith("100") for mode, _ in entries)
+        ):
             if _par_disjoint_text(*(_par_blob(oid) for oid in ids)):
                 combined.add(path)
     for i, p in enumerate(parents):
@@ -13828,24 +14222,50 @@ def par_dispositions(parents, tree):
                     continue
                 if pid == _PAR_TEXT:
                     for removed, added in _par_block_changes(bt or (), pt or ()):
-                        qid = _par_h("blocks", path, "\x1e".join(removed), "\x1e".join(added))[:16]
+                        qid = _par_h(
+                            "blocks", path, "\x1e".join(removed), "\x1e".join(added)
+                        )[:16]
                         label = (added or removed)[0]
-                        q = changes.setdefault(qid, dict(
-                            id=qid, path=path, passage=f"(text: {label[:60]})", blocks=(removed, added),
-                            base="\n".join(removed) or None, introduced="\n".join(added) or None, by=[]))
+                        q = changes.setdefault(
+                            qid,
+                            dict(
+                                id=qid,
+                                path=path,
+                                passage=f"(text: {label[:60]})",
+                                blocks=(removed, added),
+                                base="\n".join(removed) or None,
+                                introduced="\n".join(added) or None,
+                                by=[],
+                            ),
+                        )
                         q["by"].append(p)
                     continue
                 qid = _par_h("change", path, pid, bt, pt)[:16]
-                q = changes.setdefault(qid, dict(id=qid, path=path, passage=pid, base=bt, introduced=pt, by=[]))
+                q = changes.setdefault(
+                    qid,
+                    dict(id=qid, path=path, passage=pid, base=bt, introduced=pt, by=[]),
+                )
                 q["by"].append(p)
     out = []
-    for qid, q in sorted(changes.items(), key=lambda kv: (kv[1]["path"], kv[1]["passage"], kv[0])):
+    for qid, q in sorted(
+        changes.items(), key=lambda kv: (kv[1]["path"], kv[1]["passage"], kv[0])
+    ):
         if "blocks" in q:
             removed, added = q.pop("blocks")
             final = P("final", q["path"]).get(_PAR_TEXT, ())
-            sources = [P(i, q["path"]).get(_PAR_TEXT, ()) for i, parent in enumerate(parents) if parent in q["by"]]
-            q["minimum"] = {b: max(source.count(b) for source in sources) for b in added}
-            q["maximum"] = {b: min(source.count(b) for source in sources) for b in removed if b not in added}
+            sources = [
+                P(i, q["path"]).get(_PAR_TEXT, ())
+                for i, parent in enumerate(parents)
+                if parent in q["by"]
+            ]
+            q["minimum"] = {
+                b: max(source.count(b) for source in sources) for b in added
+            }
+            q["maximum"] = {
+                b: min(source.count(b) for source in sources)
+                for b in removed
+                if b not in added
+            }
             missing = [b for b, count in q["minimum"].items() if final.count(b) < count]
             back = [b for b, count in q["maximum"].items() if final.count(b) > count]
             if not missing and not back:
@@ -13857,8 +14277,19 @@ def par_dispositions(parents, tree):
             else:
                 kind = "dropped" if missing else "superseded"
             present = [b for b in dict.fromkeys(removed + added) if b in final]
-            q.update(final="\n".join(present) or None, kind=kind, base_commit=bases[0],
-                     digest=_par_h("evidence", qid, *[f"{b}\x1f{final.count(b)}" for b in dict.fromkeys(removed + added)]))
+            q.update(
+                final="\n".join(present) or None,
+                kind=kind,
+                base_commit=bases[0],
+                digest=_par_h(
+                    "evidence",
+                    qid,
+                    *[
+                        f"{b}\x1f{final.count(b)}"
+                        for b in dict.fromkeys(removed + added)
+                    ],
+                ),
+            )
             out.append(q)
             continue
         ft = P("final", q["path"]).get(q["passage"])
@@ -13872,7 +14303,12 @@ def par_dispositions(parents, tree):
             kind = "reverted"
         else:
             kind = "superseded"
-        q.update(final=ft, kind=kind, base_commit=bases[0], digest=_par_h("evidence", qid, ft))
+        q.update(
+            final=ft,
+            kind=kind,
+            base_commit=bases[0],
+            digest=_par_h("evidence", qid, ft),
+        )
         out.append(q)
     return out
 
@@ -13885,10 +14321,17 @@ def par_origin(q, limit=500):
     ambiguous merge, text outside id'd elements, or a change both parents made
     leave the source parent alone as the accurate attribution. Display only;
     records bind to the merge's parents and tree, never to this."""
-    if q["passage"].startswith(("(text", "(git ", "(submodule ", "(symlink ")) or len(q["by"]) != 1:
+    if (
+        q["passage"].startswith(("(text", "(git ", "(submodule ", "(symlink "))
+        or len(q["by"]) != 1
+    ):
         return None
     parent, path, pid = q["by"][0], q["path"], q["passage"]
-    r = subprocess.run(["git", "rev-list", "--parents", f"{q['base_commit']}..{parent}"], capture_output=True, text=True)
+    r = subprocess.run(
+        ["git", "rev-list", "--parents", f"{q['base_commit']}..{parent}"],
+        capture_output=True,
+        text=True,
+    )
     lines = r.stdout.split("\n") if not r.returncode else []
     lines = [l.split() for l in lines if l.strip()]
     if not lines or len(lines) > limit:
@@ -13897,7 +14340,11 @@ def par_origin(q, limit=500):
 
     def text(rev):
         if rev not in seen:
-            b = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{rev}:{path}"], capture_output=True, text=True)
+            b = subprocess.run(
+                ["git", "rev-parse", "-q", "--verify", f"{rev}:{path}"],
+                capture_output=True,
+                text=True,
+            )
             oid = b.stdout.strip() if not b.returncode else None
             seen[rev] = _par_passages(path, _par_blob(oid)).get(pid) if oid else None
         return seen[rev]
@@ -13944,13 +14391,17 @@ def par_merge_notice():
             return []
         unmerged = _pgit("diff", "--name-only", "--diff-filter=U").split()
         if unmerged:
-            return [f"{title('MERGE PAUSED')} — conflicts unresolved in {', '.join(unmerged)}; "
-                    "resolve and stage them, then run start again to see what the result drops"]
+            return [
+                f"{title('MERGE PAUSED')} — conflicts unresolved in {', '.join(unmerged)}; "
+                "resolve and stage them, then run start again to see what the result drops"
+            ]
         parents, tree = par_staged_basis()
     except ParallelError as e:
         first = str(e).splitlines()[0] if str(e) else "unreadable"
-        return [f"{title('MERGE PAUSED')} — the staged result cannot be read yet ({first}); "
-                "stage it, then run start again to see what it drops"]
+        return [
+            f"{title('MERGE PAUSED')} — the staged result cannot be read yet ({first}); "
+            "stage it, then run start again to see what it drops"
+        ]
     label = {}
     for name, sha in zip(("HEAD", "MERGE_HEAD"), parents):
         subject = _pgit("log", "-1", "--format=%s", sha, check=False).stdout.strip()
@@ -13962,24 +14413,38 @@ def par_merge_notice():
         lines.append(f"  what the staged result drops is unknown: {e}")
         return lines
     if not drops:
-        lines.append("  The staged result keeps every change either parent made since their merge base.")
+        lines.append(
+            "  The staged result keeps every change either parent made since their merge base."
+        )
         return lines
     n = len(drops)
-    lines.append(f"  The staged result omits {n} change{'s' if n != 1 else ''} a parent made since their "
-                 f"merge base {drops[0]['base_commit'][:7]}. Was {'that' if n == 1 else 'each'} intentional?")
+    lines.append(
+        f"  The staged result omits {n} change{'s' if n != 1 else ''} a parent made since their "
+        f"merge base {drops[0]['base_commit'][:7]}. Was {'that' if n == 1 else 'each'} intentional?"
+    )
     for q in drops:
-        where = f"{q['path']}#{q['passage']}" if not q["passage"].startswith("(text") else f"{q['path']} {q['passage']}"
+        where = (
+            f"{q['path']}#{q['passage']}"
+            if not q["passage"].startswith("(text")
+            else f"{q['path']} {q['passage']}"
+        )
         by = " and ".join(label.get(b, b[:7]).split(" (")[0] for b in q["by"])
         deleted = q["kind"].startswith("deletion")
         origin = _par_origin_label(q)
-        made = f", {'deleted' if deleted else 'introduced'} by {origin}" if origin else ""
-        lines.append(f"    {where} — {'absent from' if deleted else 'present in'} {by}{made}; {_PAR_NOTICE_KIND[q['kind']]}")
+        made = (
+            f", {'deleted' if deleted else 'introduced'} by {origin}" if origin else ""
+        )
+        lines.append(
+            f"    {where} — {'absent from' if deleted else 'present in'} {by}{made}; {_PAR_NOTICE_KIND[q['kind']]}"
+        )
         excerpt = _par_excerpt(q["base"] if deleted else q["introduced"])
         if excerpt:
-            lines.append(f"      \"{excerpt}\"")
-    lines.append("  Either answer is ordinary: if a loss was not meant, restore it and restage; if it was, "
-                 "leave it out. reconcile asks once per change still dropped and records the answer "
-                 "against the tree you commit.")
+            lines.append(f'      "{excerpt}"')
+    lines.append(
+        "  Either answer is ordinary: if a loss was not meant, restore it and restage; if it was, "
+        "leave it out. reconcile asks once per change still dropped and records the answer "
+        "against the tree you commit."
+    )
     return lines
 
 
@@ -13991,30 +14456,52 @@ def par_ref_problem(tree, ref):
     if not sep:
         path, frag = "", ref
     for p, (mode, oid) in _par_tree_files(tree).items():
-        if (mode.startswith("100") and p.endswith((".html", ".htm")) and (not path or p == path)
-                and frag != _PAR_TEXT and frag in _par_passages(p, _par_blob(oid))):
+        if (
+            mode.startswith("100")
+            and p.endswith((".html", ".htm"))
+            and (not path or p == path)
+            and frag != _PAR_TEXT
+            and frag in _par_passages(p, _par_blob(oid))
+        ):
             return None
     return f"--ref {ref}: no element with that id in the candidate tree"
 
 
 def par_disposition_line(q, parents, tree, ref, reason):
-    return (f"Reconciled: disposition-v1 {q['id']} {','.join(parents)} {tree} {q['digest']} {ref} — "
-            + " ".join(reason.split()))
+    return (
+        f"Reconciled: disposition-v1 {q['id']} {','.join(parents)} {tree} {q['digest']} {ref} — "
+        + " ".join(reason.split())
+    )
 
 
 def par_assessment_line(q, parents, tree, detail):
-    return ("Reconciled: assessment-v1 " + (",".join(parents) or "-") + " " + tree + " " + q["evidence"] + " "
-            + (",".join(sorted(q["origins"])) or "-") + " — " + detail)
+    return (
+        "Reconciled: assessment-v1 "
+        + (",".join(parents) or "-")
+        + " "
+        + tree
+        + " "
+        + q["evidence"]
+        + " "
+        + (",".join(sorted(q["origins"])) or "-")
+        + " — "
+        + detail
+    )
 
 
 # ---- the board ------------------------------------------------------------
 
 
 def par_board_path():
-    p = os.environ.get("LSPEC_BOARD") or _pgit("config", "lspec.board", check=False).stdout.strip()
+    p = (
+        os.environ.get("LSPEC_BOARD")
+        or _pgit("config", "lspec.board", check=False).stdout.strip()
+    )
     if p:
         return os.path.abspath(p)
-    return os.path.join(os.path.abspath(_pgit("rev-parse", "--git-common-dir")), "lspec", "board.html")
+    return os.path.join(
+        os.path.abspath(_pgit("rev-parse", "--git-common-dir")), "lspec", "board.html"
+    )
 
 
 def _par_remotes():
@@ -14024,13 +14511,23 @@ def _par_remotes():
 def par_check_solo():
     """Changing request mode cannot abandon a known shared lease."""
     tasks, _ = par_load_valid()
-    if any(row["state"] in PAR_LIVE and (row["owner"] != par_session() or row.get("remote"))
-           for row in tasks.values()):
-        raise ParallelError("a live task already has a shared or different owner; continue with shared coordination")
+    if any(
+        row["state"] in PAR_LIVE
+        and (row["owner"] != par_session() or row.get("remote"))
+        for row in tasks.values()
+    ):
+        raise ParallelError(
+            "a live task already has a shared or different owner; continue with shared coordination"
+        )
     for remote in par_cached_sources():
-        if any(row.get("bad") or row.get("state", "active") in PAR_LIVE for row in par_read_claim_refs(remote).values()):
-            raise ParallelError(f"the last observation of {remote!r} includes a live or unreadable claim; "
-                                "refresh shared coordination before declaring a single writer")
+        if any(
+            row.get("bad") or row.get("state", "active") in PAR_LIVE
+            for row in par_read_claim_refs(remote).values()
+        ):
+            raise ParallelError(
+                f"the last observation of {remote!r} includes a live or unreadable claim; "
+                "refresh shared coordination before declaring a single writer"
+            )
 
 
 def par_solo_request():
@@ -14042,7 +14539,10 @@ def par_claim_remote():
     """The announcement publisher and preferred enrolled publisher for repairs."""
     if par_solo_request():
         return None
-    configured = os.environ.get("LSPEC_CLAIM_REMOTE") or _pgit("config", "lspec.claimremote", check=False).stdout.strip()
+    configured = (
+        os.environ.get("LSPEC_CLAIM_REMOTE")
+        or _pgit("config", "lspec.claimremote", check=False).stdout.strip()
+    )
     if configured:
         return None if configured == "none" else configured
     return par_push_remote()
@@ -14057,11 +14557,19 @@ def par_push_remote():
         if configured:
             return configured
     for spec in ("@{push}", "@{u}"):
-        up = _pgit("rev-parse", "--abbrev-ref", "--symbolic-full-name", spec, check=False)
-        name = up.stdout.strip().split("/", 1)[0] if up.returncode == 0 and "/" in up.stdout else ""
+        up = _pgit(
+            "rev-parse", "--abbrev-ref", "--symbolic-full-name", spec, check=False
+        )
+        name = (
+            up.stdout.strip().split("/", 1)[0]
+            if up.returncode == 0 and "/" in up.stdout
+            else ""
+        )
         if name in remotes:
             return name
-    return "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+    return (
+        "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+    )
 
 
 def par_claim_sources():
@@ -14070,10 +14578,16 @@ def par_claim_sources():
     configured remote, so a fork contributor sees upstream's board and an
     upstream participant who adds a fork as a remote sees the fork's."""
     write = par_claim_remote()
-    if write is None and (par_solo_request() or os.environ.get("LSPEC_CLAIM_REMOTE") == "none"
-                          or _pgit("config", "lspec.claimremote", check=False).stdout.strip() == "none"):
+    if write is None and (
+        par_solo_request()
+        or os.environ.get("LSPEC_CLAIM_REMOTE") == "none"
+        or _pgit("config", "lspec.claimremote", check=False).stdout.strip() == "none"
+    ):
         return []
-    configured = os.environ.get("LSPEC_CLAIM_REMOTES") or _pgit("config", "lspec.claimremotes", check=False).stdout.strip()
+    configured = (
+        os.environ.get("LSPEC_CLAIM_REMOTES")
+        or _pgit("config", "lspec.claimremotes", check=False).stdout.strip()
+    )
     rest = configured.split() if configured else _par_remotes()
     return list(dict.fromkeys(([write] if write else []) + rest))
 
@@ -14083,13 +14597,21 @@ PAR_REPAIR_REMOTES = ".lspec/repair-remotes"
 
 def par_project_tip(project):
     """Use the advertised HEAD, including newly initialized bare repositories."""
+
     def advertised(pattern):
-        result = subprocess.run(["git", "ls-remote", "--", project, pattern], capture_output=True, text=True,
-                                timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
-                                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        result = subprocess.run(
+            ["git", "ls-remote", "--", project, pattern],
+            capture_output=True,
+            text=True,
+            timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
+            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+        )
         if result.returncode:
             raise ParallelError("cannot read the project repository")
-        return {ref: oid for oid, ref in (line.split() for line in result.stdout.splitlines())}
+        return {
+            ref: oid
+            for oid, ref in (line.split() for line in result.stdout.splitlines())
+        }
 
     tip = advertised("HEAD").get("HEAD")
     if not tip:
@@ -14101,10 +14623,14 @@ def par_project_tip(project):
         if not tip and len(heads) == 1:
             tip = next(iter(heads.values()))
         if not tip:
-            raise ParallelError("set the project repository's default branch to locate its repair policy")
+            raise ParallelError(
+                "set the project repository's default branch to locate its repair policy"
+            )
     if _pgit("cat-file", "-e", tip + "^{commit}", check=False).returncode:
         if not _par_fetch_refs(project, f"+{tip}:refs/lspec/project-heads/{project}"):
-            raise ParallelError("cannot fetch the project revision containing the repair policy")
+            raise ParallelError(
+                "cannot fetch the project revision containing the repair policy"
+            )
     return tip
 
 
@@ -14114,11 +14640,19 @@ def par_repair_network(sources):
     if not sources:
         return [], [], []
     remotes = _par_remotes()
-    configured = _pgit("config", "--get", "lspec.projectremote", check=False).stdout.strip()
-    project = configured or next((r for r in ("upstream", "origin") if r in remotes),
-                                 remotes[0] if len(remotes) == 1 else None)
+    configured = _pgit(
+        "config", "--get", "lspec.projectremote", check=False
+    ).stdout.strip()
+    project = configured or next(
+        (r for r in ("upstream", "origin") if r in remotes),
+        remotes[0] if len(remotes) == 1 else None,
+    )
     if project not in remotes:
-        return sources, [], ["project remote (set lspec.projectremote to the project repository)"]
+        return (
+            sources,
+            [],
+            ["project remote (set lspec.projectremote to the project repository)"],
+        )
     observed = list(dict.fromkeys([project, *sources]))
     try:
         tip = par_project_tip(project)
@@ -14135,9 +14669,13 @@ def par_repair_network(sources):
             location = line.strip()
             if not location or location.startswith("#"):
                 continue
-            name = project if location == "." else aliases.get(_par_location_id(location))
+            name = (
+                project if location == "." else aliases.get(_par_location_id(location))
+            )
             if not name:
-                raise ParallelError(f"add a Git remote for {location} listed in {PAR_REPAIR_REMOTES}")
+                raise ParallelError(
+                    f"add a Git remote for {location} listed in {PAR_REPAIR_REMOTES}"
+                )
             if name not in publishers:
                 publishers.append(name)
         if not publishers:
@@ -14191,7 +14729,9 @@ def par_load():
                 if len(c) != len(PAR_FIELDS) + 1:
                     raise ValueError(f"task-{rid} has {len(c)} cells")
                 r = dict(zip(PAR_FIELDS, c[1:]))
-                if r["submission_json"] and not isinstance(json.loads(r["submission_json"]), dict):
+                if r["submission_json"] and not isinstance(
+                    json.loads(r["submission_json"]), dict
+                ):
                     raise ValueError("invalid submission")
                 r["gen"] = int(r["gen"])
                 r["kind"] = r["kind"] or "repair"
@@ -14203,7 +14743,16 @@ def par_load():
             else:
                 if len(c) != 6:
                     raise ValueError(f"event {rid} has {len(c)} cells")
-                events.append(dict(seq=int(rid), time=c[1], task=c[2], session=c[3], gen=int(c[4]), move=c[5]))
+                events.append(
+                    dict(
+                        seq=int(rid),
+                        time=c[1],
+                        task=c[2],
+                        session=c[3],
+                        gen=int(c[4]),
+                        move=c[5],
+                    )
+                )
         except ValueError as e:
             raise ParallelError(f"the board is invalid: {e}")
     return tasks, events
@@ -14211,17 +14760,47 @@ def par_load():
 
 def par_save(tasks, events):
     e = html.escape
-    out = _PAR_HEAD + '<h2 id="tasks">Tasks</h2>\n<table><tr><th>Task</th>' + "".join(
-        f"<th>{h}</th>" for h in ("Owner session", "Generation", "Branch", "Basis", "Covers", "Starting evidence",
-                                  "Intent", "State", "Proof", "Done when", "Remote claim", "Kind", "Target", "Publisher", "Submission", "Automatic claim")) + "</tr>\n"
+    out = (
+        _PAR_HEAD
+        + '<h2 id="tasks">Tasks</h2>\n<table><tr><th>Task</th>'
+        + "".join(
+            f"<th>{h}</th>"
+            for h in (
+                "Owner session",
+                "Generation",
+                "Branch",
+                "Basis",
+                "Covers",
+                "Starting evidence",
+                "Intent",
+                "State",
+                "Proof",
+                "Done when",
+                "Remote claim",
+                "Kind",
+                "Target",
+                "Publisher",
+                "Submission",
+                "Automatic claim",
+            )
+        )
+        + "</tr>\n"
+    )
     for tid, r in tasks.items():
-        out += f'<tr id="task-{e(tid)}"><td><code>task-{e(tid)}</code></td>' + "".join(
-            f"<td>{e(str(r.get(f, '')))}</td>" for f in PAR_FIELDS) + "</tr>\n"
-    out += ('</table>\n<h2 id="events">Events</h2>\n<table><tr><th>#</th><th>Time</th><th>Task</th>'
-            "<th>Session</th><th>Generation</th><th>Move</th></tr>\n")
+        out += (
+            f'<tr id="task-{e(tid)}"><td><code>task-{e(tid)}</code></td>'
+            + "".join(f"<td>{e(str(r.get(f, '')))}</td>" for f in PAR_FIELDS)
+            + "</tr>\n"
+        )
+    out += (
+        '</table>\n<h2 id="events">Events</h2>\n<table><tr><th>#</th><th>Time</th><th>Task</th>'
+        "<th>Session</th><th>Generation</th><th>Move</th></tr>\n"
+    )
     for ev in events:
-        out += (f'<tr id="ev-{ev["seq"]}"><td>{ev["seq"]}</td><td>{e(ev["time"])}</td><td>{e(ev["task"])}</td>'
-                f'<td>{e(ev["session"])}</td><td>{ev["gen"]}</td><td>{e(ev["move"])}</td></tr>\n')
+        out += (
+            f'<tr id="ev-{ev["seq"]}"><td>{ev["seq"]}</td><td>{e(ev["time"])}</td><td>{e(ev["task"])}</td>'
+            f'<td>{e(ev["session"])}</td><td>{ev["gen"]}</td><td>{e(ev["move"])}</td></tr>\n'
+        )
     out += "</table>\n</main></body></html>\n"
     p = par_board_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -14232,8 +14811,16 @@ def par_save(tasks, events):
 
 
 def par_log(events, task, gen, move):
-    events.append(dict(seq=len(events) + 1, time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                       task=task, session=par_session(), gen=gen, move=move))
+    events.append(
+        dict(
+            seq=len(events) + 1,
+            time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            task=task,
+            session=par_session(),
+            gen=gen,
+            move=move,
+        )
+    )
 
 
 def par_problems(tasks, events):
@@ -14244,7 +14831,9 @@ def par_problems(tasks, events):
         if r["state"] in PAR_LIVE and r.get("kind", "repair") == "repair":
             # Two live owners of one repair is the conflict; ordinary work may overlap.
             if r["covers"] in seen:
-                out.append(f"task-{tid} and task-{seen[r['covers']]} are both live with identical coverage")
+                out.append(
+                    f"task-{tid} and task-{seen[r['covers']]} are both live with identical coverage"
+                )
             seen[r["covers"]] = tid
         if r["state"] == "landed" and not re.search(r"\b[0-9a-f]{7,40}\b", r["proof"]):
             out.append(f"task-{tid}: landed without an observed commit")
@@ -14257,19 +14846,31 @@ def par_problems(tasks, events):
             want = gen.get(t, 0) + 1
             jump = "remote gen" in ev["move"]
             if (ev["gen"] < want) if jump else (ev["gen"] != want):
-                out.append(f"event {ev['seq']}: generation {ev['gen']} for task-{t}, expected {want}")
+                out.append(
+                    f"event {ev['seq']}: generation {ev['gen']} for task-{t}, expected {want}"
+                )
             if ev["move"].startswith("claim") and state.get(t) in PAR_LIVE:
-                out.append(f"event {ev['seq']}: claim over a live task-{t} without takeover")
+                out.append(
+                    f"event {ev['seq']}: claim over a live task-{t} without takeover"
+                )
             state[t], gen[t], owner[t] = "active", ev["gen"], ev["session"]
         else:
             a, _, b = ev["move"].partition(" -> ")
             if state.get(t) != a or b not in PAR_NEXT.get(a, ()):
-                out.append(f"event {ev['seq']}: illegal move {ev['move']!r} for task-{t} in state {state.get(t)}")
+                out.append(
+                    f"event {ev['seq']}: illegal move {ev['move']!r} for task-{t} in state {state.get(t)}"
+                )
             if ev["gen"] != gen.get(t) or ev["session"] != owner.get(t):
-                out.append(f"event {ev['seq']}: move by a session or generation that does not own task-{t}")
+                out.append(
+                    f"event {ev['seq']}: move by a session or generation that does not own task-{t}"
+                )
             state[t] = b
     for tid, r in tasks.items():
-        if state.get(tid) != r["state"] or gen.get(tid) != r["gen"] or owner.get(tid) != r["owner"]:
+        if (
+            state.get(tid) != r["state"]
+            or gen.get(tid) != r["gen"]
+            or owner.get(tid) != r["owner"]
+        ):
             out.append(f"task-{tid}: row does not match its event history")
     return out
 
@@ -14292,7 +14893,9 @@ def _par_os_lock():
         try:
             import msvcrt
         except ImportError:
-            raise ParallelError("this platform offers no operating-system file lock; the board cannot be changed")
+            raise ParallelError(
+                "this platform offers no operating-system file lock; the board cannot be changed"
+            )
 
         def try_lock(fd):
             os.lseek(fd, 0, os.SEEK_SET)
@@ -14301,8 +14904,11 @@ def _par_os_lock():
         def unlock(fd):
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
         return try_lock, unlock
-    return (lambda fd: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)), (lambda fd: fcntl.flock(fd, fcntl.LOCK_UN))
+    return (lambda fd: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)), (
+        lambda fd: fcntl.flock(fd, fcntl.LOCK_UN)
+    )
 
 
 class ParLock:
@@ -14322,7 +14928,9 @@ class ParLock:
             except OSError:
                 if time.time() > deadline:
                     os.close(self.fd)
-                    raise ParallelError("the board is locked by another session; not changed. Try again.")
+                    raise ParallelError(
+                        "the board is locked by another session; not changed. Try again."
+                    )
                 time.sleep(0.05)
         return self
 
@@ -14335,10 +14943,24 @@ class ParLock:
 
 def _par_fetch_refs(remote, *refspecs):
     try:
-        r = subprocess.run(["git", "fetch", "-q", "--no-write-fetch-head", "--no-auto-maintenance",
-                            "--no-recurse-submodules", "--prune", "--no-tags", remote, *refspecs],
-                           capture_output=True, text=True, timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
-                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        r = subprocess.run(
+            [
+                "git",
+                "fetch",
+                "-q",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-recurse-submodules",
+                "--prune",
+                "--no-tags",
+                remote,
+                *refspecs,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
+            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+        )
         return r.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -14354,15 +14976,21 @@ def par_remote_claims(remote):
 def par_read_claim_refs(remote):
     seen = f"{PAR_SEEN}/{remote}"
     out = {}
-    for line in _pgit("for-each-ref", "--format=%(objectname) %(refname)", seen).splitlines():
+    for line in _pgit(
+        "for-each-ref", "--format=%(objectname) %(refname)", seen
+    ).splitlines():
         sha, ref = line.split(" ", 1)
-        tid = ref[len(seen) + 1:]
+        tid = ref[len(seen) + 1 :]
         try:
             record = json.loads(_pgit("cat-file", "blob", sha))
             fields = ("session", "branch", "basis", "covers", "intent", "done")
-            if (not isinstance(record, dict) or record.get("task") != tid
-                    or not all(isinstance(record.get(k), str) and record[k] for k in fields)
-                    or type(record.get("gen")) is not int or record["gen"] < 1):
+            if (
+                not isinstance(record, dict)
+                or record.get("task") != tid
+                or not all(isinstance(record.get(k), str) and record[k] for k in fields)
+                or type(record.get("gen")) is not int
+                or record["gen"] < 1
+            ):
                 raise ValueError("invalid claim")
             state = "active"
             for move in record.get("moves", []):
@@ -14373,7 +15001,9 @@ def par_read_claim_refs(remote):
                 raise ValueError("inconsistent remote task state")
             if record.get("kind", "repair") not in ("work", "repair"):
                 raise ValueError("unknown kind")
-            out[tid] = dict(record, sha=sha, kind=record.get("kind", "repair"), via=remote)
+            out[tid] = dict(
+                record, sha=sha, kind=record.get("kind", "repair"), via=remote
+            )
         except (ParallelError, ValueError, TypeError):
             out[tid] = dict(sha=sha, bad=True, via=remote)
     return out
@@ -14382,13 +15012,19 @@ def par_read_claim_refs(remote):
 def _par_order(c):
     """Use generations and stable publication IDs across forks with different clocks."""
     state = c.get("state", "active")
-    return (-c["gen"], 0 if state == "landed" else 2 if state == "released" else 1,
-            c.get("nonce", ""), c.get("session", ""), -len(c.get("moves", [])), c["sha"])
+    return (
+        -c["gen"],
+        0 if state == "landed" else 2 if state == "released" else 1,
+        c.get("nonce", ""),
+        c.get("session", ""),
+        -len(c.get("moves", [])),
+        c["sha"],
+    )
 
 
 def par_cached_sources():
     refs = _pgit("for-each-ref", "--format=%(refname)", PAR_SEEN).splitlines()
-    return sorted({ref[len(PAR_SEEN) + 1:].rsplit("/", 1)[0] for ref in refs})
+    return sorted({ref[len(PAR_SEEN) + 1 :].rsplit("/", 1)[0] for ref in refs})
 
 
 def par_all_claims(sources=None):
@@ -14402,7 +15038,9 @@ def par_all_claims(sources=None):
         # Disabling the transport cannot release a live lease already seen here.
         for remote in par_cached_sources():
             for tid, row in par_read_claim_refs(remote).items():
-                if tid.startswith("repair-") and (row.get("bad") or row.get("state", "active") in PAR_LIVE):
+                if tid.startswith("repair-") and (
+                    row.get("bad") or row.get("state", "active") in PAR_LIVE
+                ):
                     merged[tid] = dict(row, bad=True, offline=True)
         return merged, unknown
     observed = {}
@@ -14422,31 +15060,72 @@ def par_all_claims(sources=None):
         first = ranked[0]
         merged[tid] = first
         if first.get("state", "active") in PAR_LIVE:
-            competing = next((row for row in ranked if row["gen"] == first["gen"]
-                              and row.get("state", "active") in PAR_LIVE and row["session"] != first["session"]), None)
+            competing = next(
+                (
+                    row
+                    for row in ranked
+                    if row["gen"] == first["gen"]
+                    and row.get("state", "active") in PAR_LIVE
+                    and row["session"] != first["session"]
+                ),
+                None,
+            )
             if competing:
-                merged[tid] = dict(first, contested=dict(session=competing["session"], via=competing["via"]))
+                merged[tid] = dict(
+                    first,
+                    contested=dict(session=competing["session"], via=competing["via"]),
+                )
     return merged, unknown
 
 
 def par_push_claim(remote, tid, payload, lease):
-    blob = _pgit("hash-object", "-w", "--stdin", stdin=json.dumps(payload, indent=1) + "\n")
-    r = _pgit("push", "-q", f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}", remote,
-              f"{blob}:{PAR_CLAIMS}/{tid}", check=False)
+    blob = _pgit(
+        "hash-object", "-w", "--stdin", stdin=json.dumps(payload, indent=1) + "\n"
+    )
+    r = _pgit(
+        "push",
+        "-q",
+        f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}",
+        remote,
+        f"{blob}:{PAR_CLAIMS}/{tid}",
+        check=False,
+    )
     return (blob if r.returncode == 0 else None), (r.stdout + r.stderr).strip()
 
 
 def par_delete_claim(remote, tid, lease):
-    return _pgit("push", "-q", f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}", remote,
-                 f":{PAR_CLAIMS}/{tid}", check=False).returncode == 0
+    return (
+        _pgit(
+            "push",
+            "-q",
+            f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}",
+            remote,
+            f":{PAR_CLAIMS}/{tid}",
+            check=False,
+        ).returncode
+        == 0
+    )
 
 
 def par_repair_identity(q):
     origins = sorted(o for o in q["origins"] if o not in ("self", "review"))
     if q.get("kind") == "review":
-        tid = "repair-" + hashlib.sha256(("review\n" + "\x00".join(q["key"])).encode()).hexdigest()[:12]
-        return tid, f"review {q['id']}: {' <-> '.join(q['key'][1:])} (an owed depends-on review)"
-    tid = "repair-" + hashlib.sha256(("\n".join(origins) + "\n" + "\x00".join(q["key"])).encode()).hexdigest()[:12]
+        tid = (
+            "repair-"
+            + hashlib.sha256(("review\n" + "\x00".join(q["key"])).encode()).hexdigest()[
+                :12
+            ]
+        )
+        return (
+            tid,
+            f"review {q['id']}: {' <-> '.join(q['key'][1:])} (an owed depends-on review)",
+        )
+    tid = (
+        "repair-"
+        + hashlib.sha256(
+            ("\n".join(origins) + "\n" + "\x00".join(q["key"])).encode()
+        ).hexdigest()[:12]
+    )
     covers = f"obligation {q['id']}: {' <-> '.join(q['key'][1:])} (from merge {', '.join(o[:12] for o in origins) or 'none'})"
     return tid, covers
 
@@ -14493,19 +15172,32 @@ def par_review_repairs(col):
         if r["kind"] == "unknown":
             continue
         q = par_typed_repair(r)
-        q["excerpts"] = {addr(*r["dependent"]): f"owes review: {addr(*r['target'])} changed"}
+        q["excerpts"] = {
+            addr(*r["dependent"]): f"owes review: {addr(*r['target'])} changed"
+        }
         out.setdefault(q["id"], q)
     return list(out.values())
 
 
 def par_stale_repair(q, row):
     """A closed generation cannot be reopened from the same pre-landing evidence."""
-    if not row or row.get("state") != "landed" or not q.get("evidence") or row.get("start_evidence") != q["evidence"]:
+    if (
+        not row
+        or row.get("state") != "landed"
+        or not q.get("evidence")
+        or row.get("start_evidence") != q["evidence"]
+    ):
         return None
     proof = row.get("proof", "")
-    revision = (re.search(r"; target revision ([0-9a-f]{40})", proof)
-                or re.search(r" observed in \S+ at ([0-9a-f]{12}):", proof))
-    if revision and _pgit("merge-base", "--is-ancestor", revision[1], "HEAD", check=False).returncode:
+    revision = re.search(r"; target revision ([0-9a-f]{40})", proof) or re.search(
+        r" observed in \S+ at ([0-9a-f]{12}):", proof
+    )
+    if (
+        revision
+        and _pgit(
+            "merge-base", "--is-ancestor", revision[1], "HEAD", check=False
+        ).returncode
+    ):
         return f"this repair already landed; integrate the recorded target revision {revision[1]} before reassessing"
     return None
 
@@ -14516,7 +15208,10 @@ def par_ownership(q, tasks, rc, unknown=(), publishers=()):
     if tasks is None:
         return "unknown", "the board cannot be read"
     if unknown:
-        return "unknown", f"claim remote {', '.join(repr(u) for u in unknown)} cannot be read"
+        return (
+            "unknown",
+            f"claim remote {', '.join(repr(u) for u in unknown)} cannot be read",
+        )
     r = tasks.get(tid)
     held = (rc or {}).get(tid)
     me = par_session()
@@ -14526,49 +15221,99 @@ def par_ownership(q, tasks, rc, unknown=(), publishers=()):
         return "unknown", stale
     if held:
         if held.get("offline"):
-            return "unknown", f"task-{tid} had a live claim on {held['via']!r}; restore shared coordination"
+            return (
+                "unknown",
+                f"task-{tid} had a live claim on {held['via']!r}; restore shared coordination",
+            )
         if held.get("bad"):
             return "unknown", f"unreadable remote claim for task-{tid}"
         if held.get("contested"):
-            return "unknown", f"contested claim on task-{tid}; resolve ownership before answering"
+            return (
+                "unknown",
+                f"contested claim on task-{tid}; resolve ownership before answering",
+            )
         if held.get("state", "active") not in PAR_LIVE:
             return "unclaimed", f"task-{tid} (generation {held['gen']} is closed)"
         if publishers and held.get("via") not in publishers:
-            return "unknown", f"release the old claim for task-{tid} or agree a takeover on a project-listed publisher"
-        if (q.get("evidence") and held.get("start_evidence") and held["start_evidence"] not in evidence):
-            return "unknown", f"evidence changed since task-{tid} was claimed; release or agree a takeover"
+            return (
+                "unknown",
+                f"release the old claim for task-{tid} or agree a takeover on a project-listed publisher",
+            )
+        if (
+            q.get("evidence")
+            and held.get("start_evidence")
+            and held["start_evidence"] not in evidence
+        ):
+            return (
+                "unknown",
+                f"evidence changed since task-{tid} was claimed; release or agree a takeover",
+            )
         if held["session"] == me:
-            if r and r["owner"] == me and r["state"] in PAR_LIVE and r["remote"] == held["sha"]:
+            if (
+                r
+                and r["owner"] == me
+                and r["state"] in PAR_LIVE
+                and r["remote"] == held["sha"]
+            ):
                 return "mine", f"task-{tid} [{r['state']}] gen {r['gen']}"
             return "unknown", f"recover task-{tid} with lspec claim before continuing"
-        return "other", (f"session {held['session']} via {held.get('via')!r} (task-{tid}, gen {held['gen']}, "
-                         f"{held.get('state', 'active')} on {held['branch']}): {held.get('proof') or held['intent']}")
+        return "other", (
+            f"session {held['session']} via {held.get('via')!r} (task-{tid}, gen {held['gen']}, "
+            f"{held.get('state', 'active')} on {held['branch']}): {held.get('proof') or held['intent']}"
+        )
     if r and r["state"] in PAR_LIVE:
-        if q.get("evidence") and r.get("start_evidence") and r["start_evidence"] not in evidence:
-            return "unknown", f"evidence changed since task-{tid} was claimed; release or agree a takeover"
+        if (
+            q.get("evidence")
+            and r.get("start_evidence")
+            and r["start_evidence"] not in evidence
+        ):
+            return (
+                "unknown",
+                f"evidence changed since task-{tid} was claimed; release or agree a takeover",
+            )
         if publishers and not r["remote"]:
-            return "unknown", f"release local task-{tid} and claim it on a project-listed publisher"
+            return (
+                "unknown",
+                f"release local task-{tid} and claim it on a project-listed publisher",
+            )
         if r["owner"] == me:
             if r["remote"]:
-                return "unknown", f"task-{tid} was published; restore access to its claim remote and refresh ownership"
+                return (
+                    "unknown",
+                    f"task-{tid} was published; restore access to its claim remote and refresh ownership",
+                )
             return "mine", f"task-{tid} [{r['state']}] gen {r['gen']}"
-        return "other", f"session {r['owner']} (task-{tid}, {r['state']}, gen {r['gen']}): {r['intent']}"
+        return (
+            "other",
+            f"session {r['owner']} (task-{tid}, {r['state']}, gen {r['gen']}): {r['intent']}",
+        )
     return "unclaimed", f"task-{tid}"
 
 
 def par_typed_repair(row):
     key = par_review_key(row)
-    return dict(id=_pdigest(list(key))[:16], key=key, kind="review", origins=["review"],
-                evidence=_pdigest([row.get("baseline"), row.get("kind"), row.get("note")]))
+    return dict(
+        id=_pdigest(list(key))[:16],
+        key=key,
+        kind="review",
+        origins=["review"],
+        evidence=_pdigest([row.get("baseline"), row.get("kind"), row.get("note")]),
+    )
 
 
 def par_require_repair_clear(main, tid, row, revision, rewritten=False):
     if row.get("kind", "repair") != "repair" or not tid.startswith("repair-"):
         return
     basis = row["basis"]
-    if not rewritten and _pgit("merge-base", "--is-ancestor", basis, revision, check=False).returncode:
+    if (
+        not rewritten
+        and _pgit(
+            "merge-base", "--is-ancestor", basis, revision, check=False
+        ).returncode
+    ):
         raise ParallelError("the revision does not descend from the repair claim")
     if row["covers"].startswith("review "):
+
         def repairs_at(rev):
             col = Collection(main, basis=rev)
             if col.read_fails or col.main not in col.specs:
@@ -14577,24 +15322,42 @@ def par_require_repair_clear(main, tid, row, revision, rewritten=False):
             if any(r["kind"] == "unknown" for r in rows):
                 raise ParallelError("review history is unknown at " + rev)
             return [par_typed_repair(r) for r in rows]
+
     else:
         scanner = MergeScanner(main)
+
         def repairs_at(rev):
             return scanner.scan(rev)["additional_questions"]
+
     if rewritten:
         identifier = re.match(r"(?:obligation|review) ([0-9a-f]{16}):", row["covers"])
-        if not identifier or any(q["id"] == identifier[1] for q in repairs_at(revision)):
-            raise ParallelError("the recorded repair has not cleared on the intended target")
+        if not identifier or any(
+            q["id"] == identifier[1] for q in repairs_at(revision)
+        ):
+            raise ParallelError(
+                "the recorded repair has not cleared on the intended target"
+            )
         return
-    claimed = next((q for q in repairs_at(basis) if par_repair_identity(q)[0] == tid), None)
+    claimed = next(
+        (q for q in repairs_at(basis) if par_repair_identity(q)[0] == tid), None
+    )
     if not claimed:
-        raise ParallelError("the claimed obligation cannot be established at its starting revision")
+        raise ParallelError(
+            "the claimed obligation cannot be established at its starting revision"
+        )
     if any(q["key"] == claimed["key"] for q in repairs_at(revision)):
-        raise ParallelError(f"repair {claimed['id']} is still outstanding at {revision[:12]}; claim retained")
+        raise ParallelError(
+            f"repair {claimed['id']} is still outstanding at {revision[:12]}; claim retained"
+        )
 
 
 def par_review_key(row):
-    return ("relationship", *sorted(f"{repo_rel(path)}#{eid}" for path, eid in (row["dependent"], row["target"])))
+    return (
+        "relationship",
+        *sorted(
+            f"{repo_rel(path)}#{eid}" for path, eid in (row["dependent"], row["target"])
+        ),
+    )
 
 
 def par_deferred_keys(main, pending, owners, request):
@@ -14615,8 +15378,11 @@ def par_deferred_keys(main, pending, owners, request):
         except ParallelError:
             return allowed
     at_start = {(q["id"], q["evidence"], tuple(sorted(q["origins"]))) for q in original}
-    allowed.update(tuple(q["key"]) for q in unclaimed
-                   if (q["id"], q["evidence"], tuple(sorted(q["origins"]))) in at_start)
+    allowed.update(
+        tuple(q["key"])
+        for q in unclaimed
+        if (q["id"], q["evidence"], tuple(sorted(q["origins"]))) in at_start
+    )
     return allowed
 
 
@@ -14626,7 +15392,10 @@ def par_owners(questions, view=None):
         return {}
     v = view or par_board_view(None, pending=[])
     tasks = None if v["bad"] else v["tasks"]
-    return {q["id"]: par_ownership(q, tasks, v["rc"], v["unknown"], v.get("publishers", ())) for q in questions}
+    return {
+        q["id"]: par_ownership(q, tasks, v["rc"], v["unknown"], v.get("publishers", ()))
+        for q in questions
+    }
 
 
 def par_board_view(col, fetch=True, pending=Ellipsis):
@@ -14635,15 +15404,35 @@ def par_board_view(col, fetch=True, pending=Ellipsis):
         bad = par_problems(tasks, events)
     except ParallelError as e:
         tasks, events, bad = None, None, [str(e)]
-    sources, publishers, policy_errors = par_repair_network(par_claim_sources()) if fetch else (par_claim_sources(), [], [])
+    sources, publishers, policy_errors = (
+        par_repair_network(par_claim_sources())
+        if fetch
+        else (par_claim_sources(), [], [])
+    )
     rc, unknown = par_all_claims(sources) if fetch else ({}, [])
     unknown.extend(policy_errors)
-    linked = not sources and sum(line.startswith("worktree ") for line in
-                                 _pgit("worktree", "list", "--porcelain").splitlines()) > 1
+    linked = (
+        not sources
+        and sum(
+            line.startswith("worktree ")
+            for line in _pgit("worktree", "list", "--porcelain").splitlines()
+        )
+        > 1
+    )
     if pending is Ellipsis:
         pending = par_pending(col)
-    return dict(tasks=tasks, events=events, bad=bad, remote=par_claim_remote(), sources=sources, publishers=publishers,
-                rc=rc, unknown=unknown, pending=pending, shared=bool(sources or linked))
+    return dict(
+        tasks=tasks,
+        events=events,
+        bad=bad,
+        remote=par_claim_remote(),
+        sources=sources,
+        publishers=publishers,
+        rc=rc,
+        unknown=unknown,
+        pending=pending,
+        shared=bool(sources or linked),
+    )
 
 
 def par_peers(v):
@@ -14653,13 +15442,15 @@ def par_peers(v):
     if v["tasks"] is None or v["bad"] or v["unknown"]:
         return True
     me = par_session()
-    return any(c.get("bad") or c.get("session") != me for c in par_tasks_view(v).values())
+    return any(
+        c.get("bad") or c.get("session") != me for c in par_tasks_view(v).values()
+    )
 
 
 def _par_scope_paths(text):
     """The files a task covers: a work task's scope list, a repair's claim addresses."""
     if text.startswith("scope: "):
-        items = [s.strip() for s in text[len("scope: "):].split(",")]
+        items = [s.strip() for s in text[len("scope: ") :].split(",")]
     else:
         items = re.findall(r"[\w./-]+\.[A-Za-z0-9]+(?:#[\w.:-]+)?", text)
     return [i for i in items if i]
@@ -14686,8 +15477,12 @@ def par_tasks_view(v):
     out = {}
     for tid, r in (v["tasks"] or {}).items():
         if r["state"] in PAR_LIVE:
-            out[tid] = dict(r, session=r["owner"], via="(this repository's board)",
-                            submission=json.loads(r.get("submission_json") or "{}"))
+            out[tid] = dict(
+                r,
+                session=r["owner"],
+                via="(this repository's board)",
+                submission=json.loads(r.get("submission_json") or "{}"),
+            )
     for tid, c in (v["rc"] or {}).items():
         if c.get("bad"):
             out[tid] = dict(bad=True, sha=c["sha"], via=c.get("via"))
@@ -14696,11 +15491,29 @@ def par_tasks_view(v):
             out.pop(tid, None)
             continue
         local = out.get(tid, {})
-        out[tid] = dict(local, **{k: c.get(k, local.get(k, "")) for k in
-                                  ("session", "gen", "branch", "basis", "covers", "intent", "done", "kind",
-                                   "target", "via", "automatic")},
-                        state=c.get("state", "active"), proof=c.get("proof", ""),
-                        submission=c.get("submission"), contested=c.get("contested"))
+        out[tid] = dict(
+            local,
+            **{
+                k: c.get(k, local.get(k, ""))
+                for k in (
+                    "session",
+                    "gen",
+                    "branch",
+                    "basis",
+                    "covers",
+                    "intent",
+                    "done",
+                    "kind",
+                    "target",
+                    "via",
+                    "automatic",
+                )
+            },
+            state=c.get("state", "active"),
+            proof=c.get("proof", ""),
+            submission=c.get("submission"),
+            contested=c.get("contested"),
+        )
     return out
 
 
@@ -14727,9 +15540,11 @@ def par_submission_status(task):
     held = not _pgit("merge-base", "--is-ancestor", tip, sha, check=False).returncode
     if held:
         return f"submitted {sha[:12]}: integrates the current {target} ({tip[:12]})"
-    return (f"submitted {sha[:12]}: STALE — {target} has advanced to {tip[:12]} past what it integrated; "
-            "check the PR: if open, integrate the target through the gate and resubmit; "
-            "if already squashed or rebased, reconcile the host-reported landing with land --record")
+    return (
+        f"submitted {sha[:12]}: STALE — {target} has advanced to {tip[:12]} past what it integrated; "
+        "check the PR: if open, integrate the target through the gate and resubmit; "
+        "if already squashed or rebased, reconcile the host-reported landing with land --record"
+    )
 
 
 def par_report(col, view=None, rules=None, handoff=False):
@@ -14742,9 +15557,15 @@ def par_report(col, view=None, rules=None, handoff=False):
         if not handoff:
             for t in live.values():
                 if t.get("automatic") == "yes" and t.get("state") == "finished":
-                    print(f"Repair on {t['branch']} finished locally; awaiting landing on {t.get('target') or 'the project target'}.")
+                    print(
+                        f"Repair on {t['branch']} finished locally; awaiting landing on {t.get('target') or 'the project target'}."
+                    )
         hidden = ("active", "finished") if handoff else ("finished",)
-        live = {tid: t for tid, t in live.items() if t.get("automatic") != "yes" or t.get("state") not in hidden}
+        live = {
+            tid: t
+            for tid, t in live.items()
+            if t.get("automatic") != "yes" or t.get("state") not in hidden
+        }
     repairs = par_review_repairs(col) if (live or rules) else []
     if not (live or pend is None or pend or v["bad"] or v["unknown"] or rules):
         return  # working alone: nothing to act on, nothing printed (C3)
@@ -14757,21 +15578,30 @@ def par_report(col, view=None, rules=None, handoff=False):
             state, detail = owners[q["id"]]
             print(f"  {q['id']} [{q['kind']}] {' <-> '.join(q['key'][1:])}")
             if state == "unclaimed":
-                print("    unclaimed. " + cmd(command(col, "reconcile", "--assess", q["id"])))
+                print(
+                    "    unclaimed. "
+                    + cmd(command(col, "reconcile", "--assess", q["id"]))
+                )
             else:
                 print("    " + detail)
         return
     print(f"{title('COORDINATION')} — you are session {me}; board {par_board_path()}")
     if tasks is None:
-        print(f"  unknown: {v['bad'][0]}. Claims are refused until it is repaired, or the user removes it.")
+        print(
+            f"  unknown: {v['bad'][0]}. Claims are refused until it is repaired, or the user removes it."
+        )
     elif v["bad"]:
         print("  BOARD CHECK FAILED: " + "; ".join(v["bad"]))
     for remote in v["unknown"]:
-        print(f"  claims on {remote!r}: unknown (could not be read). Do not read this as unclaimed.")
+        print(
+            f"  claims on {remote!r}: unknown (could not be read). Do not read this as unclaimed."
+        )
     if v["unknown"]:
         print("  " + PAR_OFFLINE)
     if v["sources"] and not v["unknown"]:
-        print(f"  claims read from: {', '.join(repr(s) for s in v['sources'])}; announcements publish to {v['remote']!r}")
+        print(
+            f"  claims read from: {', '.join(repr(s) for s in v['sources'])}; announcements publish to {v['remote']!r}"
+        )
         print("  project repair publishers: " + ", ".join(v.get("publishers", [])))
     if not (v["bad"] or v["unknown"]):
         print(f"  {len(live)} live task(s)")
@@ -14781,9 +15611,13 @@ def par_report(col, view=None, rules=None, handoff=False):
             continue
         mine = " (yours)" if t.get("session") == me else ""
         kind = "work" if t.get("kind") == "work" else "repair"
-        print(f"  task-{tid} [{kind}, {t.get('state')}] session {t.get('session')} · gen {t.get('gen')} on "
-              f"{t.get('branch')} from {t.get('basis')}{mine}")
-        print(f"    {'scope' if kind == 'work' else 'covers'}: {t.get('covers', '').removeprefix('scope: ')}")
+        print(
+            f"  task-{tid} [{kind}, {t.get('state')}] session {t.get('session')} · gen {t.get('gen')} on "
+            f"{t.get('branch')} from {t.get('basis')}{mine}"
+        )
+        print(
+            f"    {'scope' if kind == 'work' else 'covers'}: {t.get('covers', '').removeprefix('scope: ')}"
+        )
         print(f"    intent: {t.get('intent')}\n    done when: {t.get('done')}")
         if t.get("proof"):
             print(f"    {t['proof']}")
@@ -14793,39 +15627,84 @@ def par_report(col, view=None, rules=None, handoff=False):
                 print(f"    {line}")
         if t.get("contested"):
             c = t["contested"]
-            print(f"    also claimed by session {c.get('session')} via {c.get('via')!r}: ownership contested; "
-                  "agree which claim to release before recording a repair")
+            print(
+                f"    also claimed by session {c.get('session')} via {c.get('via')!r}: ownership contested; "
+                "agree which claim to release before recording a repair"
+            )
         if mine and kind == "work" and t.get("state") == "active":
-            others = [(o, u) for o, u in live.items() if o != tid and not u.get("bad") and u.get("session") != me
-                      and par_overlap(_par_scope_paths(t.get("covers", "")), _par_scope_paths(u.get("covers", "")))]
+            others = [
+                (o, u)
+                for o, u in live.items()
+                if o != tid
+                and not u.get("bad")
+                and u.get("session") != me
+                and par_overlap(
+                    _par_scope_paths(t.get("covers", "")),
+                    _par_scope_paths(u.get("covers", "")),
+                )
+            ]
             for o, u in others:
-                print(f"    overlaps task-{o} (session {u.get('session')}: {u.get('intent')}) — advisory")
+                print(
+                    f"    overlaps task-{o} (session {u.get('session')}: {u.get('intent')}) — advisory"
+                )
     if pend is None:
         print("  OBLIGATIONS: unknown (merge history cannot be read here)")
     elif pend:
-        print(f"  OBLIGATIONS — {len(pend)} inherited from merges, each needing an exact assessment:")
+        print(
+            f"  OBLIGATIONS — {len(pend)} inherited from merges, each needing an exact assessment:"
+        )
     for q in (pend or []) + repairs:
-        state, detail = par_ownership(q, None if v["bad"] else tasks, rc, v["unknown"], v.get("publishers", ()))
+        state, detail = par_ownership(
+            q, None if v["bad"] else tasks, rc, v["unknown"], v.get("publishers", ())
+        )
         what = "owed review" if q.get("kind") == "review" else q["kind"]
         print(f"  {q['id']} [{what}] {' <-> '.join(q['key'][1:])}")
         for name, text in q["excerpts"].items():
             print(f"    {name}: {text}")
         if state == "unclaimed":
-            print(f"    unclaimed. Before editing for it or answering it: "
-                  + cmd(command(col, "claim", q["id"], "--kind", q["kind"], "--intent", "TEXT", "--done", "TEXT")))
+            print(
+                f"    unclaimed. Before editing for it or answering it: "
+                + cmd(
+                    command(
+                        col,
+                        "claim",
+                        q["id"],
+                        "--kind",
+                        q["kind"],
+                        "--intent",
+                        "TEXT",
+                        "--done",
+                        "TEXT",
+                    )
+                )
+            )
         elif state == "mine":
-            hint = (f"{cmd(command(col, 'reconcile', '--assess', q['id']))}, answer its checklist, then "
-                    "git commit --allow-empty --no-edit") if q.get("kind") != "review" else "record the review as usual"
+            hint = (
+                (
+                    f"{cmd(command(col, 'reconcile', '--assess', q['id']))}, answer its checklist, then "
+                    "git commit --allow-empty --no-edit"
+                )
+                if q.get("kind") != "review"
+                else "record the review as usual"
+            )
             print(f"    yours: {detail}. To record it without an edit: {hint}.")
         elif state == "other":
             print(f"    held by {detail}")
-            print(f"    Independent work may finish. If you need this repair, {cmd(command(col, 'board', 'wait'))}, then "
-                  f"synchronize and start again; or end with {cmd(command(col, 'finish', '--blocked', 'REASON'))}")
+            print(
+                f"    Independent work may finish. If you need this repair, {cmd(command(col, 'board', 'wait'))}, then "
+                f"synchronize and start again; or end with {cmd(command(col, 'finish', '--blocked', 'REASON'))}"
+            )
         else:
-            print(f"    ownership unknown ({detail}); do not claim until it can be read")
+            print(
+                f"    ownership unknown ({detail}); do not claim until it can be read"
+            )
     if not (rules or live):
         return
-    print("  PARALLEL WORK — operating rules (" + cmd(command(col, "board", "rules")) + " repeats them):")
+    print(
+        "  PARALLEL WORK — operating rules ("
+        + cmd(command(col, "board", "rules"))
+        + " repeats them):"
+    )
     for i, (_, text) in enumerate(PAR_RULES, 1):
         print(f"    {i}. {text}")
 
@@ -14841,13 +15720,34 @@ def _par_basis():
 
 
 def _par_now():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + f".{int(time.time() * 1e6) % 1_000_000:06d}"
+    return (
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        + f".{int(time.time() * 1e6) % 1_000_000:06d}"
+    )
 
 
 def _par_publish(remote, tid, row, extra, lease=""):
-    payload = dict(task=tid, session=par_session(), nonce=uuid.uuid4().hex, claimed=_par_now(),
-                   **{k: row[k] for k in ("gen", "branch", "basis", "covers", "start_evidence", "intent", "done",
-                                          "kind", "target")}, **extra)
+    payload = dict(
+        task=tid,
+        session=par_session(),
+        nonce=uuid.uuid4().hex,
+        claimed=_par_now(),
+        **{
+            k: row[k]
+            for k in (
+                "gen",
+                "branch",
+                "basis",
+                "covers",
+                "start_evidence",
+                "intent",
+                "done",
+                "kind",
+                "target",
+            )
+        },
+        **extra,
+    )
     return par_push_claim(remote, tid, payload, lease)
 
 
@@ -14857,34 +15757,70 @@ def par_confirm_won(remote, tid, blob, prior):
     merged, unknown = par_all_claims(sources)
     unknown.extend(policy_errors)
     held = merged.get(tid)
-    if remote in publishers and not unknown and held and not (held.get("bad") or held.get("contested")) and held.get("sha") == blob:
+    if (
+        remote in publishers
+        and not unknown
+        and held
+        and not (held.get("bad") or held.get("contested"))
+        and held.get("sha") == blob
+    ):
         return
     ref = f"{PAR_CLAIMS}/{tid}"
-    rollback = _pgit("push", "-q", f"--force-with-lease={ref}:{blob}", remote, f"{prior}:{ref}", check=False)
+    rollback = _pgit(
+        "push",
+        "-q",
+        f"--force-with-lease={ref}:{blob}",
+        remote,
+        f"{prior}:{ref}",
+        check=False,
+    )
     if rollback.returncode:
-        raise ParallelError("ownership changed during claim confirmation; reread the board before editing")
+        raise ParallelError(
+            "ownership changed during claim confirmation; reread the board before editing"
+        )
     if remote not in publishers or unknown or not held or held.get("bad"):
-        raise ParallelError("repair policy or ownership changed or could not be read after publication; claim withdrawn")
-    raise ParallelError(f"task-{tid} has a competing claim by session {held.get('session')} via {held.get('via')!r}. "
-                        "Claim withdrawn. Reread the board and retry if it is unclaimed.")
+        raise ParallelError(
+            "repair policy or ownership changed or could not be read after publication; claim withdrawn"
+        )
+    raise ParallelError(
+        f"task-{tid} has a competing claim by session {held.get('session')} via {held.get('via')!r}. "
+        "Claim withdrawn. Reread the board and retry if it is unclaimed."
+    )
 
 
-def par_claim(col, obligation, intent, done, takeover=False, gen=None, kind=None, automatic=False):
+def par_claim(
+    col, obligation, intent, done, takeover=False, gen=None, kind=None, automatic=False
+):
     pend = par_pending(col)
     if pend is None:
         raise ParallelError("obligations cannot be established here; not claimed")
-    matches = [q for q in pend if obligation in (q["id"], par_repair_identity(q)[0])
-               and (not kind or q["kind"] == kind)]
+    matches = [
+        q
+        for q in pend
+        if obligation in (q["id"], par_repair_identity(q)[0])
+        and (not kind or q["kind"] == kind)
+    ]
     if len(matches) > 1:
-        raise ParallelError("this relationship has multiple repairs; claim one by its repair ID: "
-                            + ", ".join(par_repair_identity(q)[0] for q in matches))
+        raise ParallelError(
+            "this relationship has multiple repairs; claim one by its repair ID: "
+            + ", ".join(par_repair_identity(q)[0] for q in matches)
+        )
     q = next(iter(matches), None)
     if q is None:
-        q = next((q for q in par_review_repairs(col) if q["id"] == obligation and (not kind or q["kind"] == kind)), None)
+        q = next(
+            (
+                q
+                for q in par_review_repairs(col)
+                if q["id"] == obligation and (not kind or q["kind"] == kind)
+            ),
+            None,
+        )
     if q is None:
-        raise ParallelError(f"{obligation!r} is not a pending obligation or owed review here (pending: "
-                            f"{', '.join(x['id'] for x in pend + par_review_repairs(col)) or 'none'}); not claimed. "
-                            "Ordinary work is announced, not claimed: lspec announce")
+        raise ParallelError(
+            f"{obligation!r} is not a pending obligation or owed review here (pending: "
+            f"{', '.join(x['id'] for x in pend + par_review_repairs(col)) or 'none'}); not claimed. "
+            "Ordinary work is announced, not claimed: lspec announce"
+        )
     tid, covers = par_repair_identity(q)
     with ParLock():
         tasks, events = par_load_valid()
@@ -14896,81 +15832,155 @@ def par_claim(col, obligation, intent, done, takeover=False, gen=None, kind=None
         remote = par_claim_remote()
         if publishers and remote not in publishers:
             if len(publishers) != 1:
-                raise ParallelError("choose a project-listed repair publisher with git config lspec.claimremote NAME")
+                raise ParallelError(
+                    "choose a project-listed repair publisher with git config lspec.claimremote NAME"
+                )
             remote = publishers[0]
         rc, unknown = par_all_claims(sources)
         if not remote and old_live and old.get("remote"):
-            raise ParallelError("restore the publishing remote before changing this shared repair")
+            raise ParallelError(
+                "restore the publishing remote before changing this shared repair"
+            )
         if not remote and par_claim_sources():
-            raise ParallelError("set lspec.claimremote to a writable remote before claiming a shared repair")
+            raise ParallelError(
+                "set lspec.claimremote to a writable remote before claiming a shared repair"
+            )
         if unknown:
-            raise ParallelError(f"cannot read claim remote {', '.join(repr(u) for u in unknown)}; not claimed "
-                                "(claims fail closed)")
+            raise ParallelError(
+                f"cannot read claim remote {', '.join(repr(u) for u in unknown)}; not claimed "
+                "(claims fail closed)"
+            )
         held = rc.get(tid)
         if held and held.get("contested") and not takeover:
-            raise ParallelError("competing publications; release or agree a takeover before claiming")
+            raise ParallelError(
+                "competing publications; release or agree a takeover before claiming"
+            )
         stale = par_stale_repair(q, held or old)
         if stale:
             raise ParallelError(stale)
-        closed = held and not held.get("bad") and held.get("state", "active") not in PAR_LIVE
-        if remote and held and not closed and not held.get("bad") and held.get("session") == par_session() \
-                and held.get("via") == remote:
-            ours_local = old_live and old["remote"] == held["sha"] and old["owner"] == par_session()
+        closed = (
+            held and not held.get("bad") and held.get("state", "active") not in PAR_LIVE
+        )
+        if (
+            remote
+            and held
+            and not closed
+            and not held.get("bad")
+            and held.get("session") == par_session()
+            and held.get("via") == remote
+        ):
+            ours_local = (
+                old_live
+                and old["remote"] == held["sha"]
+                and old["owner"] == par_session()
+            )
             if not ours_local:
                 # The remote lease may have advanced immediately before a local write failed.
                 moves = held.get("moves", [])
                 replayed = 0
-                if old_live and old["owner"] == par_session() and old["gen"] == held["gen"]:
-                    local = [e["move"].split(" -> ")[1] for e in events if e["task"] == tid
-                             and e["gen"] == old["gen"] and " -> " in e["move"]]
-                    if local != moves[:len(local)]:
+                if (
+                    old_live
+                    and old["owner"] == par_session()
+                    and old["gen"] == held["gen"]
+                ):
+                    local = [
+                        e["move"].split(" -> ")[1]
+                        for e in events
+                        if e["task"] == tid
+                        and e["gen"] == old["gen"]
+                        and " -> " in e["move"]
+                    ]
+                    if local != moves[: len(local)]:
                         raise ParallelError("local and remote task history disagree")
                     replayed = len(local)
                 else:
                     move = "takeover" if old_live else "claim"
-                    par_log(events, tid, held["gen"], f"{move} by {par_session()} (recovered remote gen {held['gen']})")
+                    par_log(
+                        events,
+                        tid,
+                        held["gen"],
+                        f"{move} by {par_session()} (recovered remote gen {held['gen']})",
+                    )
                 state = moves[replayed - 1] if replayed else "active"
                 for new_state in moves[replayed:]:
                     par_log(events, tid, held["gen"], f"{state} -> {new_state}")
                     state = new_state
-                tasks[tid] = dict(owner=par_session(), gen=held["gen"], branch=held["branch"], basis=held["basis"],
-                                  covers=held["covers"], start_evidence=held.get("start_evidence", ""),
-                                  intent=held["intent"], state=state, proof=held.get("proof", ""),
-                                  done=held["done"], remote=held["sha"], kind=held.get("kind", "repair"),
-                                  target=held.get("target", ""), publisher=par_remote_id(remote),
-                                  submission_json=json.dumps(held.get("submission") or {}),
-                                  automatic=held.get("automatic", ""))
+                tasks[tid] = dict(
+                    owner=par_session(),
+                    gen=held["gen"],
+                    branch=held["branch"],
+                    basis=held["basis"],
+                    covers=held["covers"],
+                    start_evidence=held.get("start_evidence", ""),
+                    intent=held["intent"],
+                    state=state,
+                    proof=held.get("proof", ""),
+                    done=held["done"],
+                    remote=held["sha"],
+                    kind=held.get("kind", "repair"),
+                    target=held.get("target", ""),
+                    publisher=par_remote_id(remote),
+                    submission_json=json.dumps(held.get("submission") or {}),
+                    automatic=held.get("automatic", ""),
+                )
                 par_save(tasks, events)
                 return f"task-{tid} recovered from its remote claim (gen {held['gen']})"
-        superseded = old_live and held and not held.get("bad") and (closed or held["gen"] > old["gen"])
+        superseded = (
+            old_live
+            and held
+            and not held.get("bad")
+            and (closed or held["gen"] > old["gen"])
+        )
         if old_live and not superseded and not takeover:
-            raise ParallelError(f"task-{tid} is {old['state']}, owned by session {old['owner']} (gen {old['gen']}) on "
-                                f"{old['branch']}: {old['intent']}. Not claimed. Work on something else, or ask the "
-                                f"user before --takeover --gen {old['gen']}.")
+            raise ParallelError(
+                f"task-{tid} is {old['state']}, owned by session {old['owner']} (gen {old['gen']}) on "
+                f"{old['branch']}: {old['intent']}. Not claimed. Work on something else, or ask the "
+                f"user before --takeover --gen {old['gen']}."
+            )
         if old_live and not superseded and gen != old["gen"]:
-            raise ParallelError(f"takeover expected generation {gen}, board has {old['gen']}; re-read the board")
+            raise ParallelError(
+                f"takeover expected generation {gen}, board has {old['gen']}; re-read the board"
+            )
         new_gen = (old["gen"] + 1) if old else 1
-        row = dict(owner=par_session(), gen=new_gen, branch=_par_branch(), covers=covers,
-                   basis=next(iter(q.get("bases", {})), None) or _par_basis(),
-                   start_evidence=q["evidence"], intent=intent, state="active", proof="", done=done, remote="",
-                   kind="repair", target="", automatic="yes" if automatic else "")
+        row = dict(
+            owner=par_session(),
+            gen=new_gen,
+            branch=_par_branch(),
+            covers=covers,
+            basis=next(iter(q.get("bases", {})), None) or _par_basis(),
+            start_evidence=q["evidence"],
+            intent=intent,
+            state="active",
+            proof="",
+            done=done,
+            remote="",
+            kind="repair",
+            target="",
+            automatic="yes" if automatic else "",
+        )
         lease, taken_remote = "", False
         if closed:
             new_gen = row["gen"] = max(new_gen, held["gen"] + 1)
             taken_remote = True
         elif held and not held.get("bad") and held.get("session") != par_session():
             if not takeover:
-                raise ParallelError(f"task-{tid} is claimed via {held.get('via')!r} by session {held.get('session')} "
-                                    f"(gen {held.get('gen')}): {held.get('intent')}. Not claimed. Ask the user "
-                                    f"before --takeover --gen {held.get('gen')}.")
+                raise ParallelError(
+                    f"task-{tid} is claimed via {held.get('via')!r} by session {held.get('session')} "
+                    f"(gen {held.get('gen')}): {held.get('intent')}. Not claimed. Ask the user "
+                    f"before --takeover --gen {held.get('gen')}."
+                )
             if gen != held.get("gen"):
-                raise ParallelError(f"takeover expected generation {gen}, remote claim has {held.get('gen')}; not claimed")
+                raise ParallelError(
+                    f"takeover expected generation {gen}, remote claim has {held.get('gen')}; not claimed"
+                )
             if held.get("via") == remote:
                 lease = held["sha"]
             taken_remote = True
             new_gen = row["gen"] = max(new_gen, held["gen"] + 1)
         elif held and held.get("bad"):
-            raise ParallelError(f"the claim for task-{tid} on {held.get('via')!r} cannot be read; not claimed")
+            raise ParallelError(
+                f"the claim for task-{tid} on {held.get('via')!r} cannot be read; not claimed"
+            )
         if remote:
             row["publisher"] = par_remote_id(remote)
             # Replacing a closed or superseded row on our publishing remote still needs its exact lease.
@@ -14979,27 +15989,47 @@ def par_claim(col, obligation, intent, done, takeover=False, gen=None, kind=None
                 raise ParallelError(f"cannot read claim remote {remote!r}; not claimed")
             local_ref = local_refs.get(tid)
             if local_ref:
-                if local_ref.get("bad") or (not lease and not closed and not taken_remote):
-                    raise ParallelError("the remote claim changed; reread ownership before claiming")
+                if local_ref.get("bad") or (
+                    not lease and not closed and not taken_remote
+                ):
+                    raise ParallelError(
+                        "the remote claim changed; reread ownership before claiming"
+                    )
                 if local_ref["gen"] >= new_gen:
-                    raise ParallelError("the remote claim advanced; reread ownership before claiming")
+                    raise ParallelError(
+                        "the remote claim advanced; reread ownership before claiming"
+                    )
                 lease = local_ref["sha"]
-            blob, out = _par_publish(remote, tid, row, {"automatic": row["automatic"]}, lease)
+            blob, out = _par_publish(
+                remote, tid, row, {"automatic": row["automatic"]}, lease
+            )
             if not blob:
                 now = par_all_claims()[0].get(tid, {})
                 if not now:
-                    raise ParallelError(f"could not publish repair on {remote!r}: {out}. For fork-only access, "
-                                        f"list the writable fork or shared board in {PAR_REPAIR_REMOTES} "
-                                        "on the project's default branch.")
-                raise ParallelError(f"lost the race for task-{tid} on {remote!r} to session {now.get('session', '?')}: "
-                                    f"{now.get('intent', out)}. Not claimed.")
+                    raise ParallelError(
+                        f"could not publish repair on {remote!r}: {out}. For fork-only access, "
+                        f"list the writable fork or shared board in {PAR_REPAIR_REMOTES} "
+                        "on the project's default branch."
+                    )
+                raise ParallelError(
+                    f"lost the race for task-{tid} on {remote!r} to session {now.get('session', '?')}: "
+                    f"{now.get('intent', out)}. Not claimed."
+                )
             par_confirm_won(remote, tid, blob, lease)
             row["remote"] = blob
         tasks[tid] = row
         move = "takeover" if old_live or taken_remote else "claim"
-        par_log(events, tid, new_gen, f"{move} by {par_session()}" + (f" from remote gen {new_gen - 1}" if taken_remote else ""))
+        par_log(
+            events,
+            tid,
+            new_gen,
+            f"{move} by {par_session()}"
+            + (f" from remote gen {new_gen - 1}" if taken_remote else ""),
+        )
         par_save(tasks, events)
-        return f"task-{tid} claimed by session {par_session()} (gen {new_gen})" + (f" on {remote!r}" if remote else "")
+        return f"task-{tid} claimed by session {par_session()} (gen {new_gen})" + (
+            f" on {remote!r}" if remote else ""
+        )
 
 
 def par_announce(col, intent, scope, done, target=""):
@@ -15007,47 +16037,77 @@ def par_announce(col, intent, scope, done, target=""):
     which revision and when it is done. Advisory: overlap with live tasks is
     reported and never refused (C4). Returns the lines to print."""
     if par_solo_request():
-        raise ParallelError("use lspec start --shared before announcing work to other agents")
+        raise ParallelError(
+            "use lspec start --shared before announcing work to other agents"
+        )
     scope = [s.strip() for s in scope for s in s.split(",") if s.strip()]
     if not intent.strip() or not done.strip() or not scope:
-        raise ParallelError("an announcement needs --intent, at least one --scope PATH[#ID], and --done; not announced")
+        raise ParallelError(
+            "an announcement needs --intent, at least one --scope PATH[#ID], and --done; not announced"
+        )
     tid = "work-" + uuid.uuid4().hex[:10]
     with ParLock():
         tasks, events = par_load_valid()
         remote = par_claim_remote()
         rc, unknown = par_all_claims()
         if not remote and par_claim_sources():
-            raise ParallelError("set lspec.claimremote to a writable remote before announcing shared work")
+            raise ParallelError(
+                "set lspec.claimremote to a writable remote before announcing shared work"
+            )
         if remote and remote in unknown:
-            raise ParallelError(f"cannot read claim remote {remote!r}, where this announcement would publish; "
-                                "not announced. Retry when it can be read.")
-        row = dict(owner=par_session(), gen=1, branch=_par_branch(), basis=_par_basis(),
-                   covers="scope: " + ", ".join(scope), start_evidence="", intent=" ".join(intent.split()),
-                   state="active", proof="", done=" ".join(done.split()), remote="", kind="work", target=target)
+            raise ParallelError(
+                f"cannot read claim remote {remote!r}, where this announcement would publish; "
+                "not announced. Retry when it can be read."
+            )
+        row = dict(
+            owner=par_session(),
+            gen=1,
+            branch=_par_branch(),
+            basis=_par_basis(),
+            covers="scope: " + ", ".join(scope),
+            start_evidence="",
+            intent=" ".join(intent.split()),
+            state="active",
+            proof="",
+            done=" ".join(done.split()),
+            remote="",
+            kind="work",
+            target=target,
+        )
         if remote:
             row["publisher"] = par_remote_id(remote)
             blob, out = _par_publish(remote, tid, row, {})
             if not blob:
-                raise ParallelError(f"the announcement could not be published to {remote!r}: {out}. Not announced.")
+                raise ParallelError(
+                    f"the announcement could not be published to {remote!r}: {out}. Not announced."
+                )
             row["remote"] = blob
         tasks[tid] = row
         par_log(events, tid, 1, f"announce by {par_session()}")
         par_save(tasks, events)
-    lines = [f"announced task-{tid} (gen 1) by session {par_session()} on {row['branch']} from {row['basis']}"
-             + (f", published to {remote!r}" if remote else ", on this repository's board")]
+    lines = [
+        f"announced task-{tid} (gen 1) by session {par_session()} on {row['branch']} from {row['basis']}"
+        + (f", published to {remote!r}" if remote else ", on this repository's board")
+    ]
     view = dict(tasks=tasks, rc=rc, bad=[], unknown=unknown)
     me = par_session()
     for o, t in sorted(par_tasks_view(view).items()):
         if o == tid or t.get("bad") or t.get("session") == me:
             continue
         if par_overlap(scope, _par_scope_paths(t.get("covers", ""))):
-            lines.append(f"  overlaps task-{o} [{t.get('kind') or 'repair'}, {t.get('state')}] session "
-                         f"{t.get('session')} on {t.get('branch')}: {t.get('intent')} — advisory: read it and choose "
-                         "deliberately; nothing is refused")
+            lines.append(
+                f"  overlaps task-{o} [{t.get('kind') or 'repair'}, {t.get('state')}] session "
+                f"{t.get('session')} on {t.get('branch')}: {t.get('intent')} — advisory: read it and choose "
+                "deliberately; nothing is refused"
+            )
     for u in unknown:
-        lines.append(f"  claims on {u!r}: unknown (could not be read); overlap there is not known")
-    lines.append(f"  when done: python3 lspec.py board state task-{tid} finished --gen 1 --commit HEAD; "
-                 f"to submit for review: python3 lspec.py submit task-{tid}")
+        lines.append(
+            f"  claims on {u!r}: unknown (could not be read); overlap there is not known"
+        )
+    lines.append(
+        f"  when done: python3 lspec.py board state task-{tid} finished --gen 1 --commit HEAD; "
+        f"to submit for review: python3 lspec.py submit task-{tid}"
+    )
     return lines
 
 
@@ -15056,17 +16116,26 @@ def par_default_target():
     upstream's default branch when an 'upstream' remote exists (a fork
     contributor's target), else origin or the branch's remote, else the local main."""
     remotes = _par_remotes()
-    remote = next((name for name in ("upstream", "origin") if name in remotes), None) or par_push_remote()
+    remote = (
+        next((name for name in ("upstream", "origin") if name in remotes), None)
+        or par_push_remote()
+    )
     if remote:
-        head = _pgit("symbolic-ref", "-q", "--short", f"refs/remotes/{remote}/HEAD", check=False)
+        head = _pgit(
+            "symbolic-ref", "-q", "--short", f"refs/remotes/{remote}/HEAD", check=False
+        )
         if head.returncode == 0 and head.stdout.strip():
             return head.stdout.strip()
         for b in ("main", "master"):
-            if not _pgit("rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{b}", check=False).returncode:
+            if not _pgit(
+                "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{b}", check=False
+            ).returncode:
                 return f"{remote}/{b}"
         return f"{remote}/main"
     for b in ("main", "master"):
-        if not _pgit("rev-parse", "--verify", "-q", f"refs/heads/{b}", check=False).returncode:
+        if not _pgit(
+            "rev-parse", "--verify", "-q", f"refs/heads/{b}", check=False
+        ).returncode:
             return b
     return "main"
 
@@ -15086,9 +16155,14 @@ def par_remote_id(remote):
 
 def _par_location_id(url):
     from urllib.parse import urlsplit
+
     if "://" in url:
         parsed = urlsplit(url)
-        identity = (parsed.hostname or "") + (f":{parsed.port}" if parsed.port else "") + parsed.path
+        identity = (
+            (parsed.hostname or "")
+            + (f":{parsed.port}" if parsed.port else "")
+            + parsed.path
+        )
     elif re.match(r"^(?:[^/@]+@)?[^/:]+:", url):
         host, path = url.split(":", 1)
         identity = host.split("@")[-1] + "/" + path
@@ -15107,7 +16181,9 @@ def par_local_target(target, identity):
     for name in _par_remotes():
         if par_remote_id(name) == identity:
             return f"{name}/{branch}"
-    raise ParallelError(f"no configured remote matches the repository for {target}; target state unknown")
+    raise ParallelError(
+        f"no configured remote matches the repository for {target}; target state unknown"
+    )
 
 
 def par_fetch_target(target):
@@ -15118,20 +16194,36 @@ def par_fetch_target(target):
     is_remote = bool(branch and remote in _par_remotes())
     if is_remote:
         try:
-            f = subprocess.run(["git", "fetch", "-q", "--no-write-fetch-head", "--no-auto-maintenance", "--no-tags", remote,
-                                f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], capture_output=True,
-                               text=True, timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
-                               env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            f = subprocess.run(
+                [
+                    "git",
+                    "fetch",
+                    "-q",
+                    "--no-write-fetch-head",
+                    "--no-auto-maintenance",
+                    "--no-tags",
+                    remote,
+                    f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+            )
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise ParallelError(f"cannot read {target}: target state unknown") from exc
         if f.returncode:
             first = (f.stderr.strip().splitlines() or ["fetch failed"])[0]
-            raise ParallelError(f"cannot read {target} from {remote!r} ({first}); whether it landed is unknown. "
-                                "Not marked landed.")
+            raise ParallelError(
+                f"cannot read {target} from {remote!r} ({first}); whether it landed is unknown. "
+                "Not marked landed."
+            )
     ref = f"refs/remotes/{target}" if is_remote else f"refs/heads/{target}"
     tip = _pgit("rev-parse", "--verify", "-q", ref + "^{commit}", check=False)
     if tip.returncode:
-        raise ParallelError(f"cannot read {target}; whether it landed is unknown. Not marked landed.")
+        raise ParallelError(
+            f"cannot read {target}; whether it landed is unknown. Not marked landed."
+        )
     return tip.stdout.strip()
 
 
@@ -15139,7 +16231,9 @@ def par_task_publisher(row):
     remote = par_claim_remote()
     identity = row.get("publisher")
     if identity and (not remote or par_remote_id(remote) != identity):
-        return next((name for name in _par_remotes() if par_remote_id(name) == identity), None)
+        return next(
+            (name for name in _par_remotes() if par_remote_id(name) == identity), None
+        )
     return remote
 
 
@@ -15157,15 +16251,25 @@ def par_finish_tasks(col, pending_ids, view=None):
     try:
         tasks, _ = par_load()
     except ParallelError as e:
-        return [f"{title('CLAIMS')} — this session's tasks cannot be read ({e}); a claim may still be live"]
-    mine = sorted(t for t, r in tasks.items() if r["owner"] == par_session() and r["state"] in PAR_LIVE)
+        return [
+            f"{title('CLAIMS')} — this session's tasks cannot be read ({e}); a claim may still be live"
+        ]
+    mine = sorted(
+        t
+        for t, r in tasks.items()
+        if r["owner"] == par_session() and r["state"] in PAR_LIVE
+    )
     if not mine:
         return []
     if view and not view["unknown"]:
         for tid in list(mine):
             row, published = tasks[tid], view["rc"].get(tid, {})
-            if (row["state"] == "submitted" and published.get("state") == "landed"
-                    and published["session"] == row["owner"] and published["gen"] == row["gen"]):
+            if (
+                row["state"] == "submitted"
+                and published.get("state") == "landed"
+                and published["session"] == row["owner"]
+                and published["gen"] == row["gen"]
+            ):
                 par_change_state(tid, "landed", row["gen"], main=col.main)
                 mine.remove(tid)
         if not mine:
@@ -15180,50 +16284,113 @@ def par_finish_tasks(col, pending_ids, view=None):
         target = par_land_target(remote, r)
         live = "it has no remote claim"
         if r.get("remote"):
-            live = f"its claim stays live on {remote!r}" if remote else "its published claim's remote is unavailable"
+            live = (
+                f"its claim stays live on {remote!r}"
+                if remote
+                else "its published claim's remote is unavailable"
+            )
         if r["state"] == "blocked":
-            lines.append(f"  task-{tid} (gen {r['gen']}) stays blocked ({r['proof'].removeprefix('blocked: ')}); {live}.")
+            lines.append(
+                f"  task-{tid} (gen {r['gen']}) stays blocked ({r['proof'].removeprefix('blocked: ')}); {live}."
+            )
             continue
         if r["state"] == "active" and r.get("kind") == "work":
-            lines.append(f"  task-{tid} (gen {r['gen']}) stays active: announced work is finished by its owner "
-                         f"(done when: {r.get('done') or '?'}); {live}. When it is done: "
-                         + cmd(command(col, "board", "state", f"task-{tid}", "finished", "--gen", str(r["gen"]),
-                                       "--commit", head12))
-                         + "; to hand it to someone else: "
-                         + cmd(command(col, "board", "state", f"task-{tid}", "released", "--gen", str(r["gen"]))))
+            lines.append(
+                f"  task-{tid} (gen {r['gen']}) stays active: announced work is finished by its owner "
+                f"(done when: {r.get('done') or '?'}); {live}. When it is done: "
+                + cmd(
+                    command(
+                        col,
+                        "board",
+                        "state",
+                        f"task-{tid}",
+                        "finished",
+                        "--gen",
+                        str(r["gen"]),
+                        "--commit",
+                        head12,
+                    )
+                )
+                + "; to hand it to someone else: "
+                + cmd(
+                    command(
+                        col,
+                        "board",
+                        "state",
+                        f"task-{tid}",
+                        "released",
+                        "--gen",
+                        str(r["gen"]),
+                    )
+                )
+            )
             continue
         if r["state"] == "active":
             basis = (r.get("basis") or "").strip()
-            known = bool(basis) and not _pgit("merge-base", "--is-ancestor", basis, "HEAD", check=False).returncode
+            known = (
+                bool(basis)
+                and not _pgit(
+                    "merge-base", "--is-ancestor", basis, "HEAD", check=False
+                ).returncode
+            )
             if not known:
-                lines.append(f"  task-{tid} (gen {r['gen']}) stays active: claimed on {r.get('branch') or '?'} at "
-                             f"{basis[:12] or 'an unknown basis'}, which HEAD does not contain, so nothing here shows "
-                             f"it done (done when: {r.get('done') or '?'}); {live}.")
+                lines.append(
+                    f"  task-{tid} (gen {r['gen']}) stays active: claimed on {r.get('branch') or '?'} at "
+                    f"{basis[:12] or 'an unknown basis'}, which HEAD does not contain, so nothing here shows "
+                    f"it done (done when: {r.get('done') or '?'}); {live}."
+                )
                 continue
             # Ancestry says where the task began, not that it is done: its own
             # obligation must have been pending at its basis. A clean finish
             # means it is pending nowhere at HEAD, so it was answered.
             m = re.match(r"(?:obligation|review) (\S+):", r.get("covers") or "")
-            if m and r["covers"].startswith("obligation ") and m.group(1) in pending_ids:
-                lines.append(f"  task-{tid} stays active; its obligation is still pending.")
+            if (
+                m
+                and r["covers"].startswith("obligation ")
+                and m.group(1) in pending_ids
+            ):
+                lines.append(
+                    f"  task-{tid} stays active; its obligation is still pending."
+                )
                 continue
             try:
                 if (r.get("covers") or "").startswith("review "):
-                    was = bool(m)  # an owed review; finish already refuses while any review is owed
+                    was = bool(
+                        m
+                    )  # an owed review; finish already refuses while any review is owed
                 else:
-                    was = bool(m) and m.group(1) in {q["id"] for q in
-                                                     MergeScanner(col.main).scan(basis)["additional_questions"]}
+                    was = bool(m) and m.group(1) in {
+                        q["id"]
+                        for q in MergeScanner(col.main).scan(basis)[
+                            "additional_questions"
+                        ]
+                    }
             except ParallelError:
                 was = False
             if not was:
-                lines.append(f"  task-{tid} (gen {r['gen']}) stays active: no obligation pending at its basis "
-                             f"{basis[:12]} is recorded as its cover, so nothing here shows it done (done when: "
-                             f"{r.get('done') or '?'}); {live}. When it is done, its owner marks it: "
-                             + cmd(command(col, "board", "state", f"task-{tid}", "finished", "--gen", str(r["gen"]),
-                                           "--commit", head12)))
+                lines.append(
+                    f"  task-{tid} (gen {r['gen']}) stays active: no obligation pending at its basis "
+                    f"{basis[:12]} is recorded as its cover, so nothing here shows it done (done when: "
+                    f"{r.get('done') or '?'}); {live}. When it is done, its owner marks it: "
+                    + cmd(
+                        command(
+                            col,
+                            "board",
+                            "state",
+                            f"task-{tid}",
+                            "finished",
+                            "--gen",
+                            str(r["gen"]),
+                            "--commit",
+                            head12,
+                        )
+                    )
+                )
                 continue
             try:
-                par_change_state(tid, "finished", r["gen"], commit="HEAD", main=col.main)
+                par_change_state(
+                    tid, "finished", r["gen"], commit="HEAD", main=col.main
+                )
             except ParallelError as e:
                 lines.append(f"  task-{tid} (gen {r['gen']}) stays active: {e}")
                 continue
@@ -15232,23 +16399,48 @@ def par_finish_tasks(col, pending_ids, view=None):
         at = m.group(1) if m else "HEAD"
         if r.get("automatic") == "yes" and r["state"] == "finished":
             if par_solo_request() and target.partition("/")[0] in _par_remotes():
-                lines.append(f"  Repair {at} finished locally. A subsequent shared start will check {target}.")
+                lines.append(
+                    f"  Repair {at} finished locally. A subsequent shared start will check {target}."
+                )
                 continue
             try:
-                observed = par_change_state(tid, "landed", r["gen"], commit=at, target=target, main=col.main)
+                observed = par_change_state(
+                    tid, "landed", r["gen"], commit=at, target=target, main=col.main
+                )
                 lines.append("  " + observed)
                 continue
             except ParallelAwaitingLanding:
-                lines.append(f"  Repair {at} finished locally. A subsequent start will check for its landing on {target}.")
+                lines.append(
+                    f"  Repair {at} finished locally. A subsequent start will check for its landing on {target}."
+                )
                 continue
             except ParallelError as exc:
                 lines.append(f"  Automatic repair task-{tid}: {exc}")
                 continue
-        lines.append(f"  task-{tid} (gen {r['gen']}) {r['state']} at {at}; {live} until {at} is observed in {target}.")
+        lines.append(
+            f"  task-{tid} (gen {r['gen']}) {r['state']} at {at}; {live} until {at} is observed in {target}."
+        )
         if r["state"] == "finished":
-            lines.append("    To submit it for review: " + cmd(command(col, "submit", f"task-{tid}")))
-        lines.append("    Once it is in the target, by any merge method, record the landing and release the claim: "
-                     + cmd(command(col, "board", "state", f"task-{tid}", "landed", "--gen", str(r["gen"]), "--commit", at)))
+            lines.append(
+                "    To submit it for review: "
+                + cmd(command(col, "submit", f"task-{tid}"))
+            )
+        lines.append(
+            "    Once it is in the target, by any merge method, record the landing and release the claim: "
+            + cmd(
+                command(
+                    col,
+                    "board",
+                    "state",
+                    f"task-{tid}",
+                    "landed",
+                    "--gen",
+                    str(r["gen"]),
+                    "--commit",
+                    at,
+                )
+            )
+        )
     return lines
 
 
@@ -15258,30 +16450,46 @@ class ParallelAwaitingLanding(ParallelError):
 
 def par_landing_proof(main, tid, row, sha, target, submission):
     expected = row.get("target")
-    if expected and target not in (expected, par_local_target(expected, submission.get("target_repo"))):
-        raise ParallelError(f"this task was submitted for {expected}; cannot mark it landed on {target}")
+    if expected and target not in (
+        expected,
+        par_local_target(expected, submission.get("target_repo")),
+    ):
+        raise ParallelError(
+            f"this task was submitted for {expected}; cannot mark it landed on {target}"
+        )
     target = par_local_target(target, submission.get("target_repo"))
     tip = par_fetch_target(target)
     landing = par_detect_landing(sha, tip)
     if not landing["landed"]:
-        raise ParallelAwaitingLanding(f"Checked {target}. It does not yet contain {sha[:12]}. The claim is still live. "
-                            "Retry after the commit lands. Not marked landed. "
-                            "For a rewritten landing use land --record with the PR's actual revisions.")
+        raise ParallelAwaitingLanding(
+            f"Checked {target}. It does not yet contain {sha[:12]}. The claim is still live. "
+            "Retry after the commit lands. Not marked landed. "
+            "For a rewritten landing use land --record with the PR's actual revisions."
+        )
     if landing.get("record"):
         problems = par_verify_commit(main, landing["record"])
         if problems:
-            raise ParallelError("landing record cannot be verified: " + "; ".join(problems))
+            raise ParallelError(
+                "landing record cannot be verified: " + "; ".join(problems)
+            )
     review = landing["review"]
     if landing.get("pending_merge") or landing.get("record"):
         questions = MergeScanner(main).scan(tip)["additional_questions"]
         if any(landing["at"] in q["origins"] for q in questions):
-            raise ParallelError(f"combination unreviewed at {landing['at'][:12]}; reconcile on {target}, "
-                                "then retry. The claim is still live.")
+            raise ParallelError(
+                f"combination unreviewed at {landing['at'][:12]}; reconcile on {target}, "
+                "then retry. The claim is still live."
+            )
         if landing.get("pending_merge"):
-            review = "combined result has no outstanding integration questions at " + tip[:12]
+            review = (
+                "combined result has no outstanding integration questions at "
+                + tip[:12]
+            )
     par_require_repair_clear(main, tid, row, tip, rewritten=bool(landing.get("record")))
-    return (f"landed {sha[:12]} observed in {target} at {tip[:12]}: {landing['method']} at "
-            f"{landing['at'][:12]}; {review}; target revision {tip}")
+    return (
+        f"landed {sha[:12]} observed in {target} at {tip[:12]}: {landing['method']} at "
+        f"{landing['at'][:12]}; {review}; target revision {tip}"
+    )
 
 
 def par_refresh_automatic(col, view):
@@ -15290,12 +16498,18 @@ def par_refresh_automatic(col, view):
         return
     changed = False
     for tid, row in par_tasks_view(view).items():
-        if row.get("automatic") != "yes" or row.get("state") != "finished" or row.get("contested"):
+        if (
+            row.get("automatic") != "yes"
+            or row.get("state") != "finished"
+            or row.get("contested")
+        ):
             continue
         local = view["tasks"].get(tid, {})
         try:
             if local.get("owner") == par_session():
-                par_change_state(tid, "landed", row["gen"], target=row.get("target"), main=col.main)
+                par_change_state(
+                    tid, "landed", row["gen"], target=row.get("target"), main=col.main
+                )
             elif (view["rc"].get(tid) or {}).get("completion"):
                 par_observe_submission(col, tid, None, expected=view["rc"][tid]["sha"])
             else:
@@ -15307,9 +16521,14 @@ def par_refresh_automatic(col, view):
             print(f"Automatic repair task-{tid} is awaiting integration: {exc}")
     for tid, local in view["tasks"].items():
         remote = view["rc"].get(tid, {})
-        if (local.get("automatic") == "yes" and local["state"] == "finished" and local["owner"] == par_session()
-                and remote.get("state") == "landed" and remote.get("session") == local["owner"]
-                and remote.get("gen") == local["gen"]):
+        if (
+            local.get("automatic") == "yes"
+            and local["state"] == "finished"
+            and local["owner"] == par_session()
+            and remote.get("state") == "landed"
+            and remote.get("session") == local["owner"]
+            and remote.get("gen") == local["gen"]
+        ):
             try:
                 par_change_state(tid, "landed", local["gen"], main=col.main)
                 changed = True
@@ -15326,28 +16545,45 @@ def par_observe_submission(col, tid, target, expected=None):
     if unknown or not row or row.get("bad") or row.get("contested"):
         raise ParallelError("submitted task unavailable or ownership unknown")
     if expected and row["sha"] != expected:
-        raise ParallelError("claim changed during the landing check; retry against the current generation")
+        raise ParallelError(
+            "claim changed during the landing check; retry against the current generation"
+        )
     if row.get("state") == "landed":
         return row["proof"]
     sub = row.get("submission") or {}
     if row.get("state") == "finished" and row.get("automatic") == "yes":
         sub = row.get("completion") or {}
         if not sub.get("target_repo"):
-            raise ParallelError("the completion names a checkout-local target; its owner must observe the landing")
+            raise ParallelError(
+                "the completion names a checkout-local target; its owner must observe the landing"
+            )
     elif row.get("state") != "submitted":
         sub = {}
     if not sub.get("commit") or not row.get("target"):
-        raise ParallelError("only a published submission with an intended target can be observed by a peer")
-    proof = par_landing_proof(col.main, tid, row, sub["commit"], target or row["target"], sub)
+        raise ParallelError(
+            "only a published submission with an intended target can be observed by a peer"
+        )
+    proof = par_landing_proof(
+        col.main, tid, row, sub["commit"], target or row["target"], sub
+    )
     payload = {k: v for k, v in row.items() if k not in ("sha", "via", "contested")}
-    payload.update(state="landed", proof=proof, moves=[*row.get("moves", []), "landed"], observed_by=par_session())
+    payload.update(
+        state="landed",
+        proof=proof,
+        moves=[*row.get("moves", []), "landed"],
+        observed_by=par_session(),
+    )
     blob, error = par_push_claim(row["via"], tid, payload, row["sha"])
     if not blob:
-        raise ParallelError(f"{proof}. Could not close the task on its publisher: {error}")
+        raise ParallelError(
+            f"{proof}. Could not close the task on its publisher: {error}"
+        )
     return f"task-{tid} is now landed ({proof})"
 
 
-def par_change_state(tid, state, gen, commit=None, target=None, evidence="", submission=None, main=None):
+def par_change_state(
+    tid, state, gen, commit=None, target=None, evidence="", submission=None, main=None
+):
     tid = tid[5:] if tid.startswith("task-") else tid
     with ParLock():
         tasks, events = par_load_valid()
@@ -15355,26 +16591,45 @@ def par_change_state(tid, state, gen, commit=None, target=None, evidence="", sub
         if not r:
             raise ParallelError(f"no task-{tid}")
         if r["owner"] != par_session() or r["gen"] != gen:
-            raise ParallelError(f"task-{tid} is owned by session {r['owner']} at generation {r['gen']}; you are "
-                                f"{par_session()} expecting generation {gen}. Not changed.")
+            raise ParallelError(
+                f"task-{tid} is owned by session {r['owner']} at generation {r['gen']}; you are "
+                f"{par_session()} expecting generation {gen}. Not changed."
+            )
         if state not in PAR_NEXT[r["state"]]:
-            order = {"landed": "finished, then landed", "submitted": "finished, then submitted"}.get(state, "")
-            raise ParallelError(f"task-{tid} cannot go {r['state']} -> {state}" + (f" (the order is {order})" if order else ""))
+            order = {
+                "landed": "finished, then landed",
+                "submitted": "finished, then submitted",
+            }.get(state, "")
+            raise ParallelError(
+                f"task-{tid} cannot go {r['state']} -> {state}"
+                + (f" (the order is {order})" if order else "")
+            )
         if state == "blocked" and not evidence.strip():
-            raise ParallelError('a blocked task needs its reason: --evidence "what it is waiting on". Not changed.')
+            raise ParallelError(
+                'a blocked task needs its reason: --evidence "what it is waiting on". Not changed.'
+            )
         remote = par_task_publisher(r)
         if r.get("publisher") and not remote:
-            raise ParallelError("no configured remote matches the published claim; ownership unknown. Not changed.")
+            raise ParallelError(
+                "no configured remote matches the published claim; ownership unknown. Not changed."
+            )
         if r["remote"] and not remote:
-            raise ParallelError("the publishing remote is unavailable; the task has not changed")
+            raise ParallelError(
+                "the publishing remote is unavailable; the task has not changed"
+            )
         remote_ours, held = True, None
         if remote and r["remote"]:
             rc = par_remote_claims(remote)
             if rc is None:
                 raise ParallelError(f"cannot read claim remote {remote!r}; not changed")
             held = rc.get(tid)
-            if (state == "landed" and held and held.get("state") == "landed" and held["session"] == r["owner"]
-                    and held["gen"] == r["gen"]):
+            if (
+                state == "landed"
+                and held
+                and held.get("state") == "landed"
+                and held["session"] == r["owner"]
+                and held["gen"] == r["gen"]
+            ):
                 par_log(events, tid, gen, f"{r['state']} -> landed")
                 r.update(state="landed", proof=held["proof"], remote=held["sha"])
                 par_save(tasks, events)
@@ -15383,11 +16638,20 @@ def par_change_state(tid, state, gen, commit=None, target=None, evidence="", sub
             if remote_ours and r.get("kind") == "repair" and state != "released":
                 claims, unknown = par_all_claims()
                 winner = claims.get(tid, {})
-                if unknown or winner.get("bad") or winner.get("contested") or winner.get("sha") != held["sha"]:
-                    raise ParallelError("repair ownership changed or is unknown; the prior owner may release its row")
+                if (
+                    unknown
+                    or winner.get("bad")
+                    or winner.get("contested")
+                    or winner.get("sha") != held["sha"]
+                ):
+                    raise ParallelError(
+                        "repair ownership changed or is unknown; the prior owner may release its row"
+                    )
             if not remote_ours and state != "released":
-                raise ParallelError(f"the remote claim on task-{tid} is now held by "
-                                    f"{held.get('session') if held else 'nobody'}; not changed. You may release your own row.")
+                raise ParallelError(
+                    f"the remote claim on task-{tid} is now held by "
+                    f"{held.get('session') if held else 'nobody'}; not changed. You may release your own row."
+                )
         proof = r["proof"]
         extra = {}
         if state == "blocked":
@@ -15397,7 +16661,13 @@ def par_change_state(tid, state, gen, commit=None, target=None, evidence="", sub
         if state in ("finished", "submitted", "landed"):
             recorded = re.match(r"(?:finished|submitted) at ([0-9a-f]+)", r["proof"])
             revision_name = commit or (recorded[1] if recorded else "HEAD")
-            revision = _pgit("rev-parse", "--verify", "--end-of-options", revision_name + "^{commit}", check=False)
+            revision = _pgit(
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                revision_name + "^{commit}",
+                check=False,
+            )
             sha = revision.stdout.strip() if revision.returncode == 0 else ""
             if not sha:
                 raise ParallelError("--commit does not name a commit")
@@ -15406,38 +16676,81 @@ def par_change_state(tid, state, gen, commit=None, target=None, evidence="", sub
             if state == "finished" and r.get("kind") == "work":
                 if working_changes(repo_root()) or not par_gated(sha):
                     raise ParallelError("finish work at a clean, reconciled commit")
-                if r["basis"] != "none" and _pgit("merge-base", "--is-ancestor", r["basis"], sha, check=False).returncode:
-                    raise ParallelError("the finished revision does not descend from the announcement")
+                if (
+                    r["basis"] != "none"
+                    and _pgit(
+                        "merge-base", "--is-ancestor", r["basis"], sha, check=False
+                    ).returncode
+                ):
+                    raise ParallelError(
+                        "the finished revision does not descend from the announcement"
+                    )
             if state == "landed" and (not recorded or not sha.startswith(recorded[1])):
-                raise ParallelError("--commit must name the work recorded as finished or submitted")
+                raise ParallelError(
+                    "--commit must name the work recorded as finished or submitted"
+                )
             if state == "submitted" and submission is None:
-                raise ParallelError("use lspec submit to verify the published branch and record its target")
-            if state == "submitted" and r["state"] == "finished" and (
-                    not recorded or _pgit("merge-base", "--is-ancestor", recorded[1], sha, check=False).returncode):
-                raise ParallelError("--commit must name the work recorded as finished, or a commit that integrates it")
+                raise ParallelError(
+                    "use lspec submit to verify the published branch and record its target"
+                )
+            if (
+                state == "submitted"
+                and r["state"] == "finished"
+                and (
+                    not recorded
+                    or _pgit(
+                        "merge-base", "--is-ancestor", recorded[1], sha, check=False
+                    ).returncode
+                )
+            ):
+                raise ParallelError(
+                    "--commit must name the work recorded as finished, or a commit that integrates it"
+                )
             if state == "finished" and r.get("automatic") == "yes":
                 intended = par_land_target(remote, r)
-                extra["completion"] = dict(commit=sha, target=intended, target_repo=par_remote_id(intended.partition("/")[0]))
+                extra["completion"] = dict(
+                    commit=sha,
+                    target=intended,
+                    target_repo=par_remote_id(intended.partition("/")[0]),
+                )
                 r["target"] = intended
             if state == "landed":
                 target = target or par_land_target(remote, r)
-                sub = (held or {}).get("submission") or (held or {}).get("completion") or json.loads(r.get("submission_json") or "{}")
+                sub = (
+                    (held or {}).get("submission")
+                    or (held or {}).get("completion")
+                    or json.loads(r.get("submission_json") or "{}")
+                )
                 proof = par_landing_proof(main, tid, r, sha, target, sub)
                 if evidence:
                     proof += "; " + evidence
             elif state == "submitted":
                 where = submission or {}
                 extra["submission"] = dict(commit=sha, **where)
-                proof = (f"submitted at {sha[:12]}" + (f" to {where['pushed']}" if where.get("pushed") else "")
-                         + (f" for {where['target']}" if where.get("target") else "") + (f"; {evidence}" if evidence else ""))
+                proof = (
+                    f"submitted at {sha[:12]}"
+                    + (f" to {where['pushed']}" if where.get("pushed") else "")
+                    + (f" for {where['target']}" if where.get("target") else "")
+                    + (f"; {evidence}" if evidence else "")
+                )
             else:
                 proof = f"{state} at {sha[:12]}; {evidence}".strip("; ")
-        if remote and r["remote"] and remote_ours and state in ("landed", "released") and r.get("kind") != "repair":
+        if (
+            remote
+            and r["remote"]
+            and remote_ours
+            and state in ("landed", "released")
+            and r.get("kind") != "repair"
+        ):
             if not par_delete_claim(remote, tid, r["remote"]):
-                raise ParallelError("the remote claim changed while releasing; not changed")
+                raise ParallelError(
+                    "the remote claim changed while releasing; not changed"
+                )
         elif remote and r["remote"] and remote_ours:
             payload = {k: v for k, v in held.items() if k not in ("sha", "via")}
-            payload.update(state=state, proof=proof, moves=[*held.get("moves", []), state], **extra)
+            payload.update(
+                state=state, proof=proof, moves=[*held.get("moves", []), state], **extra
+            )
             if extra.get("completion"):
                 payload["target"] = r["target"]
             if state == "submitted" and extra["submission"].get("target"):
@@ -15450,45 +16763,75 @@ def par_change_state(tid, state, gen, commit=None, target=None, evidence="", sub
         r["state"], r["proof"] = state, proof
         if state == "submitted" and extra["submission"].get("target"):
             r["target"] = extra["submission"]["target"]
-            r["submission_json"] = json.dumps(extra["submission"], separators=(",", ":"))
+            r["submission_json"] = json.dumps(
+                extra["submission"], separators=(",", ":")
+            )
         par_save(tasks, events)
         return f"task-{tid} is now {state}" + (f" ({proof})" if proof else "")
 
 
 def par_wait(col, timeout, interval):
     import math
-    if not (math.isfinite(timeout) and timeout >= 0 and math.isfinite(interval) and interval > 0):
-        raise ParallelError("wait requires a finite nonnegative timeout and a positive finite interval")
+
+    if not (
+        math.isfinite(timeout)
+        and timeout >= 0
+        and math.isfinite(interval)
+        and interval > 0
+    ):
+        raise ParallelError(
+            "wait requires a finite nonnegative timeout and a positive finite interval"
+        )
     deadline = time.monotonic() + timeout
     while True:
         v = par_board_view(col)
         pend = v["pending"]
         if pend is None or v["tasks"] is None:
-            print("board wait: obligations or the board cannot be read; cannot wait. Nothing changed.")
+            print(
+                "board wait: obligations or the board cannot be read; cannot wait. Nothing changed."
+            )
             return 2
-        states = [(q, *par_ownership(q, v["tasks"], v["rc"], v["unknown"], v.get("publishers", ()))) for q in pend + par_review_repairs(col)]
+        states = [
+            (
+                q,
+                *par_ownership(
+                    q, v["tasks"], v["rc"], v["unknown"], v.get("publishers", ())
+                ),
+            )
+            for q in pend + par_review_repairs(col)
+        ]
         unknown = [x for x in states if x[1] == "unknown"]
         if unknown:
-            print(f"board wait: ownership unknown ({unknown[0][2]}); cannot wait. Nothing changed.")
+            print(
+                f"board wait: ownership unknown ({unknown[0][2]}); cannot wait. Nothing changed."
+            )
             return 2
         others = [x for x in states if x[1] == "other"]
         if not others:
             print("board wait: no other session holds a pending obligation.")
-            print("  Next: git fetch; bring in the shared branch (fast-forward if you have no commits, otherwise a "
-                  "merge through the gate); then " + cmd(command(col, "start")) + ".")
+            print(
+                "  Next: git fetch; bring in the shared branch (fast-forward if you have no commits, otherwise a "
+                "merge through the gate); then " + cmd(command(col, "start")) + "."
+            )
             return 0
         blocked = [x for x in others if "blocked" in x[2]]
         if blocked and len(blocked) == len(others):
             for q, _, d in blocked:
                 print(f"board wait: {q['id']} is held by {d}")
-            print("  It is waiting on a decision; waiting will not help. End with "
-                  + cmd(command(col, "finish", "--blocked", "REASON")) + ".")
+            print(
+                "  It is waiting on a decision; waiting will not help. End with "
+                + cmd(command(col, "finish", "--blocked", "REASON"))
+                + "."
+            )
             return 3
         if time.monotonic() >= deadline:
             for q, _, d in others:
                 print(f"board wait: still held after {int(timeout)}s: {q['id']} by {d}")
-            print("  Timed out; nothing changed. Do not take over without the user's agreement. End with "
-                  + cmd(command(col, "finish", "--blocked", "REASON")) + ".")
+            print(
+                "  Timed out; nothing changed. Do not take over without the user's agreement. End with "
+                + cmd(command(col, "finish", "--blocked", "REASON"))
+                + "."
+            )
             return 4
         time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
@@ -15507,7 +16850,11 @@ def par_gated(sha):
     parents = [l.split()[1] for l in head.splitlines() if l.startswith("parent ")]
     tree = next(l.split()[1] for l in head.splitlines() if l.startswith("tree "))
     m = _PAR_CANDIDATE_RE.findall(body)
-    return len(m) == 1 and (m[0][0].split(",") if m[0][0] != "-" else []) == parents and m[0][1] == tree
+    return (
+        len(m) == 1
+        and (m[0][0].split(",") if m[0][0] != "-" else []) == parents
+        and m[0][1] == tree
+    )
 
 
 PAR_ARCHIVE = ".lspec/landings"
@@ -15519,7 +16866,9 @@ def par_archived_records(tree, roots):
     records = []
     for line in entries.splitlines():
         meta, _, path = line.partition("\t")
-        name = re.fullmatch(re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit", path)
+        name = re.fullmatch(
+            re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit", path
+        )
         if not name:
             continue
         mode, kind, oid = meta.split()
@@ -15530,16 +16879,37 @@ def par_archived_records(tree, roots):
         body = message.decode("utf-8", errors="replace")
         parents = re.findall(rb"^parent ([0-9a-f]{40})$", headers, re.M)
         mapping = _PAR_LANDING_RE.findall(body)
-        if (len(mapping) != 1 or mapping[0][:2] != name.groups() or len(parents) != 1
-                or not re.search(r"^Reconciled: landing-source-v1 ", body, re.M)):
+        if (
+            len(mapping) != 1
+            or mapping[0][:2] != name.groups()
+            or len(parents) != 1
+            or not re.search(r"^Reconciled: landing-source-v1 ", body, re.M)
+        ):
             raise ParallelError(f"invalid landing receipt in {path}")
         parent = parents[0].decode()
-        if not any(not _pgit("merge-base", "--is-ancestor", parent, root, check=False).returncode for root in roots):
-            raise ParallelError(f"{path}: the review was based on a commit outside the target history")
-        record = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"],
-                                input=raw, capture_output=True, check=True).stdout.decode().strip()
+        if not any(
+            not _pgit(
+                "merge-base", "--is-ancestor", parent, root, check=False
+            ).returncode
+            for root in roots
+        ):
+            raise ParallelError(
+                f"{path}: the review was based on a commit outside the target history"
+            )
+        record = (
+            subprocess.run(
+                ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+                input=raw,
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
         if not par_gated(record) or _par_tree(record) != _par_tree(parent):
-            raise ParallelError(f"{path}: archived receipt differs from its reviewed parents or tree")
+            raise ParallelError(
+                f"{path}: archived receipt differs from its reviewed parents or tree"
+            )
         par_rewrite_range(mapping[0][2], mapping[0][1], parent, mapping[0][3])
         records.append((record, parent))
     return records
@@ -15558,7 +16928,9 @@ def par_archive_record(col, revision, task, target):
     stored_target = json.loads(info[0])["target"]
     tip = par_fetch_target(target or stored_target)
     if _pgit("merge-base", "--is-ancestor", record + "^", tip, check=False).returncode:
-        raise ParallelError("the record must be reviewed from an existing target commit before it can be archived")
+        raise ParallelError(
+            "the record must be reviewed from an existing target commit before it can be archived"
+        )
     problems = par_verify_commit(col.main, record)
     if problems:
         raise ParallelError("invalid landing review: " + "; ".join(problems))
@@ -15566,9 +16938,13 @@ def par_archive_record(col, revision, task, target):
     root = Path(repo_root())
     path = root / PAR_ARCHIVE / f"{source}-{at}.commit"
     if path.resolve() != path:
-        raise ParallelError("the landing archive path must be inside the checkout and contain no symlink")
+        raise ParallelError(
+            "the landing archive path must be inside the checkout and contain no symlink"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = subprocess.run(["git", "cat-file", "commit", record], capture_output=True, check=True).stdout
+    raw = subprocess.run(
+        ["git", "cat-file", "commit", record], capture_output=True, check=True
+    ).stdout
     try:
         with path.open("xb") as output:
             output.write(raw)
@@ -15576,7 +16952,9 @@ def par_archive_record(col, revision, task, target):
         if path.read_bytes() != raw:
             raise ParallelError("another review already occupies this landing archive")
     _pgit("add", "--", str(path))
-    print(f"Staged {path.relative_to(root)}. Reconcile and commit this file, then submit it through project policy.")
+    print(
+        f"Staged {path.relative_to(root)}. Reconcile and commit this file, then submit it through project policy."
+    )
     return 0
 
 
@@ -15588,45 +16966,101 @@ def par_detect_landing(sha, target):
     if not _pgit("merge-base", "--is-ancestor", sha, tip, check=False).returncode:
         after = _pgit("rev-list", "--first-parent", "--reverse", tip, "^" + sha).split()
         # The first commit on the target's first-parent line that contains sha.
-        m = next((c for c in after if not _pgit("merge-base", "--is-ancestor", sha, c, check=False).returncode), None)
+        m = next(
+            (
+                c
+                for c in after
+                if not _pgit(
+                    "merge-base", "--is-ancestor", sha, c, check=False
+                ).returncode
+            ),
+            None,
+        )
         if m is None or _pgit("rev-parse", m + "^1") == sha:
             # sha is on the target's first-parent line: it is the landed commit itself
-            return dict(landed=True, method="fast-forward", at=sha, pre=sha, review="reviewed at its own commit")
+            return dict(
+                landed=True,
+                method="fast-forward",
+                at=sha,
+                pre=sha,
+                review="reviewed at its own commit",
+            )
         pre = _pgit("rev-parse", m + "^1")
         if par_gated(m):
             review = "reviewed at the merge (its receipt names its parents and tree)"
-        elif _par_tree(m) == _par_tree(sha) and not _pgit("merge-base", "--is-ancestor", pre, sha, check=False).returncode:
+        elif (
+            _par_tree(m) == _par_tree(sha)
+            and not _pgit(
+                "merge-base", "--is-ancestor", pre, sha, check=False
+            ).returncode
+        ):
             review = "reviewed: the merge result is the submission's own reviewed tree"
         else:
-            review = ("combination unreviewed: a merge made outside the gate; its obligations are inherited by every "
-                      "later commit (start lists them)")
-        return dict(landed=True, method="merge", at=m, pre=pre, review=review,
-                    pending_merge=review.startswith("combination unreviewed"))
-    records = _pgit("log", "--format=%H", "--fixed-strings", f"--grep=Reconciled: landing-v1 {sha} ", tip).split()
+            review = (
+                "combination unreviewed: a merge made outside the gate; its obligations are inherited by every "
+                "later commit (start lists them)"
+            )
+        return dict(
+            landed=True,
+            method="merge",
+            at=m,
+            pre=pre,
+            review=review,
+            pending_merge=review.startswith("combination unreviewed"),
+        )
+    records = _pgit(
+        "log",
+        "--format=%H",
+        "--fixed-strings",
+        f"--grep=Reconciled: landing-v1 {sha} ",
+        tip,
+    ).split()
     records.extend(record for record, _ in par_archived_records(tip, [tip]))
     for record in records:
         body = _pgit("show", "-s", "--format=%B", record)
         for source, at, pre, method in _PAR_LANDING_RE.findall(body):
-            if source == sha and par_gated(record) and not _pgit("merge-base", "--is-ancestor", at, record, check=False).returncode:
-                return dict(landed=True, method=method, at=at, pre=pre, record=record,
-                            review="reviewed in landing record " + record[:12])
+            if (
+                source == sha
+                and par_gated(record)
+                and not _pgit(
+                    "merge-base", "--is-ancestor", at, record, check=False
+                ).returncode
+            ):
+                return dict(
+                    landed=True,
+                    method=method,
+                    at=at,
+                    pre=pre,
+                    record=record,
+                    review="reviewed in landing record " + record[:12],
+                )
     return dict(landed=False)
 
 
-_PAR_LANDING_RE = re.compile(r"^Reconciled: landing-v1 ([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([\w-]+)$", re.M)
+_PAR_LANDING_RE = re.compile(
+    r"^Reconciled: landing-v1 ([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([\w-]+)$",
+    re.M,
+)
 
 
 def par_rewrite_range(before, at, tip, method):
     """The host-reported first-parent range, checked against the actual target."""
     chain = _pgit("rev-list", "--first-parent", tip).split()
     if before not in chain or at not in chain or chain.index(before) <= chain.index(at):
-        raise ParallelError("the reported before and landed revisions must bound a range on the target's first-parent history")
-    commits = chain[chain.index(at):chain.index(before)]
+        raise ParallelError(
+            "the reported before and landed revisions must bound a range on the target's first-parent history"
+        )
+    commits = chain[chain.index(at) : chain.index(before)]
     if method == "squash" and len(commits) != 1:
         raise ParallelError("a squash must name exactly one landed commit")
     if method not in ("squash", "rebase", "squash-or-rebase"):
         raise ParallelError(f"unknown rewrite method {method!r}")
-    if any(len(line.split()) != 2 for line in _pgit("rev-list", "--parents", "--first-parent", f"{before}..{at}").splitlines()):
+    if any(
+        len(line.split()) != 2
+        for line in _pgit(
+            "rev-list", "--parents", "--first-parent", f"{before}..{at}"
+        ).splitlines()
+    ):
         raise ParallelError("a rewritten landing must be a linear range")
 
 
@@ -15640,19 +17074,36 @@ def par_landing_items(ctx, items, landing, parents, tree):
     with every change the landing dropped, against this candidate."""
     S, C, P = landing["sha"], landing["at"], landing["pre"]
     binding = dict(parents=parents, tree=tree)
-    if len(parents) != 1 or _pgit("merge-base", "--is-ancestor", C, parents[0], check=False).returncode:
-        items.append(item("landing", landing["task"], f"the landing record belongs on the target, after {C[:12]}", True,
-                          detail=f"check out {landing.get('target') or 'the target'} at or after {C[:12]}, then rerun "
-                          "lspec land TASK --record"))
+    if (
+        len(parents) != 1
+        or _pgit("merge-base", "--is-ancestor", C, parents[0], check=False).returncode
+    ):
+        items.append(
+            item(
+                "landing",
+                landing["task"],
+                f"the landing record belongs on the target, after {C[:12]}",
+                True,
+                detail=f"check out {landing.get('target') or 'the target'} at or after {C[:12]}, then rerun "
+                "lspec land TASK --record",
+            )
+        )
         return items
     try:
         sc = MergeScanner(ctx.staged.main)
-        at, pre, sub = sc.snapshot(_par_tree(C)), sc.snapshot(_par_tree(P)), sc.snapshot(_par_tree(S))
+        at, pre, sub = (
+            sc.snapshot(_par_tree(C)),
+            sc.snapshot(_par_tree(P)),
+            sc.snapshot(_par_tree(S)),
+        )
         now = sc.snapshot(tree)
         declared = {}
         for key in sorted(sc.keys(at) | sc.keys(pre) | sc.keys(sub)):
             ev = sc.evidence(at, key)
-            if ev and not any((o := sc.evidence(s, key)) and o["digest"] == ev["digest"] for s in (pre, sub)):
+            if ev and not any(
+                (o := sc.evidence(s, key)) and o["digest"] == ev["digest"]
+                for s in (pre, sub)
+            ):
                 declared[key] = ev["digest"]
         base = landing.get("base") or _pgit("merge-base", S, C)
         mine = sc.scan(S)
@@ -15661,35 +17112,79 @@ def par_landing_items(ctx, items, landing, parents, tree):
             # no longer in the target's history: carried to the landing.
             key = tuple(q["key"])
             ev = sc.evidence(at, key)
-            if ev and all(_pgit("merge-base", "--is-ancestor", o, C, check=False).returncode for o in q["origins"]):
+            if ev and all(
+                _pgit("merge-base", "--is-ancestor", o, C, check=False).returncode
+                for o in q["origins"]
+            ):
                 declared.setdefault(key, ev["digest"])
         pending_now = {q["id"]: q for q in sc.scan(parents[0])["additional_questions"]}
         carried = {}
         for e in mine["resolved"]:
             qid = _pdigest(list(e["key"]))[:16]
-            if qid in pending_now and not _pgit("merge-base", "--is-ancestor", e["origin"], C, check=False).returncode:
-                carried[qid] = pending_now[qid]  # resolved in the submission, pending again in the target
+            if (
+                qid in pending_now
+                and not _pgit(
+                    "merge-base", "--is-ancestor", e["origin"], C, check=False
+                ).returncode
+            ):
+                carried[qid] = pending_now[
+                    qid
+                ]  # resolved in the submission, pending again in the target
         # A change restored since the landing, in an ordinary commit before this record, is kept.
-        drops = [q for q in par_dispositions([P, S], _par_tree(C)) if not _par_restored_tree(tree, q)]
+        drops = [
+            q
+            for q in par_dispositions([P, S], _par_tree(C))
+            if not _par_restored_tree(tree, q)
+        ]
     except ParallelError as e:
         kind = "incomplete" if isinstance(e, ParallelIncomplete) else "unestablished"
-        items.append(item("parallel", "history", "the landing cannot be analysed", True,
-                          detail=f"{kind}: {e}; the submission {S[:12]} and its history must be present here"))
+        items.append(
+            item(
+                "parallel",
+                "history",
+                "the landing cannot be analysed",
+                True,
+                detail=f"{kind}: {e}; the submission {S[:12]} and its history must be present here",
+            )
+        )
         return items
-    lines = [f"Reconciled: landing-v1 {S} {C} {P} {landing['method'].replace(' ', '-')}"]
+    lines = [
+        f"Reconciled: landing-v1 {S} {C} {P} {landing['method'].replace(' ', '-')}"
+    ]
     if landing.get("evidence"):
-        lines.append("Reconciled: landing-source-v1 " + json.dumps(
-            dict(evidence=landing["evidence"], target=landing["target"], submission_tree=_par_tree(S),
-                 before_tree=_par_tree(P), landed_tree=_par_tree(C)), ensure_ascii=True))
-    lines += [f"Reconciled: landing-event-v1 {C} {d} {json.dumps(list(k), separators=(',', ':'))}"
-              for k, d in sorted(declared.items())]
+        lines.append(
+            "Reconciled: landing-source-v1 "
+            + json.dumps(
+                dict(
+                    evidence=landing["evidence"],
+                    target=landing["target"],
+                    submission_tree=_par_tree(S),
+                    before_tree=_par_tree(P),
+                    landed_tree=_par_tree(C),
+                ),
+                ensure_ascii=True,
+            )
+        )
+    lines += [
+        f"Reconciled: landing-event-v1 {C} {d} {json.dumps(list(k), separators=(',', ':'))}"
+        for k, d in sorted(declared.items())
+    ]
     for c in _pgit("rev-list", "--reverse", f"{base}..{S}").split():
-        for rec in re.findall(r"^Reconciled: ((?:assessment|disposition)-v1 .*)$",
-                              _pgit("show", "-s", "--format=%B", c), re.M):
+        for rec in re.findall(
+            r"^Reconciled: ((?:assessment|disposition)-v1 .*)$",
+            _pgit("show", "-s", "--format=%B", c),
+            re.M,
+        ):
             lines.append(f"Reconciled: landing-note-v1 {c[:12]} {rec}")
     for q in drops:
-        description = {k: q[k] for k in ("path", "passage", "kind", "base", "introduced", "final", "by")}
-        lines.append(f"Reconciled: landing-loss-v1 {C} {q['id']} " + json.dumps(description, ensure_ascii=True))
+        description = {
+            k: q[k]
+            for k in ("path", "passage", "kind", "base", "introduced", "final", "by")
+        }
+        lines.append(
+            f"Reconciled: landing-loss-v1 {C} {q['id']} "
+            + json.dumps(description, ensure_ascii=True)
+        )
     ctx.landing_trailers = lines
     # A rewrite can remove an ordinary review trailer as well as a merge assessment.
     # Only recover reviews the source had actually cleared, on unchanged evidence.
@@ -15713,60 +17208,129 @@ def par_landing_items(ctx, items, landing, parents, tree):
             q = par_typed_repair(r)
             detail = par_bind_lease(ctx, q, view)
             if detail:
-                items.append(item("claim", q["id"], f"claim owed review {q['id']} before restoring {name}'s review", True, detail=detail))
+                items.append(
+                    item(
+                        "claim",
+                        q["id"],
+                        f"claim owed review {q['id']} before restoring {name}'s review",
+                        True,
+                        detail=detail,
+                    )
+                )
         excerpts = [sc.evidence(now, par_review_key(r)) for r in rows]
-        carrier = item("cross-parent", "landing-review " + name, f"confirm the submission's review of {name}", False,
-                       evidence=_pdigest([S, C, binding, excerpts]), excerpt="\n".join(
-                           f"{address}: {value}" for ev in excerpts for address, value in ev["excerpts"].items()),
-                       question="Do these dependent and target claims still agree? Give the specific reason.")
+        carrier = item(
+            "cross-parent",
+            "landing-review " + name,
+            f"confirm the submission's review of {name}",
+            False,
+            evidence=_pdigest([S, C, binding, excerpts]),
+            excerpt="\n".join(
+                f"{address}: {value}"
+                for ev in excerpts
+                for address, value in ev["excerpts"].items()
+            ),
+            question="Do these dependent and target claims still agree? Give the specific reason.",
+        )
         carrier["claim"] = carrier["landing_review"] = name
         items.append(carrier)
     owed = []
     for key in declared:
         ev = sc.evidence(now, key)
         if ev is not None:
-            owed.append(dict(id=_pdigest(list(key))[:16], key=key, kind=key[0], evidence=ev["digest"],
-                             excerpts=ev["excerpts"], origins=[C]))
+            owed.append(
+                dict(
+                    id=_pdigest(list(key))[:16],
+                    key=key,
+                    kind=key[0],
+                    evidence=ev["digest"],
+                    excerpts=ev["excerpts"],
+                    origins=[C],
+                )
+            )
     for qid, q in carried.items():
         ev = sc.evidence(now, tuple(q["key"]))
         if ev is not None and qid not in {o["id"] for o in owed}:
-            owed.append(dict(q, key=tuple(q["key"]), evidence=ev["digest"], excerpts=ev["excerpts"]))
+            owed.append(
+                dict(
+                    q,
+                    key=tuple(q["key"]),
+                    evidence=ev["digest"],
+                    excerpts=ev["excerpts"],
+                )
+            )
     for q in owed:
-        carrier = item("cross-parent", q["id"], "assess at the landing " + " <-> ".join(q["key"][1:]), False,
-                       question=f"{S[:12]} landed by {landing['method']} at {C[:12]}, combined with target content "
-                       "it may not have integrated. Does this exact relationship or complete status view hold now? "
-                       "Answer holds with a specific reason only if it does; otherwise repair and restage.")
+        carrier = item(
+            "cross-parent",
+            q["id"],
+            "assess at the landing " + " <-> ".join(q["key"][1:]),
+            False,
+            question=f"{S[:12]} landed by {landing['method']} at {C[:12]}, combined with target content "
+            "it may not have integrated. Does this exact relationship or complete status view hold now? "
+            "Answer holds with a specific reason only if it does; otherwise repair and restage.",
+        )
         carrier["assessments"] = [q]
         items.append(carrier)
     for it in items:
         if it.get("assessments") and "assessment_candidate" not in it:
             it["assessment_candidate"] = binding
-            it["evidence"] = _pdigest(dict(original=it["evidence"], candidate=binding, assessments=it["assessments"]))
+            it["evidence"] = _pdigest(
+                dict(
+                    original=it["evidence"],
+                    candidate=binding,
+                    assessments=it["assessments"],
+                )
+            )
             for q in it["assessments"]:
-                it["excerpt"] = (it.get("excerpt") or "") + f"\nexact assessment {q['id']} [{q['evidence']}]\n" + "\n".join(
-                    f"{n}: {t}" for n, t in q["excerpts"].items())
+                it["excerpt"] = (
+                    (it.get("excerpt") or "")
+                    + f"\nexact assessment {q['id']} [{q['evidence']}]\n"
+                    + "\n".join(f"{n}: {t}" for n, t in q["excerpts"].items())
+                )
                 it["excerpt"] += "\nobligation origins: " + ", ".join(q["origins"])
     shown = lambda v: "(absent)" if v is None else v
     virtual = dict(parents=[P, S], tree=_par_tree(C))
     for q in drops:
-        it = item("disposition", q["id"], f"{q['kind']} at the landing: {q['path']}#{q['passage']}", False,
-                  evidence=_pdigest(dict(candidate=binding, landing=virtual, question=q)),
-                  excerpt="\n".join([f"{q['kind']}: {q['path']}#{q['passage']}", "base:      " + shown(q["base"]),
-                                     "parent:    " + shown(q["introduced"]), "landed:    " + shown(q["final"]),
-                                     ("absent from: " if q["kind"].startswith("deletion") else "present in: ")
-                                     + ", ".join(q["by"]), f"landing: {landing['method']} {C} of {S} onto {P}",
-                                     "merge base: " + q["base_commit"]]),
-                  question="The landing combined the target and the submission and did not keep this change. If the "
-                  "loss is unintended, restore it, stage, and rerun reconcile. If it is intended, answer intended "
-                  "with --ref naming the passage in the candidate whose content justifies it, and a specific reason.")
-        it["disposition"], it["disposition_candidate"], it["landing_candidate"] = q, binding, virtual
+        it = item(
+            "disposition",
+            q["id"],
+            f"{q['kind']} at the landing: {q['path']}#{q['passage']}",
+            False,
+            evidence=_pdigest(dict(candidate=binding, landing=virtual, question=q)),
+            excerpt="\n".join(
+                [
+                    f"{q['kind']}: {q['path']}#{q['passage']}",
+                    "base:      " + shown(q["base"]),
+                    "parent:    " + shown(q["introduced"]),
+                    "landed:    " + shown(q["final"]),
+                    (
+                        "absent from: "
+                        if q["kind"].startswith("deletion")
+                        else "present in: "
+                    )
+                    + ", ".join(q["by"]),
+                    f"landing: {landing['method']} {C} of {S} onto {P}",
+                    "merge base: " + q["base_commit"],
+                ]
+            ),
+            question="The landing combined the target and the submission and did not keep this change. If the "
+            "loss is unintended, restore it, stage, and rerun reconcile. If it is intended, answer intended "
+            "with --ref naming the passage in the candidate whose content justifies it, and a specific reason.",
+        )
+        it["disposition"], it["disposition_candidate"], it["landing_candidate"] = (
+            q,
+            binding,
+            virtual,
+        )
         it["landing_at"] = C
         items.append(it)
     return items
 
 
 def par_landing_disposition_line(C, q, ref, reason):
-    return f"Reconciled: landing-disposition-v1 {C} {q['id']} {q['digest']} {ref} — " + " ".join(reason.split())
+    return (
+        f"Reconciled: landing-disposition-v1 {C} {q['id']} {q['digest']} {ref} — "
+        + " ".join(reason.split())
+    )
 
 
 def par_inherited_dispositions(sc, sha, parents, body=None):
@@ -15780,12 +17344,18 @@ def par_inherited_dispositions(sc, sha, parents, body=None):
     tree = _par_tree(sha)
     if body is None:
         body = _pgit("show", "-s", "--format=%B", sha)
-    recorded = {qid: (ps, t, evidence, ref) for qid, ps, t, evidence, ref, _ in _PAR_DISPOSITION_RE.findall(body)}
+    recorded = {
+        qid: (ps, t, evidence, ref)
+        for qid, ps, t, evidence, ref, _ in _PAR_DISPOSITION_RE.findall(body)
+    }
     out = []
     for q in par_dispositions(parents, tree):
         record = recorded.get(q["id"])
-        if (record and record[:3] == (",".join(parents), tree, q["digest"])
-                and not par_ref_problem(tree, record[3])):
+        if (
+            record
+            and record[:3] == (",".join(parents), tree, q["digest"])
+            and not par_ref_problem(tree, record[3])
+        ):
             continue
         key = ("disposition", f"{q['path']}#{q['passage']}", sha, q["id"])
         out.append(dict(origin=sha, key=key, q=q))
@@ -15793,7 +17363,9 @@ def par_inherited_dispositions(sc, sha, parents, body=None):
     return out
 
 
-_PAR_DISP_MEMO = {}  # merge sha -> its inherited dispositions: a commit's content never changes
+_PAR_DISP_MEMO = (
+    {}
+)  # merge sha -> its inherited dispositions: a commit's content never changes
 
 
 def _par_restored(sc, head, q):
@@ -15812,16 +17384,22 @@ def _par_restored_tree(tree, q):
     if passage == "(submodule commit)":
         return (oid if mode == "160000" else None) == q["introduced"]
     if passage == "(symlink target)":
-        return (os.fsdecode(_par_blob(oid)) if mode == "120000" else None) == q["introduced"]
+        return (os.fsdecode(_par_blob(oid)) if mode == "120000" else None) == q[
+            "introduced"
+        ]
     parts = _par_passages(q["path"], _par_blob(oid)) if mode.startswith("100") else {}
     if "minimum" in q:
         blocks = parts.get(_PAR_TEXT, ())
-        return (all(blocks.count(b) >= n for b, n in q["minimum"].items())
-                and all(blocks.count(b) <= n for b, n in q["maximum"].items()))
+        return all(blocks.count(b) >= n for b, n in q["minimum"].items()) and all(
+            blocks.count(b) <= n for b, n in q["maximum"].items()
+        )
     return parts.get(passage) == q["introduced"]
 
 
-_PAR_INHERITED_DISP_RE = re.compile(r"^Reconciled: inherited-disposition-v1 ([0-9a-f]{40}) ([0-9a-f]{16}) (\S+) — (.+)$", re.M)
+_PAR_INHERITED_DISP_RE = re.compile(
+    r"^Reconciled: inherited-disposition-v1 ([0-9a-f]{40}) ([0-9a-f]{16}) (\S+) — (.+)$",
+    re.M,
+)
 
 
 # ---- the gate: items, answers, receipt --------------------------------------
@@ -15848,15 +17426,25 @@ def par_bind_lease(ctx, q, view):
     if state == "unclaimed" and ctx.request and view["shared"] and not par_peers(view):
         try:
             selector = par_repair_identity(q)[0] if q.get("bases") else q["id"]
-            notice = par_claim(ctx.staged, selector, f"Assess {' <-> '.join(q['key'][1:])}",
-                               f"Resolve outstanding {q['kind']} {q['id']}", kind=q["kind"], automatic=True)
-            print(f"Automatic {q['kind']} repair {q['id']} for {' <-> '.join(q['key'][1:])}: {notice}. "
-                  "Finish records local completion; start checks the target after push.")
+            notice = par_claim(
+                ctx.staged,
+                selector,
+                f"Assess {' <-> '.join(q['key'][1:])}",
+                f"Resolve outstanding {q['kind']} {q['id']}",
+                kind=q["kind"],
+                automatic=True,
+            )
+            print(
+                f"Automatic {q['kind']} repair {q['id']} for {' <-> '.join(q['key'][1:])}: {notice}. "
+                "Finish records local completion; start checks the target after push."
+            )
         except ParallelError as exc:
             detail = str(exc)
         view.update(par_board_view(None, pending=[]))
     generation = par_lease_generation(q, view)
-    question = {k: q[k] for k in ("id", "kind", "key", "origins", "evidence", "bases") if k in q}
+    question = {
+        k: q[k] for k in ("id", "kind", "key", "origins", "evidence", "bases") if k in q
+    }
     tid = par_repair_identity(q)[0]
     ctx.repair_leases[tid] = dict(question=question, generation=generation)
     if generation is not None:
@@ -15865,17 +17453,24 @@ def par_bind_lease(ctx, q, view):
     if owner == "unknown" and view["unknown"]:
         return f"{current}. {PAR_OFFLINE}"
     return (detail if owner == "unclaimed" else current) + (
-        f"; see lspec board report or lspec claim {q['id']} --kind {q['kind']} --intent TEXT --done TEXT")
+        f"; see lspec board report or lspec claim {q['id']} --kind {q['kind']} --intent TEXT --done TEXT"
+    )
 
 
 def par_review_claim_items(ctx, items):
     """An owed review this commit records is a repair (C4): with other
     sessions present, recording it needs this session's claim on it."""
     named = set(getattr(ctx, "review_named", ()) or ())
-    touched = named | {it["claim"] for it in items if it["kind"] == "neighbor" and it.get("claim")}
+    touched = named | {
+        it["claim"] for it in items if it["kind"] == "neighbor" and it.get("claim")
+    }
     if not touched:
         return []
-    cleared = [r for r in head_obligations(ctx) if r["kind"] != "unknown" and dep_name(r) in touched]
+    cleared = [
+        r
+        for r in head_obligations(ctx)
+        if r["kind"] != "unknown" and dep_name(r) in touched
+    ]
     if not cleared:
         return []
     view = par_gate_view(ctx)
@@ -15884,8 +17479,15 @@ def par_review_claim_items(ctx, items):
         q = par_typed_repair(r)
         detail = par_bind_lease(ctx, q, view)
         if detail:
-            out.append(item("claim", q["id"], f"claim owed review {q['id']} ({dep_name(r)}) before recording it", True,
-                            detail=detail))
+            out.append(
+                item(
+                    "claim",
+                    q["id"],
+                    f"claim owed review {q['id']} ({dep_name(r)}) before recording it",
+                    True,
+                    detail=detail,
+                )
+            )
     return out
 
 
@@ -15895,7 +17497,15 @@ def par_items(ctx, items):
     try:
         parents, tree = par_staged_basis()
     except ParallelError as e:
-        items.append(item("parallel", "candidate", "the staged candidate cannot be read", True, detail=str(e)))
+        items.append(
+            item(
+                "parallel",
+                "candidate",
+                "the staged candidate cannot be read",
+                True,
+                detail=str(e),
+            )
+        )
         return items
     selected = getattr(ctx, "assess", None)
     items += par_review_claim_items(ctx, items)
@@ -15904,7 +17514,9 @@ def par_items(ctx, items):
         return par_landing_items(ctx, items, landing, parents, tree)
     if not par_active(parents):
         if selected:
-            items.append(item("claim", selected, "selected obligation is not pending", True))
+            items.append(
+                item("claim", selected, "selected obligation is not pending", True)
+            )
         return items
     try:
         sc = MergeScanner(ctx.staged.main)
@@ -15912,76 +17524,152 @@ def par_items(ctx, items):
         drops = par_dispositions(parents, tree)
     except ParallelError as e:
         kind = "incomplete" if isinstance(e, ParallelIncomplete) else "unestablished"
-        items.append(item("parallel", "history", "merge obligations cannot be established", True,
-                          detail=f"{kind}: {e}; no receipt until the history is available"))
+        items.append(
+            item(
+                "parallel",
+                "history",
+                "merge obligations cannot be established",
+                True,
+                detail=f"{kind}: {e}; no receipt until the history is available",
+            )
+        )
         return items
     binding = dict(parents=parents, tree=tree)
     try:
         previous = par_prior_questions(sc, parents)
     except ParallelError as e:
-        items.append(item("parallel", "history", "merge obligations cannot be established", True, detail=str(e)))
+        items.append(
+            item(
+                "parallel",
+                "history",
+                "merge obligations cannot be established",
+                True,
+                detail=str(e),
+            )
+        )
         return items
     pending = {q["id"]: q for q in previous}
     view = par_gate_view(ctx) if previous else None
     owners = par_owners(previous, view)
-    selected_q = next((q for q in inherited if q["id"] == selected and selected in pending), None)
+    selected_q = next(
+        (q for q in inherited if q["id"] == selected and selected in pending), None
+    )
     if selected and not selected_q:
-        items.append(item("claim", selected, "selected obligation is not pending on this candidate", True))
-    selected_drop = selected_q if selected_q and selected_q["kind"] == "disposition" else None
+        items.append(
+            item(
+                "claim",
+                selected,
+                "selected obligation is not pending on this candidate",
+                True,
+            )
+        )
+    selected_drop = (
+        selected_q if selected_q and selected_q["kind"] == "disposition" else None
+    )
     if selected_q and not selected_drop and all(q["id"] != selected for q in owed):
         owed.append(dict(selected_q, origins=sorted(selected_q["origins"])))
     if selected_drop:
         detail = par_bind_lease(ctx, pending[selected_drop["id"]], view)
         if detail:
-            items.append(item("claim", selected_drop["id"], f"claim obligation {selected_drop['id']} before answering it",
-                              True, detail=detail))
+            items.append(
+                item(
+                    "claim",
+                    selected_drop["id"],
+                    f"claim obligation {selected_drop['id']} before answering it",
+                    True,
+                    detail=detail,
+                )
+            )
         d = selected_drop["disposition"]
-        it = item("disposition", selected_drop["id"], f"{d['kind']} at merge {selected_drop['origins'][0][:12]}: "
-                  f"{d['path']}#{d['passage']}", False,
-                  evidence=_pdigest(dict(candidate=dict(parents=parents, tree=tree), question=selected_drop)),
-                  excerpt="\n".join([f"{d['kind']}: {d['path']}#{d['passage']}", "base:      " + str(d["base"]),
-                                     "parent:    " + str(d["introduced"]), "merged:    " + str(d["final"]),
-                                     "present in: " + ", ".join(d["by"]),
-                                     f"merge {selected_drop['origins'][0]} was made outside the gate"]),
-                  question="A merge made outside the gate dropped this change and nobody answered for it. If the "
-                  "loss is unintended, restore it, stage, and rerun reconcile. If it is intended, answer intended "
-                  "with --ref naming the passage in the candidate whose content justifies it, and a specific reason.")
-        it["disposition"], it["inherited_origin"] = selected_drop, selected_drop["origins"][0]
+        it = item(
+            "disposition",
+            selected_drop["id"],
+            f"{d['kind']} at merge {selected_drop['origins'][0][:12]}: "
+            f"{d['path']}#{d['passage']}",
+            False,
+            evidence=_pdigest(
+                dict(candidate=dict(parents=parents, tree=tree), question=selected_drop)
+            ),
+            excerpt="\n".join(
+                [
+                    f"{d['kind']}: {d['path']}#{d['passage']}",
+                    "base:      " + str(d["base"]),
+                    "parent:    " + str(d["introduced"]),
+                    "merged:    " + str(d["final"]),
+                    "present in: " + ", ".join(d["by"]),
+                    f"merge {selected_drop['origins'][0]} was made outside the gate",
+                ]
+            ),
+            question="A merge made outside the gate dropped this change and nobody answered for it. If the "
+            "loss is unintended, restore it, stage, and rerun reconcile. If it is intended, answer intended "
+            "with --ref naming the passage in the candidate whose content justifies it, and a specific reason.",
+        )
+        it["disposition"], it["inherited_origin"] = (
+            selected_drop,
+            selected_drop["origins"][0],
+        )
         it["disposition_candidate"] = dict(parents=parents, tree=tree)
         items.append(it)
     for q in owed:
         for prior in previous:
-            if prior["id"] != q["id"] or not set(prior["origins"]).intersection(q["origins"]):
+            if prior["id"] != q["id"] or not set(prior["origins"]).intersection(
+                q["origins"]
+            ):
                 continue
             detail = par_bind_lease(ctx, prior, view)
             if detail:
                 tid = par_repair_identity(prior)[0]
-                items.append(item("claim", tid, f"claim obligation {q['id']} before answering it", True, detail=detail))
+                items.append(
+                    item(
+                        "claim",
+                        tid,
+                        f"claim obligation {q['id']} before answering it",
+                        True,
+                        detail=detail,
+                    )
+                )
     still_pending = {q["id"] for q in inherited}
     for prior in previous:
         if prior["kind"] == "disposition" and prior["id"] not in still_pending:
             detail = par_bind_lease(ctx, prior, view)
             if detail:
-                items.append(item("claim", prior["id"], f"claim obligation {prior['id']} before restoring it", True, detail=detail))
+                items.append(
+                    item(
+                        "claim",
+                        prior["id"],
+                        f"claim obligation {prior['id']} before restoring it",
+                        True,
+                        detail=detail,
+                    )
+                )
     # A matching ordinary edge may travel with its owner's repair only while
     # this candidate preserves exactly the evidence that owner holds.
     required_ids = {q["id"] for q in owed}
     eligible = par_deferred_keys(ctx.staged.main, previous, owners, ctx.request)
-    ctx.deferred_edges |= {tuple(q["key"]) for q in inherited if q["id"] in pending
-                          and q["id"] not in required_ids and tuple(q["key"]) in eligible
-                          and pending[q["id"]]["evidence"] == q["evidence"]}
+    ctx.deferred_edges |= {
+        tuple(q["key"])
+        for q in inherited
+        if q["id"] in pending
+        and q["id"] not in required_ids
+        and tuple(q["key"]) in eligible
+        and pending[q["id"]]["evidence"] == q["evidence"]
+    }
     governing = {name.split("#", 1)[0] for q in owed for name in q["excerpts"]}
     governing |= {q["path"] for q in drops}  # a loss is judged too: read its file
     if governing and ctx.request:
         request = ctx.request
         try:
-            ctx.request = dict(request, picked=sorted(set(request.get("picked", [])) | governing))
+            ctx.request = dict(
+                request, picked=sorted(set(request.get("picked", [])) | governing)
+            )
             items = [it for it in items if it["kind"] != "read"] + read_items(ctx)
         finally:
             ctx.request = request
     neighbor_scope = {}
     for (path, eid), rels in neighbor_relations(ctx).items():
-        neighbor_scope[addr(path, eid)] = {ev.split("=", 1)[0] for _, _, ev in rels if "=" in ev}
+        neighbor_scope[addr(path, eid)] = {
+            ev.split("=", 1)[0] for _, _, ev in rels if "=" in ev
+        }
     for q in owed:
         carrier = None
         if q["kind"] == "derived-view":
@@ -16004,38 +17692,82 @@ def par_items(ctx, items):
                     carrier = it
                     break
         if carrier is None:
-            carrier = item("cross-parent", q["id"], "assess " + " <-> ".join(q["key"][1:]), False,
-                           question="Does this exact relationship or complete status view hold? Answer holds with a "
-                           "specific reason only if it does; otherwise repair and restage.")
+            carrier = item(
+                "cross-parent",
+                q["id"],
+                "assess " + " <-> ".join(q["key"][1:]),
+                False,
+                question="Does this exact relationship or complete status view hold? Answer holds with a "
+                "specific reason only if it does; otherwise repair and restage.",
+            )
             items.append(carrier)
         carrier.setdefault("assessments", []).append(q)
     for it in items:
         if not it.get("assessments"):
             continue
         it["assessment_candidate"] = binding
-        it["evidence"] = _pdigest(dict(original=it["evidence"], candidate=binding, assessments=it["assessments"]))
-        it["question"] += " This answer also assesses every exact item listed below; each is recorded separately."
+        it["evidence"] = _pdigest(
+            dict(
+                original=it["evidence"],
+                candidate=binding,
+                assessments=it["assessments"],
+            )
+        )
+        it[
+            "question"
+        ] += " This answer also assesses every exact item listed below; each is recorded separately."
         for q in it["assessments"]:
-            it["excerpt"] = (it.get("excerpt") or "") + f"\nexact assessment {q['id']} [{q['evidence']}]\n" + "\n".join(
-                f"{n}: {t}" for n, t in q["excerpts"].items())
+            it["excerpt"] = (
+                (it.get("excerpt") or "")
+                + f"\nexact assessment {q['id']} [{q['evidence']}]\n"
+                + "\n".join(f"{n}: {t}" for n, t in q["excerpts"].items())
+            )
             if q["origins"]:
                 it["excerpt"] += "\nobligation origins: " + ", ".join(q["origins"])
     shown = lambda v: "(absent)" if v is None else v
     for q in drops:
         origin = _par_origin_label(q)
-        it = item("disposition", q["id"], f"{q['kind']} change to {q['path']}#{q['passage']}", False,
-                  evidence=_pdigest(dict(candidate=binding, question=q)),
-                  excerpt="\n".join([f"{q['kind']}: {q['path']}#{q['passage']}", "base:      " + shown(q["base"]),
-                                     "parent:    " + shown(q["introduced"]), "candidate: " + shown(q["final"]),
-                                     ("absent from: " if q["kind"].startswith("deletion") else "present in: ")
-                                     + ", ".join(q["by"])]
-                                    + ([("deleted by: " if q["kind"].startswith("deletion") else "introduced by: ")
-                                        + origin] if origin else [])
-                                    + ["merge base: " + q["base_commit"],
-                                     "ordered parents: " + ", ".join(parents), "candidate tree: " + tree]),
-                  question="A parent made this change since the merge base and the staged candidate does not keep it. "
-                  "If the loss is unintended, restore the change, stage, and rerun reconcile. If it is intended, answer "
-                  "intended with --ref naming the passage in the candidate whose content justifies it, and a specific reason.")
+        it = item(
+            "disposition",
+            q["id"],
+            f"{q['kind']} change to {q['path']}#{q['passage']}",
+            False,
+            evidence=_pdigest(dict(candidate=binding, question=q)),
+            excerpt="\n".join(
+                [
+                    f"{q['kind']}: {q['path']}#{q['passage']}",
+                    "base:      " + shown(q["base"]),
+                    "parent:    " + shown(q["introduced"]),
+                    "candidate: " + shown(q["final"]),
+                    (
+                        "absent from: "
+                        if q["kind"].startswith("deletion")
+                        else "present in: "
+                    )
+                    + ", ".join(q["by"]),
+                ]
+                + (
+                    [
+                        (
+                            "deleted by: "
+                            if q["kind"].startswith("deletion")
+                            else "introduced by: "
+                        )
+                        + origin
+                    ]
+                    if origin
+                    else []
+                )
+                + [
+                    "merge base: " + q["base_commit"],
+                    "ordered parents: " + ", ".join(parents),
+                    "candidate tree: " + tree,
+                ]
+            ),
+            question="A parent made this change since the merge base and the staged candidate does not keep it. "
+            "If the loss is unintended, restore the change, stage, and rerun reconcile. If it is intended, answer "
+            "intended with --ref naming the passage in the candidate whose content justifies it, and a specific reason.",
+        )
         it["disposition"], it["disposition_candidate"] = q, binding
         items.append(it)
     return items
@@ -16051,36 +17783,61 @@ def par_validate(it, given, ctx, reasons, core):
         if parents != binding["parents"] or tree != binding["tree"]:
             raise ValueError("the merge candidate changed; rerun reconcile")
         if _pgit("diff", "--quiet", check=False).returncode:
-            raise ValueError("tracked unstaged changes remain; stage or discard them before a disposition")
+            raise ValueError(
+                "tracked unstaged changes remain; stage or discard them before a disposition"
+            )
         if it.get("inherited_origin"):
             bad = par_ref_problem(tree, ref)
             if bad:
                 raise ValueError(bad)
-            it["assessment_trailers"] = [f"Reconciled: inherited-disposition-v1 {it['inherited_origin']} {q['id']} {ref} — "
-                                         + " ".join(reason.split())]
+            it["assessment_trailers"] = [
+                f"Reconciled: inherited-disposition-v1 {it['inherited_origin']} {q['id']} {ref} — "
+                + " ".join(reason.split())
+            ]
             return [answer, ref, reason], None
         if it.get("landing_candidate"):
             virtual = it["landing_candidate"]
-            now = next((x for x in par_dispositions(virtual["parents"], virtual["tree"]) if x["id"] == q["id"]), None)
+            now = next(
+                (
+                    x
+                    for x in par_dispositions(virtual["parents"], virtual["tree"])
+                    if x["id"] == q["id"]
+                ),
+                None,
+            )
             if now is None or now["digest"] != q["digest"]:
-                raise ValueError("this disposition no longer matches the landing; rerun reconcile")
+                raise ValueError(
+                    "this disposition no longer matches the landing; rerun reconcile"
+                )
             bad = par_ref_problem(tree, ref)
             if bad:
                 raise ValueError(bad)
-            it["assessment_trailers"] = [par_landing_disposition_line(it["landing_at"], q, ref, reason)]
+            it["assessment_trailers"] = [
+                par_landing_disposition_line(it["landing_at"], q, ref, reason)
+            ]
             return [answer, ref, reason], None
-        now = next((x for x in par_dispositions(parents, tree) if x["id"] == q["id"]), None)
+        now = next(
+            (x for x in par_dispositions(parents, tree) if x["id"] == q["id"]), None
+        )
         if now is None or now["digest"] != q["digest"]:
-            raise ValueError("this disposition no longer matches the candidate; rerun reconcile")
+            raise ValueError(
+                "this disposition no longer matches the candidate; rerun reconcile"
+            )
         bad = par_ref_problem(tree, ref)
         if bad:
             raise ValueError(bad)
-        it["assessment_trailers"] = [par_disposition_line(q, parents, tree, ref, reason)]
+        it["assessment_trailers"] = [
+            par_disposition_line(q, parents, tree, ref, reason)
+        ]
         return [answer, ref, reason], None
     if it["kind"] == "cross-parent":
         answer, _, reason = answer_shape(it, given, reasons)
         value = [answer, reason]
-        primary = f"Reconciled: reviewed {it['landing_review']}" if it.get("landing_review") else None
+        primary = (
+            f"Reconciled: reviewed {it['landing_review']}"
+            if it.get("landing_review")
+            else None
+        )
     else:
         value, primary = core(it, given, ctx, reasons)
     if it.get("assessments"):
@@ -16089,9 +17846,13 @@ def par_validate(it, given, ctx, reasons, core):
         if parents != binding["parents"] or tree != binding["tree"]:
             raise ValueError("the assessment candidate changed; rerun reconcile")
         if _pgit("diff", "--quiet", check=False).returncode:
-            raise ValueError("tracked unstaged changes remain; stage or discard them before assessment")
+            raise ValueError(
+                "tracked unstaged changes remain; stage or discard them before assessment"
+            )
         detail = it["kind"] + " " + " ".join(value)
-        it["assessment_trailers"] = [par_assessment_line(q, parents, tree, detail) for q in it["assessments"]]
+        it["assessment_trailers"] = [
+            par_assessment_line(q, parents, tree, detail) for q in it["assessments"]
+        ]
     return value, primary
 
 
@@ -16109,9 +17870,13 @@ def par_receipt_trailers(items, ctx=None):
 
 # ---- landing: verify a commit from the commit alone ------------------------
 
-_PAR_CANDIDATE_RE = re.compile(r"^Reconciled: candidate (-|[0-9a-f]{40}(?:,[0-9a-f]{40})?) ([0-9a-f]{40})$", re.M)
+_PAR_CANDIDATE_RE = re.compile(
+    r"^Reconciled: candidate (-|[0-9a-f]{40}(?:,[0-9a-f]{40})?) ([0-9a-f]{40})$", re.M
+)
 _PAR_DISPOSITION_RE = re.compile(
-    "^Reconciled: disposition-v1 ([0-9a-f]{16}) ([0-9a-f,]+) ([0-9a-f]{40}) ([0-9a-f]{64}) (\\S+) — (.+)$", re.M)
+    "^Reconciled: disposition-v1 ([0-9a-f]{16}) ([0-9a-f,]+) ([0-9a-f]{40}) ([0-9a-f]{64}) (\\S+) — (.+)$",
+    re.M,
+)
 
 
 def par_verify_commit(main, sha):
@@ -16123,52 +17888,84 @@ def par_verify_commit(main, sha):
     parents = [l.split()[1] for l in head.splitlines() if l.startswith("parent ")]
     tree = next(l.split()[1] for l in head.splitlines() if l.startswith("tree "))
     out = []
-    checks = re.findall(r"^Reconciled: checklist ([0-9a-f]{10}) \((\d+) answered\)$", body, re.M)
+    checks = re.findall(
+        r"^Reconciled: checklist ([0-9a-f]{10}) \((\d+) answered\)$", body, re.M
+    )
     if not checks:
-        if (len(parents) == 2 and par_gated(parents[1]) and tree == _par_tree(parents[1])
-                and not _pgit("merge-base", "--is-ancestor", parents[0], parents[1], check=False).returncode):
+        if (
+            len(parents) == 2
+            and par_gated(parents[1])
+            and tree == _par_tree(parents[1])
+            and not _pgit(
+                "merge-base", "--is-ancestor", parents[0], parents[1], check=False
+            ).returncode
+        ):
             # A host wrapper may preserve an already integrated, checked submission verbatim.
             return par_verify_commit(main, parents[1])
-        out.append("no reconcile receipt (no Reconciled: checklist trailer): the commit did not pass the gate")
+        out.append(
+            "no reconcile receipt (no Reconciled: checklist trailer): the commit did not pass the gate"
+        )
         return out
     records = re.findall(r"^Reconciled: answers-v1 (.*)$", body, re.M)
     try:
         answers = json.loads(records[0]) if len(records) == 1 else None
     except ValueError:
         answers = None
-    if (not isinstance(answers, list) or not all(isinstance(a, str) for a in answers)
-            or checks != [(digest(*sorted(answers))[:10], str(len(answers)))]):
+    if (
+        not isinstance(answers, list)
+        or not all(isinstance(a, str) for a in answers)
+        or checks != [(digest(*sorted(answers))[:10], str(len(answers)))]
+    ):
         return ["checklist digest or count does not match the recorded answers"]
     m = _PAR_CANDIDATE_RE.findall(body)
     if len(m) != 1:
-        out.append("the receipt does not name its candidate (Reconciled: candidate PARENTS TREE)")
+        out.append(
+            "the receipt does not name its candidate (Reconciled: candidate PARENTS TREE)"
+        )
         return out
     bound, bound_tree = m[0]
     if (bound.split(",") if bound != "-" else []) != parents or bound_tree != tree:
-        out.append("the receipt was issued for other parents or another tree than this commit's")
+        out.append(
+            "the receipt was issued for other parents or another tree than this commit's"
+        )
         return out
     collection = Collection(main, basis=sha)
     if collection.main not in collection.specs:
         return [f"configured main is missing: {main}"]
     out.extend(check_structure(collection))
     archive = _pgit("ls-tree", tree, "--", PAR_ARCHIVE)
-    if archive and (not parents or archive != _pgit("ls-tree", parents[0], "--", PAR_ARCHIVE)):
+    if archive and (
+        not parents or archive != _pgit("ls-tree", parents[0], "--", PAR_ARCHIVE)
+    ):
         for record, _ in par_archived_records(tree, parents):
-            out.extend(f"archived review {record[:12]}: {issue}" for issue in par_verify_commit(main, record))
+            out.extend(
+                f"archived review {record[:12]}: {issue}"
+                for issue in par_verify_commit(main, record)
+            )
     landing = _PAR_LANDING_RE.findall(body)
     if landing:
         return out + par_verify_landing(main, sha, parents, tree, body, landing)
     if not par_active(parents):
-        if re.search(r"^Reconciled: (assessment|disposition|inherited-disposition|landing-[a-z]+)-v1 ", body, re.M):
+        if re.search(
+            r"^Reconciled: (assessment|disposition|inherited-disposition|landing-[a-z]+)-v1 ",
+            body,
+            re.M,
+        ):
             out.append("merge record without a merge in this history")
         return out
     sc = MergeScanner(main)
     if parents:
-        drops_owed = {q["id"]: q for q in par_prior_questions(sc, parents) if q["kind"] == "disposition"}
+        drops_owed = {
+            q["id"]: q
+            for q in par_prior_questions(sc, parents)
+            if q["kind"] == "disposition"
+        }
         for origin, qid, ref, reason in _PAR_INHERITED_DISP_RE.findall(body):
             q = drops_owed.get(qid)
             if not q or q["origins"] != [origin]:
-                out.append(f"inherited disposition {qid}: no such disposition is pending before this commit")
+                out.append(
+                    f"inherited disposition {qid}: no such disposition is pending before this commit"
+                )
             elif par_ref_problem(tree, ref):
                 out.append(f"inherited disposition {qid}: {par_ref_problem(tree, ref)}")
     owed, inherited = par_owed(sc, parents, tree)
@@ -16176,7 +17973,9 @@ def par_verify_commit(main, sha):
     # Optional no-edit assessments must match a pending question at this tree.
     allowed = {q["id"]: q for q in inherited}
     allowed.update({q["id"]: q for q in owed})
-    expected = {par_assessment_line(q, parents, tree, ""): q["id"] for q in allowed.values()}
+    expected = {
+        par_assessment_line(q, parents, tree, ""): q["id"] for q in allowed.values()
+    }
     recorded = set()
     for line in lines:
         prefix, sep, reason = line.partition(" — ")
@@ -16194,12 +17993,20 @@ def par_verify_commit(main, sha):
     for q in drops:
         rs = recs.pop(q["id"], [])
         if len(rs) != 1:
-            out.append(f"disposition {q['id']} ({q['kind']} {q['path']}#{q['passage']}): "
-                       + ("no record" if not rs else f"{len(rs)} records; exactly one is allowed"))
+            out.append(
+                f"disposition {q['id']} ({q['kind']} {q['path']}#{q['passage']}): "
+                + (
+                    "no record"
+                    if not rs
+                    else f"{len(rs)} records; exactly one is allowed"
+                )
+            )
             continue
         par, t, dig, ref, reason = rs[0]
         if par != parents or t != tree or dig != q["digest"]:
-            out.append(f"disposition {q['id']}: its record is bound to other parents, tree or evidence")
+            out.append(
+                f"disposition {q['id']}: its record is bound to other parents, tree or evidence"
+            )
         elif par_ref_problem(tree, ref):
             out.append(f"disposition {q['id']}: {par_ref_problem(tree, ref)}")
     for qid in recs:
@@ -16218,16 +18025,26 @@ def par_verify_landing(main, sha, parents, tree, body, landing):
     if len(parents) != 1 or tree != _par_tree(parents[0]):
         out.append("a landing record is an empty commit on one parent")
     if C == sha or _pgit("merge-base", "--is-ancestor", C, sha, check=False).returncode:
-        out.append(f"landing record names {C[:12]}, which is not in this commit's history")
+        out.append(
+            f"landing record names {C[:12]}, which is not in this commit's history"
+        )
         return out
     details = re.findall(r"^Reconciled: landing-source-v1 (.+)$", body, re.M)
     if details:
         try:
             info = json.loads(details[0])
-            if (len(details) != 1 or not isinstance(info, dict) or not info.get("evidence") or not info.get("target")
-                    or info.get("before_tree") != _par_tree(P) or info.get("landed_tree") != _par_tree(C)
-                    or not re.fullmatch(r"[0-9a-f]{40}", info.get("submission_tree", ""))):
-                return ["landing source does not bind the attestation to the reported trees"]
+            if (
+                len(details) != 1
+                or not isinstance(info, dict)
+                or not info.get("evidence")
+                or not info.get("target")
+                or info.get("before_tree") != _par_tree(P)
+                or info.get("landed_tree") != _par_tree(C)
+                or not re.fullmatch(r"[0-9a-f]{40}", info.get("submission_tree", ""))
+            ):
+                return [
+                    "landing source does not bind the attestation to the reported trees"
+                ]
             par_rewrite_range(P, C, parents[0], method)
             if require_commit(S) and info["submission_tree"] != _par_tree(S):
                 return ["submission tree differs from the recorded landing source"]
@@ -16235,31 +18052,65 @@ def par_verify_landing(main, sha, parents, tree, body, landing):
             return [f"invalid landing source: {exc}"]
     sc = MergeScanner(main)
     res = sc.scan(sha)
-    out += [f"landing record: {r['reason']}" for r in res["rejected_reviews"] if r["commit"] == sha]
+    out += [
+        f"landing record: {r['reason']}"
+        for r in res["rejected_reviews"]
+        if r["commit"] == sha
+    ]
     left = [q for q in res["additional_questions"] if C in q["origins"]]
-    out += [f"landing record leaves {q['id']} ({' <-> '.join(q['key'][1:])}) unassessed" for q in left]
-    if subprocess.run(["git", "cat-file", "-e", S + "^{commit}"], capture_output=True).returncode:
+    out += [
+        f"landing record leaves {q['id']} ({' <-> '.join(q['key'][1:])}) unassessed"
+        for q in left
+    ]
+    if subprocess.run(
+        ["git", "cat-file", "-e", S + "^{commit}"], capture_output=True
+    ).returncode:
         return out  # the submission is not here: its dispositions stand as the reviewer's attestations
-    declared = {(tuple(json.loads(key)), digest) for origin, digest, key in re.findall(
-        r"^Reconciled: landing-event-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) (\[.*\])$", body, re.M) if origin == C}
+    declared = {
+        (tuple(json.loads(key)), digest)
+        for origin, digest, key in re.findall(
+            r"^Reconciled: landing-event-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) (\[.*\])$",
+            body,
+            re.M,
+        )
+        if origin == C
+    }
     for event in sc.new_at_merge(C, [P, S]):
         if (event["key"], event["created_evidence"]) not in declared:
-            out.append("landing record omits a combined relationship: " + " <-> ".join(event["key"][1:]))
-    want = {q["id"]: q for q in par_dispositions([P, S], _par_tree(C)) if not _par_restored_tree(tree, q)}
-    recs = re.findall(r"^Reconciled: landing-disposition-v1 ([0-9a-f]{40}) ([0-9a-f]{16}) ([0-9a-f]{64}) (\S+) — .+$",
-                      body, re.M)
+            out.append(
+                "landing record omits a combined relationship: "
+                + " <-> ".join(event["key"][1:])
+            )
+    want = {
+        q["id"]: q
+        for q in par_dispositions([P, S], _par_tree(C))
+        if not _par_restored_tree(tree, q)
+    }
+    recs = re.findall(
+        r"^Reconciled: landing-disposition-v1 ([0-9a-f]{40}) ([0-9a-f]{16}) ([0-9a-f]{64}) (\S+) — .+$",
+        body,
+        re.M,
+    )
     seen = {}
     for at, qid, dig, ref in recs:
         seen[qid] = seen.get(qid, 0) + 1
         q = want.get(qid)
         if at != C or not q or q["digest"] != dig:
-            out.append(f"landing disposition {qid} answers no change this landing dropped")
+            out.append(
+                f"landing disposition {qid} answers no change this landing dropped"
+            )
         elif par_ref_problem(tree, ref):
             out.append(f"landing disposition {qid}: {par_ref_problem(tree, ref)}")
     for qid, q in want.items():
         if seen.get(qid) != 1:
-            out.append(f"landing disposition {qid} ({q['kind']} {q['path']}#{q['passage']}): "
-                       + ("no record" if not seen.get(qid) else f"{seen[qid]} records; exactly one is allowed"))
+            out.append(
+                f"landing disposition {qid} ({q['kind']} {q['path']}#{q['passage']}): "
+                + (
+                    "no record"
+                    if not seen.get(qid)
+                    else f"{seen[qid]} records; exactly one is allowed"
+                )
+            )
     return out
 
 
@@ -16270,36 +18121,54 @@ def cmd_verify_integration(args):
         if _pgit("rev-parse", "--is-shallow-repository") == "true":
             raise ParallelError("integration verification requires a complete history")
         before = par_fetch_target(args.target)
-        sha, candidate = [_pgit("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
-                          for ref in (args.submission, args.candidate)]
+        sha, candidate = [
+            _pgit("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+            for ref in (args.submission, args.candidate)
+        ]
         if before == candidate:
             raise ParallelError("the target already points to this candidate")
         if _pgit("merge-base", "--is-ancestor", before, sha, check=False).returncode:
             # A maintainer-created divergent merge may carry its own exact review.
-            if (_pgit("show", "-s", "--format=%P", candidate).split() != [before, sha]
-                    or not par_gated(candidate)):
-                raise ParallelError("the target has advanced; reconcile the actual merge or integrate the target and resubmit")
+            if _pgit("show", "-s", "--format=%P", candidate).split() != [
+                before,
+                sha,
+            ] or not par_gated(candidate):
+                raise ParallelError(
+                    "the target has advanced; reconcile the actual merge or integrate the target and resubmit"
+                )
         tree = _par_tree(candidate)
-        if par_gated(candidate) and _pgit("show", "-s", "--format=%P", candidate).split() == [before, sha]:
+        if par_gated(candidate) and _pgit(
+            "show", "-s", "--format=%P", candidate
+        ).split() == [before, sha]:
             checked = candidate
         else:
             checked = sha
             if tree != _par_tree(sha):
-                raise ParallelError("the candidate differs from the reviewed submission; reconcile its actual content")
+                raise ParallelError(
+                    "the candidate differs from the reviewed submission; reconcile its actual content"
+                )
             if candidate != sha:
                 # The host must build the candidate on the observed target.
                 first = _pgit("rev-list", "--first-parent", candidate).split()
                 if before not in first:
-                    raise ParallelError("the previous target is outside the candidate's first-parent history")
+                    raise ParallelError(
+                        "the previous target is outside the candidate's first-parent history"
+                    )
                 parents = _pgit("show", "-s", "--format=%P", candidate).split()
                 if len(parents) > 1 and parents != [before, sha]:
-                    raise ParallelError("candidate merge names different target or submission parents")
+                    raise ParallelError(
+                        "candidate merge names different target or submission parents"
+                    )
         for rev in _pgit("rev-list", "--reverse", checked, "^" + before).split():
             problems = par_verify_commit(main, rev)
             if problems:
                 raise ParallelError(f"{rev[:12]}: " + "; ".join(problems))
-        print(f"PASS submission {sha} target {before} candidate {candidate} tree {tree}")
-        print("Land this exact candidate only while the target still points to the printed revision.")
+        print(
+            f"PASS submission {sha} target {before} candidate {candidate} tree {tree}"
+        )
+        print(
+            "Land this exact candidate only while the target still points to the printed revision."
+        )
         return 0
     except ParallelError as exc:
         print(f"integration refused: {exc}")
@@ -16334,7 +18203,10 @@ def cmd_verify(args):
     except ParallelError as e:
         print(f"lspec verify: cannot establish: {e}", file=sys.stderr)
         return 2
-    print(("PASS" if not failed else "FAIL") + f" — {len(shas)} commit(s), {failed} refused")
+    print(
+        ("PASS" if not failed else "FAIL")
+        + f" — {len(shas)} commit(s), {failed} refused"
+    )
     return 1 if failed else 0
 
 
@@ -16343,7 +18215,9 @@ def par_pre_receive(stdin):
     protected ref, check the new commits in a temporary checkout with this
     checker; refuse deletions and non-fast-forward updates. Claim refs pass."""
     zero = "0" * 40
-    protect = (_pgit("config", "lspec.protect", check=False).stdout.split() or ["refs/heads/main"])
+    protect = _pgit("config", "lspec.protect", check=False).stdout.split() or [
+        "refs/heads/main"
+    ]
     main = _pgit("config", "lspec.main", check=False).stdout.strip() or "live-spec.html"
     rc = 0
     for line in stdin.splitlines():
@@ -16356,7 +18230,10 @@ def par_pre_receive(stdin):
             print(f"lspec landing: {ref}: deleting a protected branch is refused")
             rc = 1
             continue
-        if old != zero and _pgit("merge-base", "--is-ancestor", old, new, check=False).returncode:
+        if (
+            old != zero
+            and _pgit("merge-base", "--is-ancestor", old, new, check=False).returncode
+        ):
             print(f"lspec landing: {ref}: not a fast-forward of {old[:12]}; refused")
             rc = 1
             continue
@@ -16367,25 +18244,55 @@ def par_pre_receive(stdin):
             for k in ("GIT_QUARANTINE_PATH", "GIT_OBJECT_DIRECTORY"):
                 if os.environ.get(k):
                     alts.append(os.environ[k])
-            alts += [p for p in os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(os.pathsep) if p]
+            alts += [
+                p
+                for p in os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(
+                    os.pathsep
+                )
+                if p
+            ]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             subprocess.run(["git", "init", "-q", tmp], env=env, check=True)
-            with open(os.path.join(tmp, ".git", "objects", "info", "alternates"), "w") as f:
+            with open(
+                os.path.join(tmp, ".git", "objects", "info", "alternates"), "w"
+            ) as f:
                 f.write("\n".join(dict.fromkeys(alts)) + "\n")
-            subprocess.run(["git", "-C", tmp, "update-ref", "refs/heads/landing", new], env=env, check=True)
+            subprocess.run(
+                ["git", "-C", tmp, "update-ref", "refs/heads/landing", new],
+                env=env,
+                check=True,
+            )
             if old != zero:
-                subprocess.run(["git", "-C", tmp, "update-ref", "refs/heads/before", old], env=env, check=True)
+                subprocess.run(
+                    ["git", "-C", tmp, "update-ref", "refs/heads/before", old],
+                    env=env,
+                    check=True,
+                )
             # Keep the working directory empty. Read incoming trees as data only.
-            subprocess.run(["git", "-C", tmp, "symbolic-ref", "HEAD", "refs/heads/landing"], env=env, check=True)
-            argv = [sys.executable, "-I", os.path.abspath(__file__), "--main", main, "verify", "landing"]
+            subprocess.run(
+                ["git", "-C", tmp, "symbolic-ref", "HEAD", "refs/heads/landing"],
+                env=env,
+                check=True,
+            )
+            argv = [
+                sys.executable,
+                "-I",
+                os.path.abspath(__file__),
+                "--main",
+                main,
+                "verify",
+                "landing",
+            ]
             if old != zero:
                 argv += ["--since", "before"]
             r = subprocess.run(argv, cwd=tmp, env=env, capture_output=True, text=True)
             for l in (r.stdout + r.stderr).splitlines():
                 print(f"lspec landing: {l}")
             if r.returncode:
-                print(f"lspec landing: {ref} {old[:12]}..{new[:12]} refused: an update to {ref} must be checked "
-                      "commits whose receipts name their own parents and tree")
+                print(
+                    f"lspec landing: {ref} {old[:12]}..{new[:12]} refused: an update to {ref} must be checked "
+                    "commits whose receipts name their own parents and tree"
+                )
                 rc = 1
         except subprocess.CalledProcessError as e:
             print(f"lspec landing: {ref}: cannot check the update ({e}); refused")
@@ -16398,7 +18305,18 @@ def par_pre_receive(stdin):
 def cmd_claim(args):
     col = load(args)
     try:
-        print("claim: " + par_claim(col, args.obligation, args.intent, args.done, args.takeover, args.gen, args.kind))
+        print(
+            "claim: "
+            + par_claim(
+                col,
+                args.obligation,
+                args.intent,
+                args.done,
+                args.takeover,
+                args.gen,
+                args.kind,
+            )
+        )
         return 0
     except ParallelError as e:
         print(f"claim: {e}")
@@ -16408,7 +18326,9 @@ def cmd_claim(args):
 def cmd_announce(args):
     load(args)
     try:
-        for line in par_announce(None, args.intent, args.scope, args.done, args.target or ""):
+        for line in par_announce(
+            None, args.intent, args.scope, args.done, args.target or ""
+        ):
             print(line)
         return 0
     except ParallelError as e:
@@ -16423,7 +18343,9 @@ def _par_own_task(name):
     if not r:
         raise ParallelError(f"no task-{tid} on this repository's board")
     if r["owner"] != par_session():
-        raise ParallelError(f"task-{tid} is owned by session {r['owner']}; you are {par_session()}. Not changed.")
+        raise ParallelError(
+            f"task-{tid} is owned by session {r['owner']}; you are {par_session()}. Not changed."
+        )
     return tid, r
 
 
@@ -16434,51 +18356,93 @@ def cmd_submit(args):
     col = load(args)
     try:
         if working_changes(repo_root()):
-            raise ParallelError("submit needs a clean working tree: reconcile and commit first. Not submitted.")
+            raise ParallelError(
+                "submit needs a clean working tree: reconcile and commit first. Not submitted."
+            )
         tid, r = _par_own_task(args.task)
         head = _pgit("rev-parse", "HEAD")
         par_require_repair_clear(col.main, tid, r, head)
         problems = par_verify_commit(col.main, head)
         if problems:
-            raise ParallelError("the submission needs a reconciled commit: " + "; ".join(problems))
+            raise ParallelError(
+                "the submission needs a reconciled commit: " + "; ".join(problems)
+            )
         if r["state"] == "active":
-            print("submit: " + par_change_state(tid, "finished", r["gen"], commit=head, main=col.main))
+            print(
+                "submit: "
+                + par_change_state(
+                    tid, "finished", r["gen"], commit=head, main=col.main
+                )
+            )
             r = par_load_valid()[0][tid]
         if r["state"] not in ("finished", "submitted"):
-            raise ParallelError(f"task-{tid} is {r['state']}; only finished work is submitted")
+            raise ParallelError(
+                f"task-{tid} is {r['state']}; only finished work is submitted"
+            )
         target = args.target or par_land_target(par_claim_remote(), r)
         remote = args.remote or par_push_remote()
         if not remote or remote not in _par_remotes():
-            raise ParallelError("select a configured publication remote with submit --remote NAME")
+            raise ParallelError(
+                "select a configured publication remote with submit --remote NAME"
+            )
         branch = args.branch or _par_branch()
-        if target == f"{remote}/{branch}" or ("/" in target and target.split("/", 1)[1] == branch
-                and par_remote_id(remote) == par_remote_id(target.split("/", 1)[0])):
-            raise ParallelError("the submission branch is the integration target; choose a proposal branch")
+        if target == f"{remote}/{branch}" or (
+            "/" in target
+            and target.split("/", 1)[1] == branch
+            and par_remote_id(remote) == par_remote_id(target.split("/", 1)[0])
+        ):
+            raise ParallelError(
+                "the submission branch is the integration target; choose a proposal branch"
+            )
         pushed = f"{remote}/{branch}"
         if args.no_push:
             if par_fetch_target(pushed) != head:
-                raise ParallelError(f"{pushed} does not point at the submitted revision; not submitted")
+                raise ParallelError(
+                    f"{pushed} does not point at the submitted revision; not submitted"
+                )
         else:
             out = _pgit("push", "-q", remote, f"HEAD:refs/heads/{branch}", check=False)
             if out.returncode:
-                raise ParallelError(f"push to {remote}/{branch} refused: {(out.stderr or out.stdout).strip()}. Not submitted.")
+                raise ParallelError(
+                    f"push to {remote}/{branch} refused: {(out.stderr or out.stdout).strip()}. Not submitted."
+                )
         integrated = ""
         try:
             tip = par_fetch_target(target)
-            held = not _pgit("merge-base", "--is-ancestor", tip, head, check=False).returncode
+            held = not _pgit(
+                "merge-base", "--is-ancestor", tip, head, check=False
+            ).returncode
             integrated = tip if held else ""
             if held is False:
-                print(f"submit: note — {target} ({tip[:12]}) holds content this submission has not integrated. "
-                      f"Merge {target} in through the gate and submit again before it lands.")
+                print(
+                    f"submit: note — {target} ({tip[:12]}) holds content this submission has not integrated. "
+                    f"Merge {target} in through the gate and submit again before it lands."
+                )
         except ParallelError as e:
             print(f"submit: note — {e}")
-        print("submit: " + par_change_state(tid, "submitted", r["gen"], commit=head, evidence=args.evidence or "",
-                                            submission=dict(pushed=pushed, target=target, integrated=integrated,
-                                                            target_repo=par_remote_id(target.partition("/")[0]),
-                                                            source_repo=par_remote_id(remote)), main=col.main))
+        print(
+            "submit: "
+            + par_change_state(
+                tid,
+                "submitted",
+                r["gen"],
+                commit=head,
+                evidence=args.evidence or "",
+                submission=dict(
+                    pushed=pushed,
+                    target=target,
+                    integrated=integrated,
+                    target_repo=par_remote_id(target.partition("/")[0]),
+                    source_repo=par_remote_id(remote),
+                ),
+                main=col.main,
+            )
+        )
         if pushed:
-            print(f"  Open or update the pull request from {pushed} into {target} with the project's own tools. "
-                  f"Once it lands, by any merge method: {cmd(command(col, 'land', f'task-{tid}'))}")
+            print(
+                f"  Open or update the pull request from {pushed} into {target} with the project's own tools. "
+                f"Once it lands, by any merge method: {cmd(command(col, 'land', f'task-{tid}'))}"
+            )
         return 0
     except ParallelError as e:
         print(f"submit: {e}")
@@ -16488,10 +18452,14 @@ def cmd_submit(args):
 def par_prepare_record(col, args):
     """Prepare a maintainer-attested mapping from the PR's actual merge result."""
     if not read_state("request.json"):
-        raise ParallelError("run lspec start in the record checkout before preparing a review")
+        raise ParallelError(
+            "run lspec start in the record checkout before preparing a review"
+        )
     if not all((args.at, args.before, args.method, (args.evidence or "").strip())):
-        raise ParallelError("--record requires --at LANDED --before PREVIOUS_TARGET --method squash|rebase "
-                            "--evidence PR_OR_MAINTAINER_RECORD; use the project's integration record")
+        raise ParallelError(
+            "--record requires --at LANDED --before PREVIOUS_TARGET --method squash|rebase "
+            "--evidence PR_OR_MAINTAINER_RECORD; use the project's integration record"
+        )
     if working_changes(repo_root()):
         raise ParallelError("a landing record needs a clean working tree")
     tid = args.task.removeprefix("task-")
@@ -16507,14 +18475,29 @@ def par_prepare_record(col, args):
     if task and (task.get("bad") or task.get("state") != "submitted" or not source):
         raise ParallelError("this task has no readable submission")
     if not source and not (args.submission and args.target):
-        raise ParallelError("supply --submission and --target from the PR when the board row is unavailable")
+        raise ParallelError(
+            "supply --submission and --target from the PR when the board row is unavailable"
+        )
     if source and not require_commit(source) and sub.get("pushed"):
         branch = par_local_target(sub["pushed"], sub.get("source_repo"))
         par_fetch_target(branch)
-    sha = _pgit("rev-parse", "--verify", "--end-of-options", (source or args.submission) + "^{commit}")
-    if args.submission and _pgit("rev-parse", "--verify", "--end-of-options", args.submission + "^{commit}") != sha:
+    sha = _pgit(
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        (source or args.submission) + "^{commit}",
+    )
+    if (
+        args.submission
+        and _pgit(
+            "rev-parse", "--verify", "--end-of-options", args.submission + "^{commit}"
+        )
+        != sha
+    ):
         raise ParallelError("the named revision differs from the recorded submission")
-    expected = par_local_target(task.get("target") or sub.get("target") or "", sub.get("target_repo"))
+    expected = par_local_target(
+        task.get("target") or sub.get("target") or "", sub.get("target_repo")
+    )
     if args.target and expected and args.target != expected:
         raise ParallelError(f"the recorded submission targets {expected}")
     target = expected or args.target
@@ -16525,23 +18508,42 @@ def par_prepare_record(col, args):
     pre = _pgit("rev-parse", "--verify", "--end-of-options", args.before + "^{commit}")
     par_rewrite_range(pre, at, tip, args.method)
     if not _pgit("merge-base", "--is-ancestor", sha, pre, check=False).returncode:
-        raise ParallelError("the submitted revision was already in the target before this landing")
+        raise ParallelError(
+            "the submitted revision was already in the target before this landing"
+        )
     if _pgit("merge-base", "--is-ancestor", at, "HEAD", check=False).returncode:
-        raise ParallelError(f"prepare the record on a checkout containing {target}'s landing {at[:12]}")
+        raise ParallelError(
+            f"prepare the record on a checkout containing {target}'s landing {at[:12]}"
+        )
     bases = _pgit("merge-base", "--all", sha, pre).split()
     if len(bases) != 1:
         raise ParallelError("the submission and previous target need one merge base")
     if par_detect_landing(sha, tip).get("landed"):
         raise ParallelError("the target already records this submission")
     state = read_state("reconcile.json") or {}
-    state.update(subject=f"review: landing task-{tid}",
-                 landing=dict(task=tid, sha=sha, at=at, pre=pre, base=bases[0], method=args.method,
-                              evidence=args.evidence.strip(), target=target, head=head_sha()))
+    state.update(
+        subject=f"review: landing task-{tid}",
+        landing=dict(
+            task=tid,
+            sha=sha,
+            at=at,
+            pre=pre,
+            base=bases[0],
+            method=args.method,
+            evidence=args.evidence.strip(),
+            target=target,
+            head=head_sha(),
+        ),
+    )
     write_state("reconcile.json", state)
-    print(f"land: prepared {args.method} record for submission {sha}, previous target {pre}, landed {at}.")
-    print("  Reconcile the combination and git commit --allow-empty --no-edit. For a PR that squashes or "
-          f"rebases the record, run lspec land task-{tid} --archive HEAD on that branch, commit the staged file "
-          "through the gate, and submit the record PR.")
+    print(
+        f"land: prepared {args.method} record for submission {sha}, previous target {pre}, landed {at}."
+    )
+    print(
+        "  Reconcile the combination and git commit --allow-empty --no-edit. For a PR that squashes or "
+        f"rebases the record, run lspec land task-{tid} --archive HEAD on that branch, commit the staged file "
+        "through the gate, and submit the record PR."
+    )
     return 0
 
 
@@ -16552,7 +18554,9 @@ def cmd_land(args):
     col = load(args)
     try:
         if args.archive:
-            return par_archive_record(col, args.archive, args.task.removeprefix("task-"), args.target)
+            return par_archive_record(
+                col, args.archive, args.task.removeprefix("task-"), args.target
+            )
         if args.record:
             return par_prepare_record(col, args)
         if any((args.at, args.before, args.method, args.evidence, args.submission)):
@@ -16568,9 +18572,16 @@ def cmd_land(args):
         r = local
         m = re.match(r"(?:finished|submitted) at ([0-9a-f]+)", r["proof"])
         if r["state"] not in ("finished", "submitted") or not m:
-            raise ParallelError(f"task-{tid} is {r['state']}; only finished or submitted work lands")
+            raise ParallelError(
+                f"task-{tid} is {r['state']}; only finished or submitted work lands"
+            )
         target = args.target or par_land_target(par_claim_remote(), r)
-        print("land: " + par_change_state(tid, "landed", r["gen"], commit=m.group(1), target=target, main=col.main))
+        print(
+            "land: "
+            + par_change_state(
+                tid, "landed", r["gen"], commit=m.group(1), target=target, main=col.main
+            )
+        )
         return 0
     except ParallelError as e:
         print(f"land: {e}")
@@ -16592,15 +18603,30 @@ def cmd_board(args):
                 bad = par_problems(*par_load())
             except ParallelError as e:
                 bad = [str(e)]
-            print("BOARD CHECK: " + ("PASS" if not bad else "FAIL\n  " + "\n  ".join(bad)))
+            print(
+                "BOARD CHECK: " + ("PASS" if not bad else "FAIL\n  " + "\n  ".join(bad))
+            )
             return 1 if bad else 0
         if args.action == "wait":
             return par_wait(col, args.timeout, args.interval)
         if args.action == "state":
             if not args.task or not args.state or args.gen is None:
-                print("board state: TASK STATE --gen N [--commit SHA] [--target REF] [--evidence TEXT]")
+                print(
+                    "board state: TASK STATE --gen N [--commit SHA] [--target REF] [--evidence TEXT]"
+                )
                 return 2
-            print("board: " + par_change_state(args.task, args.state, args.gen, args.commit, args.target, args.evidence, main=col.main))
+            print(
+                "board: "
+                + par_change_state(
+                    args.task,
+                    args.state,
+                    args.gen,
+                    args.commit,
+                    args.target,
+                    args.evidence,
+                    main=col.main,
+                )
+            )
             return 0
     except ParallelError as e:
         print(f"board: {e}")
@@ -16653,10 +18679,19 @@ def main(argv):
         help="follow-up in the same conversation: the handoff commit finish printed",
     )
     mode = s.add_mutually_exclusive_group()
-    mode.add_argument("--solo", action="store_true", default=None,
-                      help="declare you are the only writer across all clones for this request; use the local board offline")
-    mode.add_argument("--shared", dest="solo", action="store_false", default=None,
-                      help="resume remote coordination for this request")
+    mode.add_argument(
+        "--solo",
+        action="store_true",
+        default=None,
+        help="declare you are the only writer across all clones for this request; use the local board offline",
+    )
+    mode.add_argument(
+        "--shared",
+        dest="solo",
+        action="store_false",
+        default=None,
+        help="resume remote coordination for this request",
+    )
     s.add_argument(
         "--adopt",
         action="store_true",
@@ -16674,7 +18709,11 @@ def main(argv):
     g.add_argument("main_pos", nargs="?", metavar="MAIN")
     add_main(g)
     g.add_argument("--subject", help="the commit subject: one typed transition line")
-    g.add_argument("--assess", metavar="ID", help="include a claimed, pending merge assessment even when its evidence is unchanged")
+    g.add_argument(
+        "--assess",
+        metavar="ID",
+        help="include a claimed, pending merge assessment even when its evidence is unchanged",
+    )
     g.add_argument("--body", help="commit body (review and seed assessments)")
     g.add_argument(
         "--next", action="store_true", help="show one open judgment item and its token"
@@ -16696,7 +18735,11 @@ def main(argv):
         epilog=HELP["finish"],
     )
     f.add_argument("main_pos", nargs="?", metavar="MAIN")
-    f.add_argument("--blocked", metavar="REASON", help="end with a blocked handoff naming what waits")
+    f.add_argument(
+        "--blocked",
+        metavar="REASON",
+        help="end with a blocked handoff naming what waits",
+    )
     add_main(f)
     c = sub.add_parser(
         "check",
@@ -16732,45 +18775,99 @@ def main(argv):
         formatter_class=raw,
         epilog=HELP["hook"],
     )
-    h.add_argument("which", choices=["pre-commit", "prepare-commit-msg", "commit-msg", "pre-receive"])
+    h.add_argument(
+        "which",
+        choices=["pre-commit", "prepare-commit-msg", "commit-msg", "pre-receive"],
+    )
     h.add_argument("msg", nargs="?")
     h.add_argument("source", nargs="*")
-    an = sub.add_parser("announce", help="announce ordinary work before editing: advisory, visible to other sessions")
+    an = sub.add_parser(
+        "announce",
+        help="announce ordinary work before editing: advisory, visible to other sessions",
+    )
     an.add_argument("--intent", required=True)
-    an.add_argument("--scope", required=True, action="append", metavar="PATH[#ID][,...]")
-    an.add_argument("--done", required=True, metavar="TEXT", help="the condition that makes the work finished")
-    an.add_argument("--target", metavar="REMOTE/BRANCH", help="where the work will land (default: the default target)")
+    an.add_argument(
+        "--scope", required=True, action="append", metavar="PATH[#ID][,...]"
+    )
+    an.add_argument(
+        "--done",
+        required=True,
+        metavar="TEXT",
+        help="the condition that makes the work finished",
+    )
+    an.add_argument(
+        "--target",
+        metavar="REMOTE/BRANCH",
+        help="where the work will land (default: the default target)",
+    )
     add_main(an)
-    sm = sub.add_parser("submit", help="finish a task at HEAD, push its branch for integration, record the submission")
+    sm = sub.add_parser(
+        "submit",
+        help="finish a task at HEAD, push its branch for integration, record the submission",
+    )
     sm.add_argument("task")
     sm.add_argument("--remote")
     sm.add_argument("--branch")
     sm.add_argument("--target", metavar="REMOTE/BRANCH")
-    sm.add_argument("--no-push", action="store_true", help="record a submission already pushed")
+    sm.add_argument(
+        "--no-push", action="store_true", help="record a submission already pushed"
+    )
     sm.add_argument("--evidence", default="", help="e.g. the pull request's address")
     add_main(sm)
-    ld = sub.add_parser("land", help="record that a task's work is in the target, by any merge method")
+    ld = sub.add_parser(
+        "land", help="record that a task's work is in the target, by any merge method"
+    )
     ld.add_argument("task")
     ld.add_argument("--target", metavar="REMOTE/BRANCH")
-    ld.add_argument("--record", action="store_true", help="prepare the landing record a squash or rebase owes")
-    ld.add_argument("--archive", metavar="REVIEW_COMMIT", help="stage the durable landing receipt for a PR that rewrites commits")
-    ld.add_argument("--submission", help="reviewed submission revision, required when recovering without a board row")
-    ld.add_argument("--at", help="actual last landed commit from the host or maintainer")
-    ld.add_argument("--before", help="target commit immediately before this submission landed")
+    ld.add_argument(
+        "--record",
+        action="store_true",
+        help="prepare the landing record a squash or rebase owes",
+    )
+    ld.add_argument(
+        "--archive",
+        metavar="REVIEW_COMMIT",
+        help="stage the durable landing receipt for a PR that rewrites commits",
+    )
+    ld.add_argument(
+        "--submission",
+        help="reviewed submission revision, required when recovering without a board row",
+    )
+    ld.add_argument(
+        "--at", help="actual last landed commit from the host or maintainer"
+    )
+    ld.add_argument(
+        "--before", help="target commit immediately before this submission landed"
+    )
     ld.add_argument("--method", choices=("squash", "rebase"))
-    ld.add_argument("--evidence", help="PR URL or specific maintainer record identifying this integration")
+    ld.add_argument(
+        "--evidence",
+        help="PR URL or specific maintainer record identifying this integration",
+    )
     add_main(ld)
-    cl = sub.add_parser("claim", help="claim a repair (an inherited merge obligation or an owed review) on the board")
+    cl = sub.add_parser(
+        "claim",
+        help="claim a repair (an inherited merge obligation or an owed review) on the board",
+    )
     cl.add_argument("obligation")
     cl.add_argument("--intent", required=True)
     cl.add_argument("--done", required=True)
-    cl.add_argument("--kind", choices=["relationship", "derived-view", "review", "disposition"],
-                    help="select the obligation when a merge assessment and a typed review share an ID")
+    cl.add_argument(
+        "--kind",
+        choices=["relationship", "derived-view", "review", "disposition"],
+        help="select the obligation when a merge assessment and a typed review share an ID",
+    )
     cl.add_argument("--takeover", action="store_true")
     cl.add_argument("--gen", type=int)
     add_main(cl)
-    bd = sub.add_parser("board", help="the coordination board: report | rules | check | wait | state", epilog=PAR_OFFLINE)
-    bd.add_argument("action", nargs="?", choices=["report", "rules", "check", "wait", "state"])
+    bd = sub.add_parser(
+        "board",
+        help="the coordination board: report | rules | check | wait | state",
+        epilog=PAR_OFFLINE,
+    )
+    bd.add_argument(
+        "action", nargs="?", choices=["report", "rules", "check", "wait", "state"]
+    )
     bd.add_argument("task", nargs="?")
     bd.add_argument("state", nargs="?", choices=sorted(PAR_NEXT))
     bd.add_argument("--gen", type=int)
@@ -16789,24 +18886,42 @@ def main(argv):
     se.add_argument("action", choices=["open", "show", "note", "clear", "link"])
     se.add_argument("path", nargs="?", help="for link: the participating repository")
     se.add_argument("--intent", metavar="TEXT", help="open: what this work is for")
-    se.add_argument("--done", metavar="TEXT", help="open: the condition that makes it finished")
+    se.add_argument(
+        "--done", metavar="TEXT", help="open: the condition that makes it finished"
+    )
     se.add_argument("--next", metavar="TEXT", help="the one next action to resume")
-    se.add_argument("--repo", action="append", metavar="PATH[=ROLE]", help="a participating repository")
-    se.add_argument("--pending", metavar="TEXT", help="note: a provisional interpretation")
-    se.add_argument("--destination", metavar="REPO#ANCHOR", help="where that interpretation belongs")
+    se.add_argument(
+        "--repo",
+        action="append",
+        metavar="PATH[=ROLE]",
+        help="a participating repository",
+    )
+    se.add_argument(
+        "--pending", metavar="TEXT", help="note: a provisional interpretation"
+    )
+    se.add_argument(
+        "--destination", metavar="REPO#ANCHOR", help="where that interpretation belongs"
+    )
     se.add_argument("--resolves", metavar="CONDITION", help="what settles it")
     se.add_argument("--change", metavar="PATH", help="note: a path and its state")
     se.add_argument("--state", choices=SESSION_STATES)
     se.add_argument("--owner", choices=SESSION_OWNERS)
-    se.add_argument("--refresh", action="store_true", help="re-derive bases and import settings")
+    se.add_argument(
+        "--refresh", action="store_true", help="re-derive bases and import settings"
+    )
     se.add_argument("--json", action="store_true", help="show: the raw brief")
     add_main(se)
-    vi = sub.add_parser("verify-integration", help="check a PR candidate against the current target before landing")
+    vi = sub.add_parser(
+        "verify-integration",
+        help="check a PR candidate against the current target before landing",
+    )
     vi.add_argument("submission", metavar="SUBMISSION")
     vi.add_argument("candidate", metavar="CANDIDATE")
     vi.add_argument("--target", required=True, metavar="REMOTE/BRANCH")
     add_main(vi)
-    vf = sub.add_parser("verify", help="check commits as landings, from the commits alone")
+    vf = sub.add_parser(
+        "verify", help="check commits as landings, from the commits alone"
+    )
     vf.add_argument("rev")
     vf.add_argument("--since")
     add_main(vf)

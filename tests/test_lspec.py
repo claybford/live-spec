@@ -14702,6 +14702,117 @@ class SessionContinuity(unittest.TestCase):
             self.assertEqual(rc, 0, out)
 
 
+class FanInInspector(unittest.TestCase):
+    """The read-only fan-in worklist: worker grouping, old/new evidence, and
+    whole-event dependents/status views without mutation."""
+
+    def fixture(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "main.html").write_text("""<html><body><main>
+<h1 id="top">Main</h1>
+<p id="status">Status: live-system. Locked: the street tire set
+  (<a href="tires.html#tire-size">tire-size</a>), the street pad ceiling
+  (<a href="brakes.html#pad-temp-ceiling">pad-temp-ceiling</a>) and the stock final drive
+  (<a href="gearing.html#final-drive">final-drive</a>). Open: none. Top risk: none.
+  This status line is a derived view.</p>
+<p id="directive">Ethos: fixture.</p>
+<p id="conventions">Conventions: fixture.</p>
+<h2 id="log">Decision Log</h2>
+<table>
+<tr id="dl-split-tires"><td><code>dl-split-tires</code> <a href="tires.html">tires</a></td><td>keep</td><td>fixture.</td></tr>
+<tr id="dl-split-straight"><td><code>dl-split-straight</code> <a href="straight.html">straight</a></td><td>keep</td><td>fixture.</td></tr>
+<tr id="dl-split-brakes"><td><code>dl-split-brakes</code> <a href="brakes.html">brakes</a></td><td>keep</td><td>fixture.</td></tr>
+<tr id="dl-split-gearing"><td><code>dl-split-gearing</code> <a href="gearing.html">gearing</a></td><td>keep</td><td>fixture.</td></tr>
+</table>
+<h2 id="fence">Out of Scope</h2><p>none.</p>
+</main></body></html>""")
+        Path(d, "tires.html").write_text("""<html><body><main>
+<h1 id="top">Tires</h1>
+<p id="status">Status: live-system. Locked: the street tire set (<a href="#tire-size">tire-size</a>). Open: none. This status line is a derived view.</p>
+<p id="tire-size">The street tire set is <code>185/60R14</code>.</p>
+<p id="tire-circumference">Rolling circumference is <strong>1815 mm</strong>.</p>
+</main></body></html>""")
+        Path(d, "straight.html").write_text("""<html><body><main>
+<h1 id="top">Straight</h1>
+<p id="status">Status: live-system. Locked: the top speed (<a href="#top-speed">top-speed</a>).</p>
+<p id="top-speed">Top speed uses <a rel="depends-on" href="tires.html#tire-size">the tire size</a> and is 227.2 km/h.</p>
+</main></body></html>""")
+        Path(d, "brakes.html").write_text("""<html><body><main>
+<h1 id="top">Brakes</h1>
+<p id="status">Status: live-system. Locked: the street pad ceiling (<a href="#pad-temp-ceiling">pad-temp-ceiling</a>).</p>
+<p id="pad-temp-ceiling">The pad temperature ceiling is 500 &deg;C.</p>
+</main></body></html>""")
+        Path(d, "gearing.html").write_text("""<html><body><main>
+<h1 id="top">Gearing</h1>
+<p id="status">Status: live-system. Locked: the stock final drive (<a href="#final-drive">final-drive</a>).</p>
+<p id="final-drive">The final drive is 4.30.</p>
+</main></body></html>""")
+        sh("git", "init", "-q", cwd=d)
+        commit(d, "seed: fixture")
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+
+        sh("git", "checkout", "-q", "-b", "w1", base, cwd=d)
+        edit(
+            d,
+            "tires.html",
+            "The street tire set is <code>185/60R14</code>.",
+            "The street tire set is <code>205/50R15</code>.",
+        )
+        commit(d, "docs: fit track tire")
+
+        sh("git", "checkout", "-q", "-b", "w2", base, cwd=d)
+        edit(d, "brakes.html", "500 &deg;C", "800 &deg;C")
+        commit(d, "docs: fit track pads")
+
+        sh("git", "checkout", "-q", "-b", "w3", base, cwd=d)
+        edit(d, "gearing.html", "4.30", "3.90")
+        commit(d, "docs: revise final drive")
+        return d, base
+
+    def test_groups_old_new_and_keeps_the_union_for_the_final_view(self):
+        d, base = self.fixture()
+        before = sh("git", "status", "--porcelain=v1", cwd=d)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        rc, out = cli(d, "fan-in", base, "w1", "w2", "w3")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("FAN-IN", out)
+        self.assertIn("WORKER w1", out)
+        self.assertIn("WORKER w2", out)
+        self.assertIn("WORKER w3", out)
+        self.assertLess(out.index("WORKER w1"), out.index("tires.html#tire-size"))
+        self.assertLess(out.index("tires.html#tire-size"), out.index("WORKER w2"))
+        self.assertIn("tires.html#tire-size  [changed]", out)
+        self.assertIn("OLD  The street tire set is 185/60R14.", out)
+        self.assertIn("NEW  The street tire set is 205/50R15.", out)
+        self.assertIn("brakes.html#pad-temp-ceiling  [changed]", out)
+        self.assertIn("gearing.html#final-drive  [changed]", out)
+
+        self.assertIn("straight.html#top-speed  depends-on  tires.html#tire-size", out)
+        self.assertRegex(
+            out,
+            r"straight\.html#top-speed  depends-on  tires\.html#tire-size\n"
+            r"    target changed in: w1",
+        )
+        self.assertIn("main.html#status", out)
+        self.assertRegex(
+            out,
+            r"main\.html#status\n"
+            r"    changed sources: .*tires\.html#tire-size \[w1\]",
+        )
+        self.assertIn("view text unchanged", out)
+        self.assertIn("Read-only: no edits or merges", out)
+
+        self.assertEqual(before, sh("git", "status", "--porcelain=v1", cwd=d))
+        self.assertEqual(head, sh("git", "rev-parse", "HEAD", cwd=d).strip())
+
+    def test_unresolved_worker_is_an_input_error(self):
+        d, base = self.fixture()
+        rc, out = cli(d, "fan-in", base, "w1", "missing-worker")
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot resolve worker", out)
+
+
 from types import SimpleNamespace as SimpleNamespaceMod
 
 if __name__ == "__main__":

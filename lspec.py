@@ -7475,6 +7475,162 @@ def cmd_impact(args):
     return 0
 
 
+def fan_in_changes(base, worker):
+    """Changed claims between two MergeScanner snapshots. Includes whole-file
+    pseudo-claims so a status view's whole-file source can flag the view; the
+    display keeps id'd claims separate."""
+    changes = []
+    for ref in sorted(set(base["claims"]) | set(worker["claims"])):
+        before = base["claims"].get(ref)
+        after = worker["claims"].get(ref)
+        if before is not None and after is not None:
+            if before["signature"] == after["signature"]:
+                continue
+            kind = "changed"
+        elif before is None:
+            kind = "added"
+        else:
+            kind = "removed"
+        changes.append(
+            dict(
+                ref=ref,
+                kind=kind,
+                id_claim="#" in ref,
+                old=(before or {}).get("text"),
+                new=(after or {}).get("text"),
+            )
+        )
+    return changes
+
+
+def fan_in_text(text):
+    return shorten(text, 220) if text else "(absent)"
+
+
+def cmd_fan_in(args):
+    """Read-only union of worker changes, dependents and status views."""
+    col = load(args)
+    if repo_root() is None:
+        print("lspec fan-in: not a git checkout", file=sys.stderr)
+        return 2
+    try:
+        scanner = MergeScanner(col.main)
+    except ParallelError as e:
+        print(f"lspec fan-in: {e}", file=sys.stderr)
+        return 2
+
+    def resolve(ref):
+        try:
+            return scanner.git("rev-parse", "--verify", "--quiet", ref + "^{commit}")
+        except (ParallelError, RuntimeError):
+            return None
+
+    base_sha = resolve(args.base)
+    if not base_sha:
+        print(
+            f"lspec fan-in: cannot resolve base {args.base!r} to a commit; "
+            "supply an available base commit/ref or fetch missing history.",
+            file=sys.stderr,
+        )
+        return 2
+    workers = []
+    for ref in args.workers:
+        sha = resolve(ref)
+        if not sha:
+            print(
+                f"lspec fan-in: cannot resolve worker {ref!r} to a commit; "
+                "supply an available worker branch/ref or fetch missing history.",
+                file=sys.stderr,
+            )
+            return 2
+        workers.append((ref, sha))
+    try:
+        base = scanner.snapshot(base_sha)
+        snapshots = [(ref, sha, scanner.snapshot(sha)) for ref, sha in workers]
+    except ParallelError as e:
+        print(f"lspec fan-in: {e}", file=sys.stderr)
+        return 2
+
+    line, _ = stamp()
+    print(line)
+    print(
+        f"{title('FAN-IN')} read-only; base {base_sha[:12]}; " f"workers {len(workers)}"
+    )
+    for ref, sha in workers:
+        print(f"  {ref} {sha[:12]}")
+
+    per_worker, changed_all = [], {}
+    for ref, _sha, snap in snapshots:
+        changes = fan_in_changes(base, snap)
+        per_worker.append((ref, changes))
+        for change in changes:
+            changed_all.setdefault(change["ref"], set()).add(ref)
+    changed_claims = {ref: refs for ref, refs in changed_all.items() if "#" in ref}
+
+    for ref, changes in per_worker:
+        print()
+        print(title(f"WORKER {ref}"))
+        shown = [c for c in changes if c["id_claim"]]
+        if not shown:
+            print("  no changed id'd claims")
+            continue
+        for change in shown:
+            print(f"  {change['ref']}  [{change['kind']}]")
+            print(f"    OLD  {fan_in_text(change['old'])}")
+            print(f"    NEW  {fan_in_text(change['new'])}")
+
+    edges = set()
+    for _ref, _sha, snap in [("base", base_sha, base), *snapshots]:
+        edges.update(
+            (src, dst) for src, dst, kind in snap["edges"] if kind == "depends-on"
+        )
+    dependents = sorted((src, dst) for src, dst in edges if dst in changed_all)
+    print()
+    print(title("AFFECTED DEPENDS-ON DEPENDENTS (union)"))
+    if not dependents:
+        print("  none")
+    for src, dst in dependents:
+        print(f"  {src}  depends-on  {dst}")
+        print(f"    target changed in: {', '.join(sorted(changed_all[dst]))}")
+        if src in changed_all:
+            print(f"    dependent changed in: {', '.join(sorted(changed_all[src]))}")
+
+    views = {}
+    for _ref, _sha, snap in [("base", base_sha, base), *snapshots]:
+        for view, sources in snap["views"].items():
+            views.setdefault(view, set()).update(sources)
+    affected = []
+    for view in sorted(views):
+        sources = sorted(views[view] & set(changed_all))
+        if sources or view in changed_all:
+            affected.append((view, sources))
+    print()
+    print(title("AFFECTED DERIVED / STATUS VIEWS (union)"))
+    if not affected:
+        print("  none")
+    for view, sources in affected:
+        print(f"  {view}")
+        if sources:
+            print(
+                "    changed sources: "
+                + ", ".join(
+                    f"{src} [{', '.join(sorted(changed_all[src]))}]" for src in sources
+                )
+            )
+        if view in changed_all:
+            print(f"    view changed in: {', '.join(sorted(changed_all[view]))}")
+        else:
+            print("    view text unchanged")
+
+    print()
+    print(
+        f"{title('WORKLIST')} {len(changed_claims)} changed claim(s), "
+        f"{len(dependents)} dependent(s), {len(affected)} status view(s). "
+        "Read-only: no edits or merges; judge each entry."
+    )
+    return 0
+
+
 def print_checklist(col, ctx, items, receipt):
     mech = [it for it in items if it["mech"]]
     judged = [it for it in items if not it["mech"]]
@@ -11843,6 +11999,16 @@ never waits; find --warm does the same by hand. LSPEC_NO_WARM=1 turns warming
 off.
 """
     % CHUNK_WORDS,
+    "fan-in": """\
+Read-only inspection before sequential merges: compare BASE with each WORKER
+branch and print, grouped by worker, every changed id'd claim as OLD and NEW
+text. Then print the union across all workers of affected depends-on
+dependents and derived/status views, with stable path#id refs. The first
+worker's change stays in the union even when later workers change other
+claims. It reads snapshots only: no edit, merge, network, review answer or
+semantic verdict. Use it as an integration worklist; the agent judges each
+entry.
+""",
     "pick": """\
 Use it on the file find pointed to, before reading it. N is its number in the
 last find's list (kept in .git/lspec/find-last.json); a path works too. It
@@ -18965,6 +19131,17 @@ def main(argv):
     )
     i.add_argument("base", nargs="?", default="HEAD")
     add_main(i)
+    fi = sub.add_parser(
+        "fan-in",
+        help="read-only fan-in inspection across worker branches",
+        formatter_class=raw,
+        epilog=HELP["fan-in"],
+    )
+    fi.add_argument("base", metavar="BASE", help="the common base commit/ref")
+    fi.add_argument(
+        "workers", nargs="+", metavar="WORKER", help="worker branch or commit"
+    )
+    add_main(fi)
     m = sub.add_parser(
         "mv",
         help="rename a file or anchor, repairing references",
@@ -19160,6 +19337,7 @@ def main(argv):
             "show": cmd_show,
             "neighbors": cmd_neighbors,
             "impact": cmd_impact,
+            "fan-in": cmd_fan_in,
             "mv": cmd_mv,
             "review": cmd_review,
             "hook": cmd_hook,

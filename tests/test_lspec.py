@@ -3174,6 +3174,15 @@ class DiscoveryMemo(unittest.TestCase):
                 os.environ["GIT_CONFIG_VALUE_0"] = "two"
                 self.assertEqual(lspec.config_get("lspec.claimremote"), "two")
 
+    def test_env_tag_tracks_windows_home_names(self):
+        home_names = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+        with mock.patch.dict(os.environ, {name: "" for name in home_names}):
+            for name in home_names:
+                os.environ[name] = "one"
+                one = lspec._repo_env_tag()
+                os.environ[name] = "two"
+                self.assertNotEqual(one, lspec._repo_env_tag(), name)
+
     def test_linked_worktree_head_follows_an_in_process_commit(self):
         d = repo()
         first = sh("git", "rev-parse", "HEAD", cwd=d).strip()

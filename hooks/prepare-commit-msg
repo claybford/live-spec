@@ -8,7 +8,8 @@
 set -e
 root=$(git rev-parse --show-toplevel)
 case "$1" in
-  /*) msg="$1" ;;
+  # POSIX absolute, Windows drive-letter absolute, and UNC (\\server or //server)
+  /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*) msg="$1" ;;
   *)  msg="$root/$1" ;;
 esac
 export GIT_DIR="$(git rev-parse --absolute-git-dir)"

@@ -3669,6 +3669,71 @@ class HookPythonLauncher(unittest.TestCase):
             self.assertNotRegex(text, r"(?m)^\s*python3\b", name)
 
 
+class HookMessagePath(unittest.TestCase):
+    """The hooks' one message-path selection: Windows absolute forms pass
+    through unchanged, POSIX absolute forms too, relative ones root-anchor.
+
+    Git for Windows hands prepare-commit-msg and commit-msg a drive-letter
+    path (C:/...); a leading-slash test read it as relative and handed the
+    tool ROOT/C:/..., so the gated commit failed. Each hook is executed here
+    against a recording tool, not merely read.
+    """
+
+    HOOKS = Path(lspec.__file__).with_name("hooks")
+
+    def recording_repo(self):
+        if shutil.which("sh") is None:
+            self.skipTest("no POSIX shell")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", cwd=d)
+        os.makedirs(os.path.join(d, "hooks"))
+        shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        for name in ("prepare-commit-msg", "commit-msg"):
+            shutil.copy2(self.HOOKS / name, os.path.join(d, "hooks", name))
+        # The real tool is not needed: it only has to show what the hook passed.
+        Path(d, "lspec.py").write_text(
+            "import json, os, sys\n"
+            "with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
+            "    json.dump(sys.argv[1:], f)\n"
+        )
+        return d
+
+    def message_path(self, d, hook, path, *extra):
+        out = os.path.join(d, "args.json")
+        if os.path.exists(out):
+            os.unlink(out)
+        r = subprocess.run(
+            ["sh", os.path.join(d, "hooks", hook), path, *extra],
+            cwd=d,
+            env=dict(os.environ, LSPEC_PYTHON=sys.executable, LSPEC_ARGS_FILE=out),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(out, encoding="utf-8") as f:
+            argv = json.load(f)
+        # argv is ["hook", WHICH, MESSAGE, maybe SOURCE]; index 2 is the path.
+        return argv[2]
+
+    def test_windows_and_unc_absolute_paths_survive_both_hooks(self):
+        d = self.recording_repo()
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        cases = {
+            "C:/work/.git/COMMIT_EDITMSG": "C:/work/.git/COMMIT_EDITMSG",
+            "C:\\work\\.git\\COMMIT_EDITMSG": "C:\\work\\.git\\COMMIT_EDITMSG",
+            "//server/share/COMMIT_EDITMSG": "//server/share/COMMIT_EDITMSG",
+            "\\\\server\\share\\COMMIT_EDITMSG": "\\\\server\\share\\COMMIT_EDITMSG",
+            "/tmp/COMMIT_EDITMSG": "/tmp/COMMIT_EDITMSG",
+            ".git/COMMIT_EDITMSG": os.path.join(root, ".git", "COMMIT_EDITMSG"),
+        }
+        for hook in ("prepare-commit-msg", "commit-msg"):
+            extra = ("message",) if hook == "prepare-commit-msg" else ()
+            for path, expected in cases.items():
+                with self.subTest(hook=hook, path=path):
+                    self.assertEqual(self.message_path(d, hook, path, *extra), expected)
+
+
 @acceptance
 class HookIntegration(unittest.TestCase):
     HOOKS = os.path.join(

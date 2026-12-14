@@ -757,6 +757,208 @@ class OutputEncoding(unittest.TestCase):
         configure.assert_called_once_with()
 
 
+class SubprocessTrace(unittest.TestCase):
+    """Opt-in subprocess tracing: inert when off, complete when on, and never
+    a path by which bookkeeping changes a command's result or streams."""
+
+    REQUIRED = (
+        "schema",
+        "time",
+        "process",
+        "call_function",
+        "call_line",
+        "call_file",
+        "argv",
+        "resolved",
+        "kind",
+        "cwd",
+        "wall_seconds",
+        "returncode",
+        "error",
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.dest = os.path.join(self.tmp, "trace")
+        self.old = os.environ.pop(lspec.TRACE_ENV, None)
+        self.reset_cache()
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop(lspec.TRACE_ENV, None)
+        else:
+            os.environ[lspec.TRACE_ENV] = self.old
+        self.reset_cache()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def reset_cache(self):
+        lspec._TRACE_FILE["dir"] = None
+        lspec._TRACE_FILE["path"] = None
+
+    def enable(self):
+        os.environ[lspec.TRACE_ENV] = self.dest
+        lspec._trace_install()
+
+    def records(self):
+        found = []
+        if os.path.isdir(self.dest):
+            for name in sorted(os.listdir(self.dest)):
+                if name.endswith(".jsonl"):
+                    with open(os.path.join(self.dest, name), encoding="utf-8") as fh:
+                        found.extend(json.loads(line) for line in fh if line.strip())
+        return found
+
+    def test_disabled_is_inert(self):
+        lspec._trace_install()
+        os.environ[lspec.TRACE_ENV] = ""
+        code = (
+            "import sys; sys.stdout.write('OUT'); sys.stderr.write('ERR'); sys.exit(7)"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (7, "OUT", "ERR"))
+        self.assertEqual(self.records(), [])
+
+    def test_direct_call_is_recorded_with_every_field(self):
+        self.enable()
+        code = "import sys; sys.stdout.write('OUT'); sys.stderr.write('ERR')"
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "OUT", "ERR"))
+        found = self.records()
+        self.assertEqual(len(found), 1)
+        rec = found[0]
+        for key in self.REQUIRED:
+            self.assertIn(key, rec)
+        self.assertEqual(rec["schema"], lspec.TRACE_SCHEMA)
+        self.assertEqual(
+            rec["call_function"], "test_direct_call_is_recorded_with_every_field"
+        )
+        self.assertIsInstance(rec["call_line"], int)
+        self.assertEqual(rec["call_file"], os.path.basename(__file__))
+        self.assertEqual(rec["argv"], [sys.executable, "-c", code])
+        self.assertEqual(rec["resolved"], os.path.abspath(sys.executable))
+        self.assertEqual(rec["kind"], "other")
+        self.assertEqual(rec["cwd"], os.getcwd())
+        self.assertGreater(rec["wall_seconds"], 0)
+        self.assertEqual(rec["returncode"], 0)
+        self.assertIsNone(rec["error"])
+
+    def test_helper_call_is_recorded(self):
+        needs_git()
+        self.enable()
+        out = lspec.git("--version")
+        self.assertIn("git version", out)
+        found = self.records()
+        self.assertEqual(len(found), 1)
+        rec = found[0]
+        self.assertEqual(rec["call_function"], "git")
+        self.assertGreater(rec["call_line"], 0)
+        self.assertEqual(rec["call_file"], os.path.basename(lspec.__file__))
+        self.assertEqual(rec["argv"], ["git", "--version"])
+        self.assertTrue(rec["resolved"])
+        self.assertIn("git", os.path.basename(rec["resolved"]).lower())
+        self.assertIn(rec["kind"], ("git-binary", "git-launcher"))
+        self.assertEqual(rec["returncode"], 0)
+
+    def test_nonzero_return_is_preserved(self):
+        self.enable()
+        code = "import sys; sys.exit(3)"
+        r = subprocess.run([sys.executable, "-c", code], check=False)
+        self.assertEqual(r.returncode, 3)
+        rc = subprocess.call([sys.executable, "-c", "import sys; sys.exit(4)"])
+        self.assertEqual(rc, 4)
+        self.assertEqual(sorted(rec["returncode"] for rec in self.records()), [3, 4])
+
+    def test_failed_launch_is_recorded_and_reraised(self):
+        self.enable()
+        with self.assertRaises(FileNotFoundError):
+            subprocess.run(["/nonexistent/lspec-trace-probe"], capture_output=True)
+        found = self.records()
+        self.assertEqual(len(found), 1)
+        self.assertIsNone(found[0]["returncode"])
+        self.assertEqual(found[0]["error"], "FileNotFoundError")
+
+    def test_write_failure_does_not_change_result(self):
+        self.enable()
+        code = "import sys; sys.stdout.write('OK'); sys.exit(6)"
+        with mock.patch.object(lspec, "_trace_append", side_effect=OSError("disk")):
+            r = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True
+            )
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (6, "OK", ""))
+        self.assertEqual(self.records(), [])
+
+    def test_setup_failure_does_not_change_result(self):
+        blocker = os.path.join(self.tmp, "blocker")
+        Path(blocker).write_text("x")
+        os.environ[lspec.TRACE_ENV] = os.path.join(blocker, "sub")
+        lspec._trace_install()
+        r = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.exit(8)"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 8)
+
+    def test_serialization_failure_does_not_change_result(self):
+        self.enable()
+        with mock.patch.object(lspec.json, "dumps", side_effect=ValueError("nope")):
+            r = subprocess.run(
+                [sys.executable, "-c", "import sys; sys.exit(9)"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(r.returncode, 9)
+
+    def test_executable_classification_distinguishes_launcher(self):
+        self.assertEqual(
+            lspec._trace_classify(r"C:\Program Files\Git\cmd\git.exe"),
+            "git-launcher",
+        )
+        self.assertEqual(
+            lspec._trace_classify(r"C:\Program Files\Git\ucrt64\bin\git.exe"),
+            "git-binary",
+        )
+        self.assertEqual(
+            lspec._trace_classify(r"C:\Program Files\Git\mingw64\bin\git.exe"),
+            "git-binary",
+        )
+        self.assertEqual(lspec._trace_classify("/usr/bin/git"), "git-binary")
+        self.assertEqual(lspec._trace_classify("/usr/lib/git-core/git"), "git-binary")
+        self.assertEqual(lspec._trace_classify("/usr/bin/python3"), "other")
+        self.assertEqual(lspec._trace_classify(None), "unresolved")
+
+    def test_credentials_in_argv_urls_are_redacted(self):
+        self.assertEqual(
+            lspec._trace_scrub("https://token:secret@host/x.git"),
+            "https://***@host/x.git",
+        )
+        self.assertEqual(lspec._trace_scrub("https://host/x.git"), "https://host/x.git")
+
+    def test_overlapping_processes_write_separate_valid_files(self):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        script = (
+            "import sys; sys.path.insert(0, %r); import lspec, subprocess; "
+            "lspec._trace_install(); "
+            "[subprocess.run([sys.executable, '-c', 'pass']) for _ in range(5)]"
+        ) % root
+        env = dict(os.environ, **{lspec.TRACE_ENV: self.dest})
+        procs = [
+            subprocess.Popen([sys.executable, "-c", script], env=env) for _ in range(4)
+        ]
+        for proc in procs:
+            self.assertEqual(proc.wait(), 0)
+        files = [n for n in os.listdir(self.dest) if n.endswith(".jsonl")]
+        self.assertGreaterEqual(len(files), len(procs))
+        total = 0
+        for name in files:
+            with open(os.path.join(self.dest, name), encoding="utf-8") as fh:
+                for line in fh:
+                    rec = json.loads(line)  # a torn line fails here
+                    self.assertEqual(rec["schema"], lspec.TRACE_SCHEMA)
+                    total += 1
+        self.assertGreaterEqual(total, 5 * len(procs))
+
+
 class SharedLiterals(unittest.TestCase):
     """B3 advisory: edgeless claims that state the same value."""
 

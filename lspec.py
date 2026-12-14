@@ -3222,6 +3222,28 @@ def color_enabled(mode, stream):
         return False
 
 
+def configure_output_encoding(windows=None):
+    """Windows encodes redirected stdout and stderr with the legacy locale
+    (cp1252), so a report carrying Unicode (an owed-review arrow) raises
+    UnicodeEncodeError and aborts the command. Make real, non-console text
+    streams UTF-8. A console already speaks UTF-8 through the Windows console
+    API, and an in-process stream (StringIO) is not a TextIOWrapper; both are
+    left alone. POSIX behavior is unchanged."""
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper) or stream.isatty():
+            continue
+        if (stream.encoding or "").lower().replace("-", "") == "utf8":
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+
 def paint(text, *styles, stream=None):
     """STREAM names a stream other than stdout (stderr); it decides for itself."""
     on = _COLOR if stream is None else color_enabled(_COLOR_MODE, stream)
@@ -18819,6 +18841,7 @@ def cmd_board(args):
 
 
 def main(argv):
+    configure_output_encoding()
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(
         prog="lspec",

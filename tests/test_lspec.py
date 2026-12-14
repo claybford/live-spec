@@ -685,6 +685,78 @@ class Color(unittest.TestCase):
             )  # stdout on, stderr a pipe: plain
 
 
+class OutputEncoding(unittest.TestCase):
+    """Windows redirects stdout and stderr with the legacy locale (cp1252), so
+    a Unicode report must not abort. The fix is at the CLI output boundary: the
+    test reconfigures a redirected cp1252 stream and prints the real
+    owed-review line, rather than checking the arrow in isolation."""
+
+    OWED = [
+        {
+            "dependent": ("motor.html", "power"),
+            "target": ("main.html", "claim"),
+            "kind": "content",
+            "note": ("120 kW", "105 kW"),
+        }
+    ]
+
+    def redirected(self, encoding="cp1252"):
+        data = io.BytesIO()
+        return data, io.TextIOWrapper(data, encoding=encoding)
+
+    def test_redirected_owed_review_is_utf8_on_windows(self):
+        data, stream = self.redirected()
+        with mock.patch.object(lspec.sys, "stdout", stream), mock.patch.object(
+            lspec.sys, "stderr", stream
+        ), mock.patch.object(lspec, "_COLOR", False):
+            lspec.configure_output_encoding(windows=True)
+            self.assertIn("utf-8", stream.encoding.lower())
+            lspec.print_owed(self.OWED)
+            stream.flush()
+            text = data.getvalue().decode("utf-8")
+        self.assertIn("\u2192", text)  # the owed-review arrow U+2192
+
+    def test_the_cp1252_stream_would_otherwise_abort(self):
+        data, stream = self.redirected()
+        with mock.patch.object(lspec.sys, "stdout", stream), mock.patch.object(
+            lspec, "_COLOR", False
+        ):
+            with self.assertRaises(UnicodeEncodeError):
+                lspec.print_owed(self.OWED)
+
+    def test_in_process_and_non_windows_streams_are_left_alone(self):
+        local = io.StringIO()
+        with mock.patch.object(lspec.sys, "stdout", local), mock.patch.object(
+            lspec.sys, "stderr", local
+        ):
+            lspec.configure_output_encoding(windows=True)
+            self.assertIs(lspec.sys.stdout, local)
+            self.assertIs(lspec.sys.stderr, local)
+            print("\u2192", file=local)
+            self.assertIn("\u2192", local.getvalue())
+        data, stream = self.redirected()
+        with mock.patch.object(lspec.sys, "stdout", stream), mock.patch.object(
+            lspec.sys, "stderr", stream
+        ):
+            lspec.configure_output_encoding(windows=False)
+            self.assertEqual(stream.encoding.lower(), "cp1252")
+
+    def test_a_console_stream_is_left_alone(self):
+        data, stream = self.redirected()
+        with mock.patch.object(lspec.sys, "stdout", stream), mock.patch.object(
+            lspec.sys, "stderr", stream
+        ), mock.patch.object(stream, "isatty", return_value=True):
+            lspec.configure_output_encoding(windows=True)
+            self.assertEqual(stream.encoding.lower(), "cp1252")
+
+    def test_main_configures_output_before_dispatch(self):
+        with mock.patch.object(lspec, "configure_output_encoding") as configure:
+            with mock.patch.object(lspec.sys, "stdout", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    lspec.main(["lspec", "--help"])
+        configure.assert_called_once_with()
+
+
 class SharedLiterals(unittest.TestCase):
     """B3 advisory: edgeless claims that state the same value."""
 

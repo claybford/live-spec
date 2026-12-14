@@ -2933,6 +2933,375 @@ class N(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class DiscoveryMemo(unittest.TestCase):
+    """One per-process repository-discovery layer: repeated root, git-dir,
+    HEAD, config and remote reads collapse, and every input that can change an
+    answer (cwd, config files, environment, refs, MERGE_HEAD, shallow) is seen."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        """Git subcommands spawned while FN runs."""
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def test_config_read_is_one_listing_and_tracks_cwd_edits_and_reset(self):
+        d1, d2 = repo(), repo()
+        sh("git", "config", "lspec.claimremote", "origin", cwd=d1)
+        sh("git", "config", "lspec.claimremote", "fork", cwd=d2)
+
+        with self.in_repo(d1):
+            calls, value = self.git_calls(lambda: lspec.config_get("lspec.claimremote"))
+        self.assertEqual((value, self.count(calls, "config")), ("origin", 1))
+        with self.in_repo(d1):
+            calls, value = self.git_calls(lambda: lspec.config_get("lspec.claimremote"))
+        self.assertEqual((value, self.count(calls, "config")), ("origin", 0))
+        with self.in_repo(d2):  # no cross-repository answer
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "fork")
+        with self.in_repo(d1):
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "origin")
+
+        sh("git", "config", "lspec.claimremote", "edited", cwd=d1)
+        with self.in_repo(d1):
+            calls, value = self.git_calls(lambda: lspec.config_get("lspec.claimremote"))
+        self.assertEqual((value, self.count(calls, "config")), ("edited", 1))
+        lspec.forget_history()
+        with self.in_repo(d1):
+            calls, value = self.git_calls(lambda: lspec.config_get("lspec.claimremote"))
+        self.assertEqual((value, self.count(calls, "config")), ("edited", 1))
+
+    def test_config_lookup_matches_git_section_variable_case_rules(self):
+        d = repo()
+        sh("git", "config", "remote.pushDefault", "origin", cwd=d)
+        sh("git", "config", "branch.Main.pushRemote", "fork", cwd=d)
+        with self.in_repo(d):
+            self.assertEqual(lspec.config_get("remote.pushDefault"), "origin")
+            self.assertEqual(lspec.config_get("branch.Main.pushRemote"), "fork")
+            self.assertEqual(lspec.config_get("branch.main.pushRemote"), "")
+
+    def test_config_snapshot_follows_relevant_env_and_global_edits(self):
+        d = repo()
+        home = tempfile.mkdtemp()
+        one, two = os.path.join(home, "one"), os.path.join(home, "two")
+        sh("git", "config", "--file", one, "lspec.claimremote", "one", cwd=home)
+        sh("git", "config", "--file", two, "lspec.claimremote", "two", cwd=home)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": one}):
+            with self.in_repo(d):
+                self.assertEqual(lspec.config_get("lspec.claimremote"), "one")
+                sh(
+                    "git",
+                    "config",
+                    "--file",
+                    one,
+                    "lspec.claimremote",
+                    "one-edited",
+                    cwd=home,
+                )
+                self.assertEqual(lspec.config_get("lspec.claimremote"), "one-edited")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": two}):
+            with self.in_repo(d):
+                self.assertEqual(lspec.config_get("lspec.claimremote"), "two")
+
+    def test_remote_list_is_one_call_and_tracks_config_and_cwd(self):
+        d1, d2 = repo(), repo()
+        sh("git", "remote", "add", "origin", "https://example.com/x.git", cwd=d1)
+        sh("git", "remote", "add", "fork", "https://example.com/y.git", cwd=d1)
+        sh("git", "remote", "add", "other", "https://example.com/z.git", cwd=d2)
+        with self.in_repo(d1):
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertEqual(names, ["fork", "origin"])
+        self.assertEqual(self.count(calls, "remote"), 1)
+        with self.in_repo(d1):
+            calls, _ = self.git_calls(lspec._par_remotes)
+        self.assertEqual(self.count(calls, "remote"), 0)
+        sh("git", "remote", "add", "third", "https://example.com/w.git", cwd=d1)
+        with self.in_repo(d1):
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertIn("third", names)
+        self.assertEqual(self.count(calls, "remote"), 1)
+        with self.in_repo(d2):
+            self.assertEqual(lspec._par_remotes(), ["other"])
+
+    def test_branch_is_memoized_until_head_moves(self):
+        d = repo()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            calls, name = self.git_calls(lspec._par_branch)
+        self.assertEqual(name, branch)
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 1)
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lspec._par_branch)
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
+        sh("git", "checkout", "-q", "-b", "other", cwd=d)
+        with self.in_repo(d):
+            calls, name = self.git_calls(lspec._par_branch)
+        self.assertEqual(name, "other")
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 1)
+
+    def test_push_remote_is_memoized_and_follows_config_and_branch(self):
+        d = repo()
+        sh("git", "remote", "add", "fork", "https://example.com/f.git", cwd=d)
+        with self.in_repo(d):
+            calls, first = self.git_calls(lspec.par_push_remote)
+        self.assertEqual(first, "fork")
+        self.assertGreaterEqual(
+            self.count(calls, "rev-parse", "--abbrev-ref", "--symbolic-full-name"), 1
+        )
+        with self.in_repo(d):
+            calls, second = self.git_calls(lspec.par_push_remote)
+        self.assertEqual(second, "fork")
+        self.assertEqual(
+            self.count(calls, "rev-parse", "--abbrev-ref", "--symbolic-full-name"), 0
+        )
+        sh("git", "config", "remote.pushDefault", "fork", cwd=d)
+        with self.in_repo(d):
+            calls, third = self.git_calls(lspec.par_push_remote)
+        self.assertEqual(third, "fork")
+        self.assertEqual(
+            self.count(calls, "rev-parse", "--abbrev-ref", "--symbolic-full-name"), 0
+        )
+        sh("git", "checkout", "-q", "-b", "other", cwd=d)
+        with self.in_repo(d):
+            self.assertEqual(lspec.par_push_remote(), "fork")
+
+    def test_merge_head_state_is_read_fresh_from_the_git_dir(self):
+        d = repo()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        path = os.path.join(gitdir, "MERGE_HEAD")
+        with self.in_repo(d):
+            calls, heads = self.git_calls(lspec.par_merge_heads)
+        self.assertIsNone(heads)
+        # MERGE_HEAD lives in the resolved git dir: no --git-path lookup.
+        self.assertEqual(
+            self.count(
+                calls, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"
+            ),
+            0,
+        )
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lspec.par_merge_heads)
+        self.assertEqual(
+            self.count(
+                calls, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"
+            ),
+            0,
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            with self.in_repo(d):
+                calls, heads = self.git_calls(lspec.par_merge_heads)
+            self.assertEqual(heads, [head])
+            self.assertEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "MERGE_HEAD",
+                ),
+                0,
+            )
+        finally:
+            os.unlink(path)
+        with self.in_repo(d):
+            self.assertIsNone(lspec.par_merge_heads())
+
+    def test_shallow_probe_tracks_the_boundary_file(self):
+        d = repo()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        shallow = os.path.join(gitdir, "shallow")
+        with self.in_repo(d):
+            calls, value = self.git_calls(lspec.par_is_shallow)
+        self.assertEqual(value, "false")
+        self.assertEqual(self.count(calls, "rev-parse", "--is-shallow-repository"), 1)
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lspec.par_is_shallow)
+        self.assertEqual(self.count(calls, "rev-parse", "--is-shallow-repository"), 0)
+        with open(shallow, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            with self.in_repo(d):
+                calls, value = self.git_calls(lspec.par_is_shallow)
+            self.assertEqual(value, "true")
+            self.assertEqual(
+                self.count(calls, "rev-parse", "--is-shallow-repository"), 1
+            )
+        finally:
+            os.unlink(shallow)
+        with self.in_repo(d):
+            self.assertEqual(lspec.par_is_shallow(), "false")
+
+    def test_object_name_resolution_is_memoized_and_refs_are_not(self):
+        d = repo()
+        full = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        short = full[:8]
+        verify = ("rev-parse", "--verify", "--quiet")
+        with self.in_repo(d):
+            calls, sha = self.git_calls(lambda: lspec.commit_sha(short, d))
+        self.assertEqual((sha, self.count(calls, *verify)), (full, 1))
+        with self.in_repo(d):
+            calls, sha = self.git_calls(lambda: lspec.commit_sha(short, d))
+        self.assertEqual((sha, self.count(calls, *verify)), (full, 0))
+        with self.in_repo(d):
+            calls, _ = self.git_calls(
+                lambda: (lspec.commit_sha("HEAD~0", d), lspec.commit_sha("HEAD~0", d))
+            )
+        self.assertEqual(self.count(calls, *verify), 2)  # a ref is never cached
+        with self.in_repo(d):
+            calls, miss = self.git_calls(
+                lambda: (lspec.commit_sha("deadbee", d), lspec.commit_sha("deadbee", d))
+            )
+        self.assertEqual(
+            (miss[0], miss[1], self.count(calls, *verify)), (None, None, 2)
+        )
+        lspec.forget_history()
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lambda: lspec.commit_sha(short, d))
+        self.assertEqual(self.count(calls, *verify), 1)
+
+    def test_linked_worktrees_share_common_state_not_per_worktree_state(self):
+        d = repo()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        wt = tempfile.mkdtemp()
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        main_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        wt_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=wt).strip()
+        self.assertNotEqual(main_git, wt_git)
+        with self.in_repo(wt):
+            self.assertEqual(lspec.git_dir_for(), wt_git)
+            self.assertEqual(lspec.head_commit(wt), head)
+            self.assertEqual(lspec._par_branch(), "side")
+        path = os.path.join(wt_git, "MERGE_HEAD")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            with self.in_repo(d):
+                self.assertIsNone(lspec.par_merge_heads())
+            with self.in_repo(wt):
+                self.assertEqual(lspec.par_merge_heads(), [head])
+        finally:
+            os.unlink(path)
+        shallow = os.path.join(main_git, "shallow")
+        with open(shallow, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            with self.in_repo(d):
+                self.assertEqual(lspec.par_is_shallow(), "true")
+            with self.in_repo(wt):
+                self.assertEqual(lspec.par_is_shallow(), "true")
+        finally:
+            os.unlink(shallow)
+        sh("git", "config", "lspec.claimremote", "linked", cwd=wt)
+        with self.in_repo(d):
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "linked")
+
+    def test_unborn_and_bare_states_are_not_assumed(self):
+        d = tempfile.mkdtemp()
+        sh("git", "init", "-q", cwd=d)
+        with self.in_repo(d):
+            self.assertIsNone(lspec.head_commit(d))
+            self.assertEqual(lspec._par_branch(), "(unborn)")
+            self.assertEqual(lspec.par_is_shallow(), "false")
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "")
+        Path(d, "x.txt").write_text("x")
+        sh("git", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "seed: first",
+            cwd=d,
+        )
+        full = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            self.assertEqual(lspec.head_commit(d), full)
+            self.assertNotEqual(lspec._par_branch(), "(unborn)")
+        b = tempfile.mkdtemp()
+        sh("git", "init", "-q", "--bare", cwd=b)
+        with self.in_repo(b):
+            self.assertIsNone(lspec.head_commit(b))
+            self.assertEqual(lspec.par_is_shallow(), "false")
+            self.assertEqual(lspec._par_branch(), "HEAD")
+
+    def test_start_reconcile_finish_read_discovery_once_per_process(self):
+        d = repo()
+        cases = [("start",), ("finish",)]
+        for verb in cases:
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d, *verb))
+            self.assertEqual(rc, 0, out)
+            self.assertLessEqual(self.count(calls, "config"), 1, out)
+            self.assertLessEqual(
+                self.count(calls, "rev-parse", "--show-toplevel"), 1, out
+            )
+            self.assertLessEqual(
+                self.count(calls, "rev-parse", "--absolute-git-dir"), 1, out
+            )
+            self.assertLessEqual(
+                self.count(calls, "rev-parse", "--is-shallow-repository"), 1, out
+            )
+            self.assertLessEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "MERGE_HEAD",
+                ),
+                1,
+                out,
+            )
+            self.assertLessEqual(self.count(calls, "remote"), 1, out)
+        lspec.forget_history()
+        self.assertEqual(cli(d, "start")[0], 0)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        lspec.forget_history()
+        calls, (rc, out) = self.git_calls(
+            lambda: cli(d, "reconcile", "--subject", "docs: derate")
+        )
+        self.assertIn(rc, (0, 1), out)
+        self.assertLessEqual(self.count(calls, "config"), 2, out)
+        self.assertLessEqual(self.count(calls, "rev-parse", "--show-toplevel"), 1, out)
+        self.assertLessEqual(
+            self.count(
+                calls, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"
+            ),
+            1,
+            out,
+        )
+
+
 class L(unittest.TestCase):
     def test_show_file_delivers_whole_with_markers(self):
         d = repo()

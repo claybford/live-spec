@@ -733,21 +733,324 @@ def git(*args, check=True, cwd=None):
     return r.stdout
 
 
-_ROOTS = {}  # cwd -> repo root; a directory inside a repository stays inside it
+# ---- per-process repository discovery memo -------------------------------
+# Root, git dir, git paths, HEAD's branch, config values and remote names are
+# read-only facts about one checkout at one effective cwd and environment.
+# Each is memoized per process under those inputs. Every file whose content can
+# change an answer (HEAD and its ref, packed-refs, MERGE_HEAD, shallow, and the
+# config files Git reports) is fingerprinted, so a process that chdirs, edits
+# .git/config, changes a relevant environment variable or rewrites a ref sees a
+# fresh answer. Network reads and board/claim ownership are never memoized
+# here. forget_discovery() clears the whole layer; forget_history() calls it.
+
+_DISCOVERY_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "HOME",
+    "XDG_CONFIG_HOME",
+)
+
+
+def _repo_env_tag():
+    """The environment Git discovery and config reads depend on."""
+    return tuple((name, os.environ.get(name)) for name in _DISCOVERY_ENV)
+
+
+def _stat_fp(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+_GIT_PATHS = {}  # (cwd, env, name) -> (returncode, stdout, stderr)
+_GIT_COMMON_DIRS = {}  # (cwd, env) -> absolute common dir
+_GITDIRS = {}  # (absolute target, env) -> absolute git dir
+_CONFIG_SNAP = None  # {cwd, env, gen, files, values}
+_CONFIG_GEN = 0
+_REMOTES = {}  # (cwd, env, config generation) -> [remote name]
+_BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
+_SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
+_OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
+_COMMIT_SHAS = {}  # (root, env, hex object name) -> resolved commit (hits only)
+_PUSH_REMOTES = {}  # (cwd, env, config generation, branch) -> push remote
+_HEXISH = re.compile(r"[0-9a-fA-F]{4,40}")
+
+
+def _git_path_raw(name):
+    """One resolved `--git-path NAME` as (returncode, stdout, stderr), memoized
+    per cwd, environment and current config generation. A failed resolution or
+    an unreadable config listing is never cached."""
+    gen = _config_generation()
+    key = (os.getcwd(), _repo_env_tag(), name, gen)
+    cached = _GIT_PATHS.get(key)
+    if cached is None or cached[0] != 0:
+        r = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-path", name],
+            capture_output=True,
+            text=True,
+        )
+        cached = (r.returncode, r.stdout, r.stderr)
+        if r.returncode == 0 and gen is not None:
+            _GIT_PATHS[key] = cached
+    return cached
+
+
+def git_abs_path(name):
+    """Absolute git path NAME with git()'s exception behavior."""
+    rc, out, err = _git_path_raw(name)
+    if rc:
+        raise RuntimeError(err.strip() or f"git rev-parse --git-path {name} failed")
+    return out.strip()
+
+
+def _par_common_dir():
+    """The common git dir (shared by linked worktrees), memoized per cwd,
+    environment and current config generation; resolved absolutely like the
+    call sites that join paths."""
+    gen = _config_generation()
+    key = (os.getcwd(), _repo_env_tag(), gen)
+    cached = _GIT_COMMON_DIRS.get(key)
+    if cached is not None:
+        return cached
+    r = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True
+    )
+    if r.returncode:
+        raise ParallelError(r.stderr.strip() or "git rev-parse --git-common-dir failed")
+    cached = os.path.abspath(r.stdout.strip())
+    _GIT_COMMON_DIRS[key] = cached
+    return cached
+
+
+def _shallow_probe():
+    """`git rev-parse --is-shallow-repository` as (returncode, stdout, stderr),
+    reused while the shallow file is unchanged. The boundary file is what moves
+    when a fetch completes the history; a failed probe is never cached."""
+    try:
+        # shallow is per-repository (in the common dir), not per-worktree.
+        if os.environ.get("GIT_COMMON_DIR"):
+            path = os.path.join(_par_common_dir(), "shallow")
+        else:
+            path = os.path.join(session_common_dir(), "shallow")
+    except (AttributeError, OSError, RuntimeError, ParallelError) as exc:
+        return 1, "", str(exc)
+    key = (path, _repo_env_tag(), _stat_fp(path))
+    cached = _SHALLOW_PROBES.get(key)
+    if cached is not None:
+        return cached
+    r = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+    )
+    cached = (r.returncode, r.stdout, r.stderr)
+    if r.returncode == 0:
+        _SHALLOW_PROBES[key] = cached
+    return cached
+
+
+def par_is_shallow():
+    """`true`/`false` with _pgit()'s exception behavior."""
+    rc, out, err = _shallow_probe()
+    if rc:
+        raise ParallelError(
+            err.strip() or "git rev-parse --is-shallow-repository failed"
+        )
+    return out.strip()
+
+
+def _object_exists(name):
+    """True when NAME is present in the object database. A successful check is
+    reused for the process (object presence is immutable); a miss is re-read,
+    so a fetch or commit that makes it appear is seen."""
+    key = (os.getcwd(), _repo_env_tag(), name)
+    if _OBJECT_EXISTS.get(key):
+        return True
+    r = subprocess.run(["git", "cat-file", "-e", name], capture_output=True)
+    if r.returncode == 0:
+        _OBJECT_EXISTS[key] = True
+        return True
+    return False
+
+
+def git_dir_for(path=None):
+    """The absolute git dir for PATH (default: the current directory), memoized
+    per absolute target and environment. Callers pass a repo root or a cwd, so
+    the two conventions share one entry when they name the same directory."""
+    target = os.path.abspath(path) if path else os.getcwd()
+    key = (target, _repo_env_tag())
+    gitdir = _GITDIRS.get(key)
+    if gitdir is None:
+        gitdir = git("rev-parse", "--absolute-git-dir", cwd=target).strip()
+        _GITDIRS[key] = gitdir
+    return gitdir
+
+
+def _config_watch_paths(origins):
+    """Every config file whose edit could change a read: the origins Git
+    reported, the local and worktree config paths (even when absent), and the
+    default global and system files. Missing files are watched too, so creating
+    one invalidates the snapshot."""
+    paths = set(origins)
+    try:
+        gitdir = git_dir_for()
+    except (OSError, RuntimeError):
+        gitdir = None
+    if gitdir:
+        # The common config names every worktree's values; config.worktree is
+        # the per-worktree file Git reads when extensions.worktreeConfig is on.
+        paths.add(os.path.join(gitdir, "config.worktree"))
+        paths.add(os.path.join(session_common_dir(), "config"))
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    paths.update(
+        (
+            os.environ.get("GIT_CONFIG_GLOBAL") or os.path.join(home, ".gitconfig"),
+            os.path.join(xdg, "git", "config"),
+            os.environ.get("GIT_CONFIG_SYSTEM") or "/etc/gitconfig",
+        )
+    )
+    return sorted(p for p in (os.path.abspath(p) for p in paths if p))
+
+
+def _config_key(key):
+    """Git config's key identity: section and variable names are
+    case-insensitive, the subsection between them is case-sensitive."""
+    section, sep, rest = key.partition(".")
+    if not sep:
+        return section.lower(), "", ""
+    if "." in rest:
+        subsection, _, variable = rest.rpartition(".")
+        return section.lower(), subsection, variable.lower()
+    return section.lower(), "", rest.lower()
+
+
+def _config_snapshot():
+    """{values, files, env, gen} from one `git config --list --show-origin
+    --null`, or None when the listing cannot be parsed. Rebuilt when the cwd,
+    the discovery environment or any watched config file changes. Last value
+    wins, as `git config --get` returns it; a valueless record is `true`."""
+    global _CONFIG_SNAP, _CONFIG_GEN
+    cwd, env = os.getcwd(), _repo_env_tag()
+    snap = _CONFIG_SNAP
+    if (
+        snap is not None
+        and snap["cwd"] == cwd
+        and snap["env"] == env
+        and all(_stat_fp(p) == fp for p, fp in snap["files"])
+    ):
+        return snap
+    _CONFIG_SNAP = None
+    try:
+        r = subprocess.run(
+            ["git", "config", "--list", "--show-origin", "--null"],
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if r.returncode:
+        return None
+    # Config values are raw bytes; decode without a locale failure on a value
+    # this read does not use.
+    items = r.stdout.decode("utf-8", "surrogateescape").split("\0")
+    if len(items) < 2 or items[-1] != "":
+        return None  # an unfamiliar shape: never memoize a guess
+    values, origins = {}, set()
+    for i in range(0, len(items) - 1, 2):
+        origin, record = items[i], items[i + 1]
+        if not origin.startswith(
+            ("file:", "command line:", "standard input:", "blob:")
+        ):
+            return None
+        key, sep, value = record.partition("\n")
+        if not key:
+            return None
+        values[_config_key(key)] = value if sep else "true"
+        if origin.startswith("file:") and origin[5:]:
+            origins.add(os.path.abspath(origin[5:]))
+    _CONFIG_GEN += 1
+    _CONFIG_SNAP = dict(
+        cwd=cwd,
+        env=env,
+        gen=_CONFIG_GEN,
+        files=[(p, _stat_fp(p)) for p in _config_watch_paths(origins)],
+        values=values,
+    )
+    return _CONFIG_SNAP
+
+
+def config_get(key):
+    """One string-valued config key (the last value), stripped as every call
+    site already stripped `git config --get`. A listing this process cannot
+    read falls back to the exact command."""
+    snap = _config_snapshot()
+    if snap is not None:
+        return snap["values"].get(_config_key(key), "").strip()
+    r = subprocess.run(["git", "config", "--get", key], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def _config_generation():
+    """The current config snapshot's generation, or None when the listing is
+    unreadable (callers must then not memoize a config-derived path)."""
+    snap = _config_snapshot()
+    return None if snap is None else snap["gen"]
+
+
+def forget_discovery():
+    """Drop every repository-discovery memo (tests and commands that rewrite
+    the checkout). Called by forget_history and by a copy that creates one."""
+    global _CONFIG_SNAP, _CONFIG_GEN
+    _CONFIG_SNAP = None
+    _CONFIG_GEN += 1
+    for memo in (
+        _ROOTS,
+        _GIT_PATHS,
+        _GIT_COMMON_DIRS,
+        _GITDIRS,
+        _REMOTES,
+        _BRANCHES,
+        _SHALLOW_PROBES,
+        _OBJECT_EXISTS,
+        _COMMIT_SHAS,
+        _PUSH_REMOTES,
+    ):
+        memo.clear()
+
+
+_ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
 
 
 def repo_root():
     """The checkout's top level for the current directory, or None. Memoized
-    per cwd for found roots only (a later `git init` is still seen): nearly
-    every git-reading helper asks, and one command asked eighty times."""
+    per effective cwd and repository environment for found roots only (a later
+    `git init` is still seen): nearly every git-reading helper asks, and one
+    command asked eighty times."""
     cwd = os.getcwd()
-    root = _ROOTS.get(cwd)
+    key = (cwd, _repo_env_tag())
+    root = _ROOTS.get(key)
     if root is None:
         try:
             root = git("rev-parse", "--show-toplevel").strip()
         except (RuntimeError, OSError):
             return None
-        _ROOTS[cwd] = root
+        _ROOTS[key] = root
     return root
 
 
@@ -954,6 +1257,7 @@ def forget_history():
     the parse cache is written out first, as at process exit."""
     global _PAR_OBJECT_ENV
     _PAR_OBJECT_ENV = None
+    forget_discovery()
     flush_specs()
     flush_baselines()
     flush_merges()
@@ -1107,7 +1411,18 @@ def parsed_blob(root, oid, path, keep=False):
     return spec
 
 
-_HEADS = {}  # root -> (ref-file fingerprint, sha)
+_HEADS = {}  # (root, repository env) -> (ref-file fingerprint, sha)
+
+
+def _head_fingerprint(gitdir):
+    """What git rewrites when HEAD moves: HEAD's own text and the stats of the
+    ref and packed-refs files it names (missing files are part of the print)."""
+    with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as f:
+        head = f.read().strip()
+    watched = [os.path.join(gitdir, "packed-refs")]
+    if head.startswith("ref: "):
+        watched.append(os.path.join(gitdir, head[5:]))
+    return head, tuple(_stat_fp(w) for w in watched)
 
 
 def head_commit(root):
@@ -1115,45 +1430,39 @@ def head_commit(root):
     once per process and reused while the files git writes on every ref
     update (HEAD, its branch ref, packed-refs) are unchanged, so a memo
     lookup costs a few stats rather than a subprocess."""
+    key = (root if root is not None else os.getcwd(), _repo_env_tag())
     try:
-        gitdir = _GITDIRS.get(root)
-        if gitdir is None:
-            gitdir = git("rev-parse", "--absolute-git-dir", cwd=root).strip()
-            _GITDIRS[root] = gitdir
-        with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as f:
-            head = f.read().strip()
-        watched = [os.path.join(gitdir, "packed-refs")]
-        if head.startswith("ref: "):
-            watched.append(os.path.join(gitdir, head[5:]))
-        fp = (
-            head,
-            tuple(
-                (
-                    (os.stat(w).st_mtime_ns, os.stat(w).st_size)
-                    if os.path.exists(w)
-                    else None
-                )
-                for w in watched
-            ),
-        )
+        fp = _head_fingerprint(git_dir_for(root))
     except (OSError, RuntimeError):
         return commit_sha("HEAD", root, _resolve=True)
-    cached = _HEADS.get(root)
+    cached = _HEADS.get(key)
     if cached and cached[0] == fp:
         return cached[1]
     sha = commit_sha("HEAD", root, _resolve=True)
-    _HEADS[root] = (fp, sha)
+    _HEADS[key] = (fp, sha)
     return sha
 
 
 def commit_sha(commit, root, _resolve=False):
-    """COMMIT resolved to its full sha, or None when it does not name one."""
+    """COMMIT resolved to its full sha, or None when it does not name one.
+    A hexadecimal object name denotes an immutable object, so a successful
+    abbreviation is reused for the process; symbolic names (HEAD, branches,
+    @{...}) are never memoized. A miss is never cached: unknown stays unknown."""
     if _SHA_RE.fullmatch(commit):
         return commit
     if commit == "HEAD" and not _resolve:
         return head_commit(root)
+    cache = None
+    if _HEXISH.fullmatch(commit):
+        cache = (
+            root if root is not None else os.getcwd(),
+            _repo_env_tag(),
+            commit,
+        )
+        if cache in _COMMIT_SHAS:
+            return _COMMIT_SHAS[cache]
     try:
-        return (
+        sha = (
             git(
                 "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", cwd=root
             ).strip()
@@ -1161,6 +1470,9 @@ def commit_sha(commit, root, _resolve=False):
         )
     except (RuntimeError, OSError):
         return None
+    if cache is not None and sha is not None:
+        _COMMIT_SHAS[cache] = sha
+    return sha
 
 
 _TREES = {}  # (root, sha) -> {repo path: (kind, oid)}: one ls-tree per tree
@@ -1191,11 +1503,7 @@ def tree_listing(root, commit):
 def index_listing(root):
     """Stage-0 entries of the index, from one `git ls-files -s`, re-read when
     the index file changes (git rewrites it on every add)."""
-    gitdir = _GITDIRS.get(root)
-    if gitdir is None:
-        gitdir = _GITDIRS[root] = git(
-            "rev-parse", "--absolute-git-dir", cwd=root
-        ).strip()
+    gitdir = git_dir_for(root)
     index = os.path.join(gitdir, "index")
     try:
         st = os.stat(index)
@@ -4084,7 +4392,7 @@ def merge_ancestry(root):
     both directions, "related" when either answers 0, "none" without a single
     MERGE_HEAD, and "unknown" for anything else (nothing is assumed)."""
     try:
-        gd = git("rev-parse", "--absolute-git-dir", cwd=root).strip()
+        gd = git_dir_for(root)
         path = os.path.join(gd, "MERGE_HEAD")
         if not os.path.exists(path):
             return "none", ""
@@ -6209,16 +6517,9 @@ def unanchored_links(ctx):
 
 # ---- state in Git metadata
 
-_GITDIRS = {}  # cwd -> absolute git dir, memoized like repo_root
-
 
 def git_dir():
-    cwd = os.getcwd()
-    gitdir = _GITDIRS.get(cwd)
-    if gitdir is None:
-        gitdir = git("rev-parse", "--absolute-git-dir").strip()
-        _GITDIRS[cwd] = gitdir
-    return gitdir
+    return git_dir_for()
 
 
 def state_path(name):
@@ -8241,7 +8542,7 @@ def first_commit(path):
     ).split()
     if not log:
         return None, None
-    shallow = git("rev-parse", "--is-shallow-repository", check=False).strip() == "true"
+    shallow = _shallow_probe()[1].strip() == "true"
     return log[0], ("oldest available" if shallow else "first commit")
 
 
@@ -8337,7 +8638,7 @@ GATE_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg")
 
 def missing_hooks():
     """Gate hooks not installed, or installed from an older lspec."""
-    hooks = git("rev-parse", "--path-format=absolute", "--git-path", "hooks").strip()
+    hooks = git_abs_path("hooks")
     out = []
     for name in GATE_HOOKS:
         try:
@@ -8356,7 +8657,7 @@ def crlf_hooks():
     """Installed hooks, and the selector they source, whose lines end in
     CRLF: the shebang reads /bin/sh plus a carriage return, and git cannot
     run the hook (a sourced selector fails differently but just as hard)."""
-    hooks = git("rev-parse", "--path-format=absolute", "--git-path", "hooks").strip()
+    hooks = git_abs_path("hooks")
     out = []
     for name in GATE_HOOKS + ("post-commit",):
         try:
@@ -11914,7 +12215,7 @@ def copy_main(col, args):
     cwd = os.getcwd()
     os.chdir(dest)
     try:
-        _GITDIRS.pop(dest, None)
+        forget_discovery()
         write_state(
             "copy.json",
             {
@@ -14000,7 +14301,7 @@ class MergeScanner:
         self.repo = Path(repo_root() or os.getcwd()).resolve()
         self.main = str(Path(main).resolve())
         self.cache = {}
-        if _pgit("rev-parse", "--is-shallow-repository") == "true":
+        if par_is_shallow() == "true":
             raise ParallelIncomplete(
                 "this is a shallow clone; merge history is incomplete "
                 "(git fetch --unshallow)"
@@ -14318,7 +14619,13 @@ class MergeScanner:
 
 
 def par_merge_heads():
-    path = _pgit("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
+    # MERGE_HEAD is per-worktree state (never in the common dir), so the
+    # resolved git dir names it without another git invocation.
+    try:
+        gitdir = git_dir_for()
+    except (OSError, RuntimeError) as exc:
+        raise ParallelError(str(exc) or "cannot resolve the git dir") from exc
+    path = os.path.join(gitdir, "MERGE_HEAD")
     if not os.path.exists(path):
         return None
     with open(path) as f:
@@ -14327,8 +14634,8 @@ def par_merge_heads():
 
 def par_staged_basis():
     """(parents, tree) of the staged candidate: HEAD, plus MERGE_HEAD when a merge is paused."""
-    head = _pgit("rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
-    parents = [head.stdout.strip()] if head.returncode == 0 else []
+    head = head_commit(repo_root())
+    parents = [head] if head else []
     other = par_merge_heads()
     if other:
         if len(other) != 1:
@@ -14840,11 +15147,9 @@ def par_dispositions(parents, tree):
     if len(parents) != 2:
         return []
     for p in parents:
-        if subprocess.run(
-            ["git", "cat-file", "-e", p + "^{commit}"], capture_output=True
-        ).returncode:
+        if not _object_exists(p + "^{commit}"):
             raise ParallelIncomplete(f"parent {p[:12]} is not in this repository")
-    if _pgit("rev-parse", "--is-shallow-repository") != "false":
+    if par_is_shallow() != "false":
         raise ParallelIncomplete(
             "this is a shallow clone, so the merge base cannot be trusted (git fetch --unshallow)"
         )
@@ -15172,19 +15477,24 @@ def par_assessment_line(q, parents, tree, detail):
 
 
 def par_board_path():
-    p = (
-        os.environ.get("LSPEC_BOARD")
-        or _pgit("config", "lspec.board", check=False).stdout.strip()
-    )
+    p = os.environ.get("LSPEC_BOARD") or config_get("lspec.board")
     if p:
         return os.path.abspath(p)
-    return os.path.join(
-        os.path.abspath(_pgit("rev-parse", "--git-common-dir")), "lspec", "board.html"
-    )
+    return os.path.join(_par_common_dir(), "lspec", "board.html")
 
 
 def _par_remotes():
-    return _pgit("remote").split()
+    """Configured remote names, memoized while the config snapshot is current.
+    A remote list is local config, not a network observation."""
+    snap = _config_snapshot()
+    if snap is None:
+        return _pgit("remote").split()
+    key = (os.getcwd(), snap["env"], snap["gen"])
+    names = _REMOTES.get(key)
+    if names is None:
+        names = _pgit("remote").split()
+        _REMOTES[key] = names
+    return list(names)
 
 
 def par_check_solo():
@@ -15218,37 +15528,52 @@ def par_claim_remote():
     """The announcement publisher and preferred enrolled publisher for repairs."""
     if par_solo_request():
         return None
-    configured = (
-        os.environ.get("LSPEC_CLAIM_REMOTE")
-        or _pgit("config", "lspec.claimremote", check=False).stdout.strip()
-    )
+    configured = os.environ.get("LSPEC_CLAIM_REMOTE") or config_get("lspec.claimremote")
     if configured:
         return None if configured == "none" else configured
     return par_push_remote()
 
 
 def par_push_remote():
-    """The Git push destination for this branch, independent of the claim transport."""
-    remotes = _par_remotes()
+    """The Git push destination for this branch, independent of the claim
+    transport. It is local config plus the branch's symbolic upstream, so it is
+    reused while the config snapshot and branch are unchanged; no network read
+    enters this decision."""
+    snap = _config_snapshot()
     branch = _par_branch()
-    for key in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
-        configured = _pgit("config", "--get", key, check=False).stdout.strip()
+    key = (os.getcwd(), snap["env"], snap["gen"], branch) if snap is not None else None
+    if key is not None and key in _PUSH_REMOTES:
+        return _PUSH_REMOTES[key]
+    remotes = _par_remotes()
+    for name in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
+        configured = config_get(name)
         if configured:
-            return configured
-    for spec in ("@{push}", "@{u}"):
-        up = _pgit(
-            "rev-parse", "--abbrev-ref", "--symbolic-full-name", spec, check=False
+            value = configured
+            break
+    else:
+        value = None
+    if value is None:
+        for spec in ("@{push}", "@{u}"):
+            up = _pgit(
+                "rev-parse", "--abbrev-ref", "--symbolic-full-name", spec, check=False
+            )
+            name = (
+                up.stdout.strip().split("/", 1)[0]
+                if up.returncode == 0 and "/" in up.stdout
+                else ""
+            )
+            if name in remotes:
+                value = name
+                break
+    if value is None:
+        value = (
+            "origin"
+            if "origin" in remotes
+            else (remotes[0] if len(remotes) == 1 else None)
         )
-        name = (
-            up.stdout.strip().split("/", 1)[0]
-            if up.returncode == 0 and "/" in up.stdout
-            else ""
-        )
-        if name in remotes:
-            return name
-    return (
-        "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
-    )
+    if key is not None:
+        _PUSH_REMOTES[key] = value
+    return value
 
 
 def par_claim_sources():
@@ -15260,12 +15585,11 @@ def par_claim_sources():
     if write is None and (
         par_solo_request()
         or os.environ.get("LSPEC_CLAIM_REMOTE") == "none"
-        or _pgit("config", "lspec.claimremote", check=False).stdout.strip() == "none"
+        or config_get("lspec.claimremote") == "none"
     ):
         return []
-    configured = (
-        os.environ.get("LSPEC_CLAIM_REMOTES")
-        or _pgit("config", "lspec.claimremotes", check=False).stdout.strip()
+    configured = os.environ.get("LSPEC_CLAIM_REMOTES") or config_get(
+        "lspec.claimremotes"
     )
     rest = configured.split() if configured else _par_remotes()
     return list(dict.fromkeys(([write] if write else []) + rest))
@@ -15319,9 +15643,7 @@ def par_repair_network(sources):
     if not sources:
         return [], [], []
     remotes = _par_remotes()
-    configured = _pgit(
-        "config", "--get", "lspec.projectremote", check=False
-    ).stdout.strip()
+    configured = config_get("lspec.projectremote")
     project = configured or next(
         (r for r in ("upstream", "origin") if r in remotes),
         remotes[0] if len(remotes) == 1 else None,
@@ -15824,11 +16146,11 @@ def par_prior_questions(sc, parents):
 
 def par_pending(col):
     """Outstanding obligations on the current commit or the parents of a paused merge."""
-    head = _pgit("rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
-    if head.returncode:
+    head = head_commit(repo_root())
+    if not head:
         return []
     try:
-        parents = [head.stdout.strip(), *(par_merge_heads() or [])]
+        parents = [head, *(par_merge_heads() or [])]
         if not par_active(parents):
             return []
         return par_prior_questions(MergeScanner(col.main), parents)
@@ -16389,8 +16711,23 @@ def par_report(col, view=None, rules=None, handoff=False):
 
 
 def _par_branch():
+    """The current branch name, memoized under HEAD's fingerprint: a checkout
+    or detached-HEAD move changes that fingerprint. A failed read is not cached."""
+    root = repo_root()
+    fp = None
+    if root is not None:
+        try:
+            fp = _head_fingerprint(git_dir_for(root))
+        except (OSError, RuntimeError):
+            fp = None
+    key = (root if root is not None else os.getcwd(), _repo_env_tag(), fp)
+    if fp is not None and key in _BRANCHES:
+        return _BRANCHES[key]
     b = _pgit("rev-parse", "--abbrev-ref", "HEAD", check=False)
-    return b.stdout.strip() if b.returncode == 0 else "(unborn)"
+    value = b.stdout.strip() if b.returncode == 0 else "(unborn)"
+    if fp is not None and b.returncode == 0:
+        _BRANCHES[key] = value
+    return value
 
 
 def _par_basis():
@@ -16821,7 +17158,7 @@ def par_default_target():
 
 def par_land_target(remote=None, task=None):
     """Use the submitted target, then the project's configured or default target."""
-    configured = _pgit("config", "lspec.target", check=False).stdout.strip()
+    configured = config_get("lspec.target")
     return (task or {}).get("target") or configured or par_default_target()
 
 
@@ -18797,7 +19134,7 @@ def cmd_verify_integration(args):
     """Validate the exact combination a host or maintainer proposes to land."""
     main = args.main or default_main() or "live-spec.html"
     try:
-        if _pgit("rev-parse", "--is-shallow-repository") == "true":
+        if par_is_shallow() == "true":
             raise ParallelError("integration verification requires a complete history")
         before = par_fetch_target(args.target)
         sha, candidate = [
@@ -18858,7 +19195,7 @@ def cmd_verify(args):
     """lspec verify REV [--since BASE]: check every commit in BASE..REV (all of
     REV's history without --since) as a landing, from the commits alone."""
     main = args.main or default_main() or "live-spec.html"
-    if _pgit("rev-parse", "--is-shallow-repository") == "true":
+    if par_is_shallow() == "true":
         print("INCOMPLETE: verification requires a complete history")
         return 3
     rng = [args.rev] if not args.since else [args.rev, "--not", args.since]
@@ -18894,10 +19231,8 @@ def par_pre_receive(stdin):
     protected ref, check the new commits in a temporary checkout with this
     checker; refuse deletions and non-fast-forward updates. Claim refs pass."""
     zero = "0" * 40
-    protect = _pgit("config", "lspec.protect", check=False).stdout.split() or [
-        "refs/heads/main"
-    ]
-    main = _pgit("config", "lspec.main", check=False).stdout.strip() or "live-spec.html"
+    protect = config_get("lspec.protect").split() or ["refs/heads/main"]
+    main = config_get("lspec.main") or "live-spec.html"
     rc = 0
     for line in stdin.splitlines():
         if not line.strip():

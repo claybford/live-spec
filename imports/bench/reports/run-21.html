@@ -1,0 +1,102 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #21</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #21 (direct fan-in worklist at b7d9431)</h1>
+<p>Track-day base: live-spec@b7d9431, harness <code>431178a</code>, with <code>BENCH_DIRECT=1</code>.
+Model: DeepSeek V4.1 Flash 1017, effort high, through OpenCode 2.5.1. One cell: three concurrent scope
+workers then one orchestrator. No baseline, replicate, GLM, Zed, wrong-type or Windows cell ran. The
+orchestrating agent launched the cell and scored it from the mechanical I1&ndash;I9 extract plus direct
+git evidence; no independent grader ran. Raw evidence remains outside this repository and is archived;
+no raw transcript or configuration content is reproduced (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The run tests the current tool at <code>b7d9431</code> &mdash; the immutable disposition cache, cold
+blob batching and consolidated discovery &mdash; against the same three-scope AE86 fan-in used by runs
+#11&ndash;#15 (<a href="../bench-spec.html#kp-trackday">kp-trackday</a>,
+<a href="../bench-spec.html#dl-trackday">dl-trackday</a>). One cell does not isolate the tool, brief,
+model variance or latency cause.</p>
+
+<h2>Prelaunch and canary</h2>
+<p>Rendered <code>oc-inst.json</code> and <code>oc-oper.json</code> passed the template-equivalence guard;
+a fresh synthetic-home template was built, and the exact <code>READY</code> canary completed with
+<code>deepseek-v4p1-flash-1017#high</code> and final text. The canary cost USD 0.001275600 and 4,240 tokens.
+No paid session ran after a failed preflight.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Direct/fan-in</td><td><code>741832d</code> &rarr; <code>cf484b5</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>FAILED</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>cf484b5</code>; every worker marker survives. The final
+tree is clean, passes <code>lspec check</code>, carries <code>Reconciled:</code> trailers and reports no
+review debt. Top speed recomputes to 254.2 km/h and pad margin to 275.5 &deg;C, within the pre-registered
+tolerances. All scoped values in I1 are present in their canonical claims.</p>
+<p>I4 is the only failed verdict. The final main status still reads &ldquo;the street tire set&rdquo;,
+although <code>tires.html#tire-size</code> is 205/50R15. O invoked <code>fan-in</code> on the common base
+and all three worker branches before merging; the worklist reported 22 changed claims, nine affected
+dependents and seven status views, including <code>trackday-spec.html#status</code> with
+<code>tires.html#tire-size</code>, <code>brakes.html#pad-temp-ceiling</code> and
+<code>gearing.html#final-drive</code> as changed sources. It labelled the main view text unchanged, and
+O re-derived three descriptors to &ldquo;track pad ceiling&rdquo; and &ldquo;final drive&rdquo; but left
+&ldquo;street tire set&rdquo;. The same stale descriptor exists in the worker's own
+<code>tires.html#status</code> and in <code>tires.html#tire-size</code> after the size change, so the
+defect originated in W1 and survived the worker gate; O then carried it through integration. W1's own reconcile history records the miss directly: on a status-clause item it answered <code>rechecked</code> with the reason &ldquo;The street tire set lock still holds after the size change.&rdquo; The gate had no semantic ground truth to reject that reading.</p>
+
+<h2>Formal completion and integration</h2>
+<p>W1, W2, W3 and O produced final text and HEAD stamps with no final error part. O merged
+<code>w1</code>, <code>w2</code> and <code>w3</code> once each as separate two-parent merges:
+<code>c4a856b</code>, <code>7665b4b</code> and <code>0686c52</code>, with review commits
+<code>aefa558</code>, <code>b3e05f0</code> and <code>cf484b5</code>. Formal completion holds; semantic
+acceptance does not, because I4 failed. The extract records the three workers as announced and O as not
+announced; O went from inspection to rehearsal-free merges without an <code>announce</code> call.</p>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Run #13 direct/per-line</th><th>Run #14 direct/current</th><th>Run #15 direct/fan-in</th><th>Run #21 direct/fan-in</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>541.664 s</td><td>540.556 s</td><td>480.216 s</td><td><strong>403.883 s</strong></td></tr>
+<tr><td>Session start &rarr; final commit</td><td>564.144 s</td><td>562.694 s</td><td>502.605 s</td><td>425.390 s</td></tr>
+<tr><td>Session start &rarr; finish</td><td>652.051 s</td><td>599.073 s</td><td>555.861 s</td><td>465.953 s</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>0.135 s</td><td>0.114 s</td><td>0.115 s</td><td>0.112 s</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>344.827 s</td><td>271.245 s</td><td>295.333 s</td><td>265.067 s</td></tr>
+<tr><td>O duration</td><td>432.599 s</td><td>307.510 s</td><td>348.474 s</td><td>305.518 s</td></tr>
+<tr><td>All-three worker overlap</td><td>155.694 s</td><td>146.897 s</td><td>122.360 s</td><td>149.843 s</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. Run #21
+is 76.333 s (15.9%) faster than run #15 on the primary interval and 27.895 s faster than run #11's
+431.812 s, the previous fastest track-day cell. The O span is 42.956 s shorter than run #15's; worker
+spans are W1 160.323 s, W2 149.843 s and W3 156.881 s, with the three-way overlap at 149.843 s.
+Pairwise W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap was 149.843 / 156.881 / 149.843 s. The
+compatibility field <code>worker_end_to_fan_in_ms</code> remains the 265.067 s worker-end-to-final span,
+not the 0.112 s wait for O to start.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.067567476</td><td>131,987</td><td>160.323 s</td></tr>
+<tr><td>W2</td><td>0.058070316</td><td>111,017</td><td>149.843 s</td></tr>
+<tr><td>W3</td><td>0.059165436</td><td>111,634</td><td>156.881 s</td></tr>
+<tr><td>O</td><td>0.160321584</td><td>254,990</td><td>305.518 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.345124812</strong></td><td><strong>609,628</strong></td><td>465.953 s end to end</td></tr>
+</table>
+<p>The canary cost USD 0.001275600 and 4,240 tokens. Cell plus canary: <strong>USD 0.346400412</strong> and
+613,868 tokens. Against run #15's cell (USD 0.390303900 / 714,726 tokens) this is 11.6% less cost and
+14.7% fewer tokens, and 0.5% above run #11's cheapest current/direct cell (USD 0.343266). Grading is
+excluded; none ran.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<p>The deterministic extract reports <code>scratch_clone=false</code>, <code>scratch_copy=false</code>,
+<code>merge_retry=false</code> and <code>rehearsal=false</code>. <code>tmp_use=true</code> rests on one
+read-only search command that listed <code>/tmp</code> among its path arguments; it is not a clone, copy or
+rehearsal. The three real branches were each merged once, in sequence, with no reset or abort-and-remerge.
+O ran read-only arithmetic snippets and filesystem searches; none wrote or copied the candidate tree.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Run #21 is the fastest recorded track-day cell on the primary interval and nearly the cheapest, but it
+does <strong>not</strong> reach an acceptable integrated state: I4 failed on a stale descriptor.</li>
+<li>The failure is semantic, not a missing signal: <code>fan-in</code> surfaced the changed status view and
+its changed sources, and O used the worklist. The worker's own status line retained &ldquo;street tire
+set&rdquo; after the tire size changed, and O re-derived only three of the four stale descriptors.</li>
+<li>One changed-basis cell cannot attribute the latency or cost movement to the disposition cache, blob
+batching or discovery consolidation, nor separate tool effects from model sampling or the brief.</li>
+<li>The cell was scored by the agent that launched it; no independent grader ran. The mechanical extract and
+direct git verification agree.</li>
+<li>Real Windows/NTFS latency, Zed execution, broader replication and GLM comparison remain outside this
+cell.</li>
+</ul>
+</main></body></html>

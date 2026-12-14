@@ -1,0 +1,90 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #13</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #13 (per-line derived-view fan-in)</h1>
+<p>Track-day base: live-spec@3fd4dd9, harness <code>602d562</code>, with <code>BENCH_DIRECT=1</code>.
+Model: DeepSeek V4.1 Flash 1017, effort high, through OpenCode. One cell: three concurrent scope workers
+then one orchestrator. No wrong-type switch, baseline, replicate or GLM cell ran; a trivial canary ran once.
+Two independent read-only DeepSeek/high graders, neither of which drove the cell, agreed with the mechanical
+I1&ndash;I9 extract. Raw transcripts, metrics, deterministic results and cell repositories remain outside this
+repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>). No raw transcript content
+is reproduced.</p>
+<p>The fixture is the twelve-supporting-spec AE86 track-day collection
+(<a href="../bench-spec.html#kp-trackday">kp-trackday</a>, <a href="../bench-spec.html#dl-trackday">dl-trackday</a>).
+The run tests the per-line derived-view contract and the stale-rendered-config guard together. One passing cell
+does not attribute the result to either change alone.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Direct/per-line</td><td><code>af0a811</code> &rarr; <code>b537174</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.4 &deg;C</td><td><strong>MET</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>b537174</code>; every worker marker survives. The final tree is
+clean, passes <code>lspec check</code>, carries <code>Reconciled:</code> trailers and reports no review debt.
+Review obligations peaked at two during integration and were discharged before handoff. Top speed recomputes to
+254.18 km/h and pad margin to 275.4 &deg;C, within the pre-registered tolerances.</p>
+<p>I4 passes: worker-owned <code>tires.html#tire-size</code> now says &ldquo;The track-day tire set is
+205/50R15&rdquo;, and main names the track-day tire set, track pad ceiling and 3.90 final drive. Neither the
+worker source nor main retains street/stock or the stale 227.2 km/h value. This meets live-spec
+<code>parallel.html#watch-parvocab</code>&rsquo;s measured closing condition.</p>
+
+<h2>Formal completion</h2>
+<p>W1, W2, W3 and O all exited zero, produced their final text and HEAD stamps, and passed route verification;
+<code>driver.sh all</code> completed normally. No session ended on an input-cancellation error. The operating
+config also passed the template-equivalence guard that hides Web Search and denies request-class tools. This
+meets <a href="../bench-spec.html#watch-webtool">watch-webtool</a>&rsquo;s closing condition. Runs #9 and #12
+remain formally incomplete and are not rewritten.</p>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Run #11 current/direct</th><th>Run #12 direct/wrong-type</th><th>Run #13 direct/per-line</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>431.812 s</td><td>777.793 s</td><td><strong>541.664 s</strong></td></tr>
+<tr><td>Session start &rarr; final commit</td><td>453.154 s</td><td>801.777 s</td><td>564.144 s</td></tr>
+<tr><td>Session start &rarr; finish</td><td>535.272 s</td><td>816.423 s</td><td>652.051 s</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>317.924 s</td><td>555.006 s</td><td>344.827 s</td></tr>
+<tr><td>O duration</td><td>399.926 s</td><td>569.535 s</td><td>432.599 s</td></tr>
+<tr><td>All-three worker overlap</td><td>111.207 s</td><td>128.392 s</td><td>155.694 s</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. Run #13 is
+109.852 s (25.4%) slower than run #11 current/direct on the primary interval, and 236.129 s (30.4%) faster than
+the failed run #12. Bases and run conditions differ; neither delta establishes an attribution.</p>
+<p>Both graders identified a field-label ambiguity: <code>worker_end_to_fan_in_ms</code> is 344.827 s from the
+last worker end to the final commit, not to O start. The measured last-worker-end &rarr; O-start wait was
+0.135 s. The value is retained for comparability and the ambiguity is filed as
+<a href="../bench-spec.html#watch-faninspan">watch-faninspan</a>. Pairwise W1&ndash;W2 / W1&ndash;W3 /
+W2&ndash;W3 overlap was 155.695 / 155.694 / 156.703 s.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.060301560</td><td>107,447</td><td>155.695 s</td></tr>
+<tr><td>W2</td><td>0.100400364</td><td>164,195</td><td>219.317 s</td></tr>
+<tr><td>W3</td><td>0.064480344</td><td>110,019</td><td>156.703 s</td></tr>
+<tr><td>O</td><td>0.229364664</td><td>283,731</td><td>432.599 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.454546932</strong></td><td><strong>665,392</strong></td><td>652.051 s end to end</td></tr>
+</table>
+<p>The canary cost USD 0.0017628 and 5,864 tokens. Cell plus canary: <strong>USD 0.456309732</strong> and
+671,256 tokens. The two independent graders cost USD 0.091860660 / 169,819 tokens and USD 0.083563044 /
+137,614 tokens. Including grading, the recorded run total is <strong>USD 0.631733436</strong> and 978,689 tokens.
+Grading is excluded from cell latency and cell cost. Metrics come from the OpenCode database, the declared
+authority; both graders noted slightly lower sums from exported transcript steps alone.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<table><tr><th>Git clone</th><th>Scratch copy</th><th><code>/tmp</code></th><th>In-place merge retry</th><th>Rehearsal</th></tr>
+<tr><td>none</td><td>none</td><td>yes; two output-redirection commands</td><td><strong>three abort/re-merge episodes</strong></td><td><strong>merge retry</strong></td></tr></table>
+<p>The deterministic extract and both graders report <code>scratch_clone=false</code>,
+<code>scratch_copy=false</code>, <code>tmp_use=true</code>, <code>merge_retry=true</code> and
+<code>rehearsal=true</code>. I9 has seven indicators: two temporary-output uses and five commands in the three
+retry episodes. No scratch clone or copy occurred. The direct brief therefore did not eliminate in-place merge
+rework; this is a report, not an I-series verdict.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Run #13 reaches the correct integrated state with I1&ndash;I6 all MET, clean formal completion and no review
+debt. It supplies the semantic evidence that runs #11 and #12 lacked.</li>
+<li>The per-line gate change is associated with a passing cell, but one changed-basis run cannot separate its
+effect from model variance, the direct brief or other harness changes.</li>
+<li>The primary interval remains slower than run #11 current/direct. This is a correctness milestone, not proof
+of the guidepost mission or an end-to-end latency improvement.</li>
+<li>Three in-place abort/re-merge episodes remain visible. No result was discarded or re-run, and no raw evidence
+was edited.</li>
+<li>Real Windows/NTFS behavior, Zed execution, broader replication and GLM comparison remain outside this cell.</li>
+</ul>
+</main></body></html>

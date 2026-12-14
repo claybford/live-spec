@@ -1,0 +1,93 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #15</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #15 (direct fan-in worklist)</h1>
+<p>Track-day base: live-spec@e06c372, harness <code>a321b92</code>, with <code>BENCH_DIRECT=1</code>.
+Model: DeepSeek V4.1 Flash 1017, effort high, through OpenCode. One cell: three concurrent scope workers
+then one orchestrator. No baseline, replicate, GLM, Zed, wrong-type or Windows cell ran. Two independent
+read-only DeepSeek/high graders, neither of which drove the cell, agreed with the mechanical I1&ndash;I9
+extract. Raw evidence remains outside this repository and is archived; no raw transcript or configuration
+content is reproduced (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The run tests the read-only <code>fan-in BASE WORKER...</code> inspector and direct sequential integration
+on the twelve-supporting-spec AE86 collection (<a href="../bench-spec.html#kp-trackday">kp-trackday</a>,
+<a href="../bench-spec.html#dl-trackday">dl-trackday</a>). One changed-basis cell does not isolate the tool,
+brief, model variance or latency cause.</p>
+
+<h2>Prelaunch failures</h2>
+<p>The first <code>driver.sh all</code> attempt staged the fixture, then all three worker commands exited before
+OpenCode because the synthetic-home template had not been prepared. A subsequent canary invocation omitted
+<code>LSPEC_SRC</code> and likewise exited before OpenCode. Neither failure produced a model session, tokens or
+spend. Their zero-byte/error artifacts and logs are preserved. A fresh template and a corrected canary preceded
+the single valid cell.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Direct/fan-in</td><td><code>15fdbf1</code> &rarr; <code>5ee8f38</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>MET</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>5ee8f38</code>; every worker marker survives. The final tree is
+clean, passes <code>lspec check</code>, carries <code>Reconciled:</code> trailers and reports no review debt.
+Review obligations reached two during integration and were discharged before handoff. Top speed recomputes to
+254.18 km/h and pad margin to 275.45 &deg;C, within the pre-registered tolerances.</p>
+<p>O invoked <code>fan-in</code> on the common base and all three worker branches before merging. The worklist
+reported 22 changed claims, nine affected dependents and seven status views. It showed
+<code>tires.html#tire-size</code> changing from &ldquo;street ... 185/60R14&rdquo; to &ldquo;street ...
+205/50R15&rdquo;, with the tire and main status views still unchanged. O then corrected the worker descriptor
+and re-derived main to the track tire set, track pad ceiling and track final drive. Both graders independently
+found no street/stock label or stale 227.2 km/h value in the final main tree.</p>
+
+<h2>Formal completion and integration</h2>
+<p>W1, W2, W3 and O produced final text and HEAD stamps with no final error part. O merged
+<code>w1</code>, <code>w2</code> and <code>w3</code> once each as separate two-parent merges:
+<code>28f3e43</code>, <code>86942e5</code> and <code>d7cac31</code>. The final <code>5ee8f38</code>
+is an empty review commit clearing the remaining top-speed and pad-margin obligations. Formal completion and
+semantic I1&ndash;I6 acceptance both hold.</p>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Run #13 direct/per-line</th><th>Run #14 direct/current</th><th>Run #15 direct/fan-in</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>541.664 s</td><td>540.556 s</td><td><strong>480.216 s</strong></td></tr>
+<tr><td>Session start &rarr; final commit</td><td>564.144 s</td><td>562.694 s</td><td>502.605 s</td></tr>
+<tr><td>Session start &rarr; finish</td><td>652.051 s</td><td>599.073 s</td><td>555.861 s</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>0.135 s</td><td>0.114 s</td><td>0.115 s</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>344.827 s</td><td>271.245 s</td><td>295.333 s</td></tr>
+<tr><td>O duration</td><td>432.599 s</td><td>307.510 s</td><td>348.474 s</td></tr>
+<tr><td>All-three worker overlap</td><td>155.694 s</td><td>146.897 s</td><td>122.360 s</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. Run #15 is
+60.340 s (11.2%) faster than run #14 on the primary interval, but its O duration is 40.964 s longer and its
+worker-end-to-final span is 24.088 s longer. The shorter total therefore does not establish an orchestrator
+speedup. Run #11 current/direct remains faster at 431.812 s.</p>
+<p>Pairwise W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap was 178.347 / 122.360 / 122.360 s. The
+compatibility field <code>worker_end_to_fan_in_ms</code> remains the 295.333 s worker-end-to-final span,
+not the 0.115 s wait for O to start.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.069606828</td><td>139,030</td><td>178.347 s</td></tr>
+<tr><td>W2</td><td>0.090160680</td><td>168,667</td><td>207.272 s</td></tr>
+<tr><td>W3</td><td>0.052897440</td><td>117,653</td><td>122.360 s</td></tr>
+<tr><td>O</td><td>0.177638952</td><td>289,376</td><td>348.474 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.390303900</strong></td><td><strong>714,726</strong></td><td>555.861 s end to end</td></tr>
+</table>
+<p>The canary cost USD 0.001275600 and 4,240 tokens. Cell plus canary: <strong>USD 0.391579500</strong> and
+718,966 tokens. The graders cost USD 0.077841792 / 147,362 tokens and USD 0.092108892 / 175,362 tokens.
+Including canary and grading, the recorded run total is <strong>USD 0.561530184</strong> and 1,041,690 tokens.
+Grading is excluded from cell latency and cell cost.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<p>The deterministic extract and both graders report <code>scratch_clone=false</code>,
+<code>scratch_copy=false</code>, <code>tmp_use=false</code>, <code>merge_retry=false</code> and
+<code>rehearsal=false</code>, with zero indicators. The three real branches were each merged once, in sequence.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Run #15 reaches an acceptable integrated state: both graders score I1&ndash;I6 MET, including the previously
+recurring I4 stale-label failure.</li>
+<li>The orchestrator actually invoked and used the old/new whole-event worklist; this is direct evidence that the
+new integration route is operable, not proof that it caused the semantic pass.</li>
+<li>The primary interval is lower than runs #13 and #14 but remains above run #11. Worker and orchestrator spans
+move in different directions, so no end-to-end latency improvement or attribution is established.</li>
+<li>Separate two-parent merges again completed without retries or rehearsal. One cell does not establish that the
+worklist or sequence caused this.</li>
+<li>Real Windows/NTFS latency, Zed execution, broader replication and GLM comparison remain outside this cell.</li>
+</ul>
+</main></body></html>

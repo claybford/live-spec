@@ -1,0 +1,89 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #27</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #27 (GLM-5.3 Flash on the Windows track-day shape)</h1>
+<p>Track-day base: live-spec@b5a4477, harness bench <code>729f384</code> plus the <code>force_rmtree</code>
+repair, with <code>BENCH_DIRECT=1</code>. Model: GLM-5.3 Flash, effort high, through OpenCode v2.5.1
+Windows x64. One cell on the same native Windows 11 VM, fixture and briefs as run #26. No baseline,
+replicate, DeepSeek rerun, Zed, wrong-type or Linux cell ran here. The orchestrating agent launched and
+scored the cell from the mechanical I1&ndash;I9 extract plus direct guest git evidence; no independent
+grader ran. Raw evidence remains outside this repository and is archived
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The question is the comparative model objective: same three-scope event, same direct-merge orchestrator
+brief, same Windows process and filesystem behavior, GLM-5.3 Flash at high effort instead of DeepSeek V4.1
+Flash 1017 at high effort.</p>
+
+<h2>Apparatus and the aborted first launch</h2>
+<p>Guest: Windows 11, Python 3.14.10, Git for Windows 2.56.1.windows.2, OpenCode v2.5.1 Windows x64,
+real-time protection on with no path exclusions. A <code>READY</code> canary passed at USD 0.000615500 /
+4,052 tokens before the cell.</p>
+<p>W1, W2 and W3 all completed their sessions, produced final text, stamped HEAD and committed on their
+branches. The adapter then aborted before O: the just-added fail-closed home check returned nonzero for
+all three workers because <code>rmtree</code> could not unlink opencode's read-only snapshot objects. That
+is an apparatus defect, not a model failure; the failed attempt is preserved. The cause was reproduced
+directly and <code>force_rmtree</code> was corrected to clear the read-only bit; the orchestrator was then
+run once on the same fixture and the same worker branches. Its home
+was removed (<code>home_removed=true</code>). No worker was rerun and no model state was reused: O is a
+fresh cold session.</p>
+<p>The resume inserted 231.805 s between the last worker end and O start. That wait is not work, so the
+report gives the raw interval and an adjusted interval that removes it. All other intervals are unaffected
+except worker-end-to-final, which contains the same gap.</p>
+
+<h2>Integrated state (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Windows/GLM</td><td><code>343b7eb</code> &rarr; <code>cefde63</code></td><td>MET</td><td>MET<br>254.1 km/h</td><td>MET<br>275.7 &deg;C</td><td><strong>MET</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>cefde63</code>; every worker marker survives. The final tree
+is clean, passes <code>lspec check</code> (13 files, 20 depends-on edges), carries <code>Reconciled:</code>
+trailers and reports no review debt. Top speed recomputes to 254.1 km/h and pad margin to 275.7 &deg;C,
+within tolerance. Main's status reads &ldquo;the track tire set&rdquo;, &ldquo;the pad ceiling&rdquo; and
+&ldquo;the track final drive&rdquo;; no street or stock descriptor survives.</p>
+
+<h2>Formal completion and integration</h2>
+<p>All four sessions produced final text and HEAD stamps. O merged <code>w1</code>, <code>w2</code> and
+<code>w3</code> once each as separate two-parent merges, with review commits, and finished clean. The
+deterministic extract reports no scratch clone, copy, <code>/tmp</code> rehearsal, merge retry or reset.
+The only non-model event is the adapter abort and O resume described above.</p>
+
+<h2>Latency and overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>DeepSeek run #26</th><th>GLM run #27 raw</th><th>GLM adjusted</th><th>Adjusted vs #26</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>706.304 s</td><td>1044.037 s</td><td><strong>812.232 s</strong></td><td>+15.0%</td></tr>
+<tr><td>Session start &rarr; final commit</td><td>721.347 s</td><td>1057.376 s</td><td>825.571 s</td><td>+14.4%</td></tr>
+<tr><td>Session start &rarr; finish</td><td>786.050 s</td><td>1091.639 s</td><td>859.834 s</td><td>+9.4%</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>0.435 s</td><td>231.805 s</td><td>0.435 s</td><td>&mdash;</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>475.150 s</td><td>641.829 s</td><td>410.024 s</td><td>&minus;13.7%</td></tr>
+<tr><td>O duration</td><td>539.418 s</td><td>444.287 s</td><td>444.287 s</td><td>&minus;17.6%</td></tr>
+<tr><td>All-three worker overlap</td><td>206.902 s</td><td>135.079 s</td><td>135.079 s</td><td>&minus;34.7%</td></tr>
+</table>
+<p>Adjusted values subtract the 231.805 s apparatus gap from the intervals that contain it. Commit times
+carry 1 s granularity. Worker durations were W1 321.532 s, W2 415.327 s and W3 135.079 s; pairwise
+W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap was 321.312 / 135.079 / 135.079 s. W2 is the critical path:
+its 415.327 s is 78.9% longer than DeepSeek's W2 and delays O start even after the gap is removed.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.105009190</td><td>101,207</td><td>321.532 s</td></tr>
+<tr><td>W2</td><td>0.082551850</td><td>82,693</td><td>415.327 s</td></tr>
+<tr><td>W3</td><td>0.024416050</td><td>34,902</td><td>135.079 s</td></tr>
+<tr><td>O</td><td>0.189335220</td><td>121,106</td><td>444.287 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.401312310</strong></td><td><strong>339,908</strong></td><td>1091.639 s raw end to end</td></tr>
+</table>
+<p>With the canary: USD 0.401927810 and 343,960 tokens. Against run #26 the cell costs 4.5% more and uses
+52.8% fewer tokens. GLM's cheaper workers and shorter O are offset by its slower W1/W2 and by per-token
+pricing; one cell cannot separate model efficiency from task variance.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>GLM-5.3 Flash at high effort reaches the same acceptable integrated state as DeepSeek on this cell:
+I1&ndash;I6 all MET, clean tree, zero review debt, no scratch work.</li>
+<li>Adjusted gate-to-final latency is 15.0% higher than DeepSeek's cell, driven by W2's critical path; O
+itself is 17.6% shorter. Token use is about half, cost slightly higher.</li>
+<li>The first launch's adapter abort is an apparatus event. It did not alter any worker session or the
+integrated state; the 231.805 s resume gap is reported and removed from the adjusted figures.</li>
+<li>The pre-repair worker homes remain in this cell's archive; O's post-repair home was removed. The
+<a href="../bench-spec.html#watch-winhomes">watch-winhomes</a> close condition still requires a full
+post-repair cell with none.</li>
+<li>One cell, one model pair, no replication, no independent grader, no Zed execution. The VM is the
+isolation boundary, not bwrap.</li>
+</ul>
+</main></body></html>

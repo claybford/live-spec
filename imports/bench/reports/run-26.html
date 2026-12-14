@@ -1,0 +1,94 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #26</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #26 (native Windows track-day after tool-side work)</h1>
+<p>Track-day base: live-spec@b5a4477, harness bench <code>729f384</code> (the Windows session runner
+before its home-removal repair), with <code>BENCH_DIRECT=1</code>. Model: DeepSeek V4.1 Flash 1017,
+effort high, through OpenCode v2.5.1 Windows x64. One cell on a native Windows 11 VM: three concurrent
+scope workers then one orchestrator. No baseline, replicate, GLM, Zed, wrong-type or Linux cell ran here.
+The orchestrating agent launched and scored the cell from the mechanical I1&ndash;I9 extract plus direct
+guest git evidence; no independent grader ran. Raw evidence remains outside this repository and is
+archived; no raw transcript or configuration content is reproduced
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>This is the end-to-end counterpart of runs #23&ndash;#25. Those deterministic probes measured the tool
+alone: the native Git engine removed 20.3% of subprocess wall, the hook checker cache removed 41.2% of
+hook wall, and the two together took the size-8 proxy from 98.797 s to 70.486 s (&minus;28.7%). Run #22
+was the last model-driven Windows cell, at live-spec@b7d9431 before either change. This cell asks whether
+the same tool-side work appears in the primary interval with the same briefs, fixture and OS.</p>
+
+<h2>Apparatus and canary</h2>
+<p>Guest: Windows 11, Python 3.14.10, Git for Windows 2.56.1.windows.2, OpenCode v2.5.1 Windows x64. The
+VM had real-time protection on with no path exclusions, matching run #22's stock condition. Each session
+received a fresh synthetic <code>USERPROFILE</code>; the rendered config was read into
+<code>OPENCODE_CONFIG_CONTENT</code> and its per-session file deleted before the model started. Git hooks
+were copied where symlinks were unavailable; subprocess decoding is explicitly UTF-8. The VM is the
+isolation boundary, not bwrap (<a href="../bench-spec.html#dl-windowsvm">dl-windowsvm</a>).</p>
+<p>One <code>READY</code> canary preceded the cell at USD 0.001283100 / 4,265 tokens. No paid session ran
+after a failed preflight.</p>
+
+<h2>Integrated state (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Windows/direct</td><td><code>dcd3c1e</code> &rarr; <code>f7c1ae7</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>MET</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>f7c1ae7</code>; every worker marker survives. The final tree
+is clean, passes <code>lspec check</code> (13 files, 20 depends-on edges), carries <code>Reconciled:</code>
+trailers and reports no review debt. Top speed recomputes to 254.2 km/h and pad margin to 275.5 &deg;C,
+within the pre-registered tolerances. Main's status reads &ldquo;the track tire set&rdquo;, &ldquo;the track
+pad ceiling&rdquo; and &ldquo;the 3.90 final drive&rdquo;; no street or stock descriptor survives.</p>
+<p>I4 matches run #22, which also passed on Windows. The Linux run #21 failure with the same brief remains
+the contrast: one cell per platform cannot separate sampling from platform behavior.</p>
+
+<h2>Formal completion and integration</h2>
+<p>W1, W2, W3 and O produced final text and HEAD stamps with no final error part. O merged
+<code>w1</code>, <code>w2</code> and <code>w3</code> once each as separate two-parent merges, with review
+commits before advancing to the next merge, and finished on a clean tree. The deterministic extract
+reports no scratch clone, copy, <code>/tmp</code> rehearsal, merge retry or reset.</p>
+
+<h2>Latency and overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Windows run #22<br>@b7d9431</th><th>Windows run #26<br>@b5a4477</th><th>Change</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>1031.851 s</td><td><strong>706.304 s</strong></td><td>&minus;31.6%</td></tr>
+<tr><td>Session start &rarr; final commit</td><td>1046.242 s</td><td>721.347 s</td><td>&minus;31.1%</td></tr>
+<tr><td>Session start &rarr; finish</td><td>1162.787 s</td><td>786.050 s</td><td>&minus;32.4%</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>0.466 s</td><td>0.435 s</td><td>&minus;6.7%</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>709.328 s</td><td>475.150 s</td><td>&minus;33.0%</td></tr>
+<tr><td>O duration</td><td>825.407 s</td><td>539.418 s</td><td>&minus;34.6%</td></tr>
+<tr><td>All-three worker overlap</td><td>218.025 s</td><td>206.902 s</td><td>&minus;5.1%</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit.
+Worker durations were W1 246.197 s, W2 232.196 s and W3 206.902 s; pairwise W1&ndash;W2 / W1&ndash;W3 /
+W2&ndash;W3 overlap was 232.196 / 206.902 / 206.902 s. The compatibility field
+<code>worker_end_to_fan_in_ms</code> remains the 475.150 s worker-end-to-final span, not the 0.435 s wait
+for O to start.</p>
+<p>The 28.7% deterministic tool-side reduction and the 31.6% model-driven interval reduction agree in size
+and direction. Because one cell ran per basis, this is corroboration, not a causal split: model sampling,
+gate behavior and the tool changes are not separated within the interval.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.078338412</td><td>157,786</td><td>246.197 s</td></tr>
+<tr><td>W2</td><td>0.074768100</td><td>155,965</td><td>232.196 s</td></tr>
+<tr><td>W3</td><td>0.070245900</td><td>139,137</td><td>206.902 s</td></tr>
+<tr><td>O</td><td>0.160848840</td><td>267,155</td><td>539.418 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.384201252</strong></td><td><strong>720,043</strong></td><td>786.050 s end to end</td></tr>
+</table>
+<p>With the canary: USD 0.385484352 and 724,308 tokens. Against run #22's cell (USD 0.574197948 /
+854,210 tokens) the cell costs 33.1% less and uses 15.7% fewer tokens. Grading is excluded; none ran.</p>
+
+<h2>Apparatus defect and limits</h2>
+<ul>
+<li>The pre-repair session runner left all four synthetic home directories in the evidence: opencode's
+snapshot store writes git objects read-only, and Windows <code>rmtree</code> could not unlink them while
+<code>ignore_errors=True</code> hid the refusal. Later in the same session the cause was reproduced,
+<code>force_rmtree</code> was added, and <code>tests/test_windows_session.py</code> holds the repair. This
+cell's timing and outcomes are unaffected; its archived evidence still contains the homes, so
+<a href="../bench-spec.html#watch-winhomes">watch-winhomes</a> stays open until a post-repair cell leaves
+none.</li>
+<li>The cell was scored by the agent that launched it; no independent grader ran. The mechanical extract
+and direct guest git verification agree.</li>
+<li>The VM is not bwrap: hooks are copied where symlinks are unavailable, and Windows results carry that
+apparatus limit. The guest clock offset affects file mtimes only; interval stamps are epoch milliseconds
+from the guest clock and are internally consistent.</li>
+<li>One cell, one model, one OS condition. No replication, no GLM comparison in this cell, no Zed
+execution, and no causal attribution of the latency change to any single tool commit.</li>
+</ul>
+</main></body></html>

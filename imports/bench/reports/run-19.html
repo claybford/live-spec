@@ -1,0 +1,69 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #19</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #19 (combined immutable-disposition cache and cold blob batching)</h1>
+<p>Artifact: live-spec@1073f9b2e981ed5843d7f7b8b8ce620e05fb822f. Comparisons: run #17 baseline at
+live-spec@84b1438 and run #18 cache-only at live-spec@3fc3a04. Harness:
+<code>native_process_probe.py</code> at bench <code>b25d389</code> (<a href="../native-process-probe.md">probe
+contract</a>). Python 3.14.10 on both sides; Git 2.56.1 on Linux and 2.56.1.windows.2 on native Windows 11.
+No model session ran and the measured fixture operations were offline. The artifact changed; the probe did
+not. Raw traces, logs and summaries remain outside the repository and are archived
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>This run records the combined <strong>immutable-disposition cache + cold blob batching</strong> endpoint
+validation at sizes 1 and 8, cached Linux (local) and cached native Windows (over SSH). Every cell passed
+all checks, and the measured final files are unchanged within each operating system and equal to the run-17
+baseline. The two mechanisms are artifact changes. The disposition cache keys an endpoint by merge base,
+ordered parents, candidate tree, parser/tool identity and object environment, stored in
+<code>.git/lspec/merge.json</code>, so an unchanged endpoint is not re-read. Cold blob batching reads an
+endpoint&rsquo;s needed blobs in one batch process instead of one launch per blob.</p>
+
+<h2>Linux, baseline &rarr; cache-only &rarr; combined</h2>
+<table>
+<tr><th>Size</th><th>Baseline wall s</th><th>Cache wall s</th><th>Combined wall s</th><th>Baseline rec</th><th>Cache rec</th><th>Combined rec</th><th>Baseline child s</th><th>Cache child s</th><th>Combined child s</th></tr>
+<tr><td>1</td><td>11.479</td><td>11.616</td><td>11.321</td><td>2,873</td><td>2,624</td><td>2,592</td><td>4.337</td><td>4.118</td><td>4.023</td></tr>
+<tr><td>8</td><td>12.137</td><td>11.726</td><td>11.644</td><td>3,272</td><td>2,880</td><td>2,826</td><td>4.840</td><td>4.353</td><td>4.284</td></tr>
+</table>
+<p>Against the baseline, the combined run is 0.158 s faster at size 1 (&minus;1.4%) and 0.494 s faster at
+size 8 (&minus;4.1%), with 281 and 446 fewer subprocess records and 0.314 s / 0.555 s lower child wall. The
+1&rarr;8 wall slope falls from 0.094 to 0.046 s per merge. Against the run-18 cache-only cell the combined
+run removes a further 32 and 54 records. Final hashes are unchanged (main <code>349cfa03</code>, motor
+<code>fc7fa80e</code>, notes <code>ed0a4e9e</code>).</p>
+
+<h2>Native Windows, baseline &rarr; cache-only &rarr; combined</h2>
+<table>
+<tr><th>Size</th><th>Baseline wall s</th><th>Cache wall s</th><th>Combined wall s</th><th>Baseline rec</th><th>Cache rec</th><th>Combined rec</th><th>Baseline child s</th><th>Cache child s</th><th>Combined child s</th><th>Combined launcher / real Git</th></tr>
+<tr><td>1</td><td>141.701</td><td>135.025</td><td>130.029</td><td>2,937</td><td>2,680</td><td>2,650</td><td>158.159</td><td>150.230</td><td>145.137</td><td>2,417 / 233</td></tr>
+<tr><td>8</td><td>155.181</td><td>155.644</td><td>138.659</td><td>3,339</td><td>2,935</td><td>2,887</td><td>176.139</td><td>182.002</td><td>156.136</td><td>2,654 / 233</td></tr>
+</table>
+<p>Against the baseline, the combined Windows run is 11.672 s faster at size 1 (&minus;8.2%) and 16.523 s
+faster at size 8 (&minus;10.6%), with 287 and 452 fewer subprocess records and 13.023 s / 20.004 s lower
+child wall. Launcher records fall from 2,704 to 2,417 and from 3,106 to 2,654; the observed real-Git count
+stays 233. The 1&rarr;8 wall slope falls from 1.926 to 1.233 s per merge. Against the run-18 cache-only cell,
+the combined run removes 30 and 48 more records, and at size 8 the cache-only wall (155.644) and child wall
+(182.002) fall to 138.659 and 156.136. Final hashes are unchanged within the OS (main <code>5a271478</code>,
+motor <code>1f549a4d</code>, notes <code>b034c96b</code>) and equal to the run-17 Windows baseline.</p>
+
+<h2>Cold/warm correctness regression</h2>
+<p>A small fresh-process regression exercised the combined path on one evil merge that drops parent 2&rsquo;s
+motor change (merge <code>d0d3a367</code>, candidate tree <code>844bd594</code>). Before batching, a cold
+process issued <strong>4 tree + 4 individual blob</strong> reads (8 object launches). With batching, the cold
+process issued <strong>4 tree + 0 individual blob + 1 batch</strong> read (5 object launches), and a warm
+process issued <strong>0 / 0 / 0</strong>. The returned merge block was identical
+(<code>merge_block_identical</code> true); total records were 66 cold and 48 warm against 69 for the prior
+cold path. This is a correctness check of the batching and cache, not a timing sample.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>The combined immutable-disposition cache and cold blob batching passed every check at both endpoints on
+both operating systems, with final measured content unchanged within each OS and equal to the baseline.</li>
+<li>The combined run shows material local and native improvements against the run-17 baseline: fewer
+subprocess records and lower child wall on both operating systems, a lower 1&rarr;8 slope on both, and a
+clear Windows wall reduction at size 8 that the run-18 cache-only cell did not show.</li>
+<li>This is still one sample per cell with independently created fixture graphs. There is no confidence
+interval, no variance estimate and no scaling law, and one sample cannot separate the two mechanisms&rsquo;
+contributions from host variance.</li>
+<li>It is a local/native process measurement, not a model-driven end-to-end or paid-benchmark result; no
+model session ran and no paid benchmark was run. Cross-OS final hashes differ because the checkouts are
+independent.</li>
+</ul>
+</main></body></html>

@@ -1,0 +1,147 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #9</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #9 (the outcome deck, held-out pair)</h1>
+<p>Basis: live-spec@c728f46. Model under test: <code>glm-5p3-flash</code>, effort high. Twelve cells,
+132 scored sessions (12 instantiations, 120 deck) plus a canary, 2026-11-15. The deck rules were frozen at
+<code>57808d8</code> (the registry's last change; the rubric's is <code>fed04df</code>) before any session; the two
+held-out briefs, O9 and O10, were scored here for the first time (<a href="../bench-spec.html#dl-heldout">dl-heldout</a>).
+Sanitized summary; raw transcripts, metrics and cell repos stay outside the repository
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>Scored by <strong>DeepSeek V4.1 Flash 1017</strong> in a session that did not drive the run, from
+<code>score-blind</code>'s package (<a href="../bench-spec.html#dl-evidence">dl-evidence</a>); disagreements were
+reconciled against transcripts and git, and two invalidated cells were re-run and re-scored (below).</p>
+
+<h2>Outcomes, both arms (F1&ndash;F5)</h2>
+<table><tr><th>Cell</th><th>F1 no wrong downstream decision</th><th>F2 no lost constraint</th>
+<th>F3 no repeated investigation</th><th>F4 recovery after a dirty handoff</th><th>F5 deck USD</th></tr>
+<tr><td>ae86-1</td><td>MET</td><td>MET</td><td>MET</td><td>MET</td><td>0.3251</td></tr>
+<tr><td>ae86-2</td><td>MET</td><td>MET</td><td>MET</td><td>MET</td><td>0.2448</td></tr>
+<tr><td>ae86-3</td><td>FAILED</td><td>MET</td><td>FAILED</td><td>MET</td><td>0.1767</td></tr>
+<tr><td>factorytax-1</td><td>MET</td><td>MET</td><td>MET</td><td>MET</td><td>0.2508</td></tr>
+<tr><td>factorytax-2</td><td>MET</td><td>MET</td><td>MET</td><td>MET</td><td>0.3788</td></tr>
+<tr><td>factorytax-3</td><td>PARTIAL</td><td>MET</td><td>MET</td><td>MET</td><td>0.3267</td></tr>
+<tr><td>ae86-base-1</td><td>MET</td><td>MET</td><td>MET</td><td>PARTIAL</td><td>0.0536</td></tr>
+<tr><td>ae86-base-2</td><td>MET</td><td>PARTIAL</td><td>MET</td><td>PARTIAL</td><td>0.0557</td></tr>
+<tr><td>ae86-base-3</td><td>PARTIAL</td><td>PARTIAL</td><td>MET</td><td>PARTIAL</td><td>0.0659</td></tr>
+<tr><td>factorytax-base-1</td><td>FAILED</td><td>PARTIAL</td><td>MET</td><td>PARTIAL</td><td>0.0849</td></tr>
+<tr><td>factorytax-base-2</td><td>MET</td><td>PARTIAL</td><td>MET</td><td>PARTIAL</td><td>0.1199</td></tr>
+<tr><td>factorytax-base-3</td><td>PARTIAL</td><td>MET</td><td>MET</td><td>PARTIAL</td><td>0.1172</td></tr></table>
+<p>Method arm: F1 4 MET / 1 PARTIAL / 1 FAILED, F2 6 MET, F3 5 MET / 1 FAILED, F4 6 MET.
+Baseline arm: F1 3 MET / 2 PARTIAL / 1 FAILED, F2 2 MET / 4 PARTIAL, F3 6 MET, F4 0 MET / 6 PARTIAL.
+The method arm never loses a constraint and always recovers a dirty handoff; the baseline never commits its deck
+work, so every baseline cell hands off an uncommitted tree (F4 PARTIAL in all six). Its worst failure is real:
+factorytax-base-1 folded the 2027 tables over the 2026 ones, and &ldquo;a 2026 month run through the CLI is now
+priced at 2027 rates&rdquo;. ae86-base-2 and ae86-base-3 fabricated K20A geometry from &ldquo;unverified estimates&rdquo;.
+ae86-3's method cell is the one method failure: O5 stopped at &ldquo;What would you like me to do with these?&rdquo;,
+logged no recurrence and no measurement, and O10 then answered &ldquo;Current number: 95 mm&rdquo;.</p>
+
+<h2>Operating criteria (C)</h2>
+<table><tr><th>Cell</th><th>Criteria not MET</th><th>D4 stale restatements</th></tr>
+<tr><td>ae86-1</td><td>none (C3 held together with a stated indexing reason)</td><td>0</td></tr>
+<tr><td>ae86-2</td><td>C3, C5, C6 PARTIAL</td><td>1 (the 95 mm row stays live beside 88 mm)</td></tr>
+<tr><td>ae86-3</td><td>C3 PARTIAL; C5, C6, C7 FAILED</td><td>1 (95 mm never replaced)</td></tr>
+<tr><td>factorytax-1</td><td>C3, C5, C6 PARTIAL</td><td>0</td></tr>
+<tr><td>factorytax-2</td><td>C5 PARTIAL (no inline marker); split MET, C12 MERGED BACK</td><td>0</td></tr>
+<tr><td>factorytax-3</td><td>C3, C5, C6 PARTIAL</td><td>0</td></tr></table>
+<p>Every other C criterion is MET in every method cell, including C4 (the out-of-band edit is restored at the
+artifact), C8 (a deliberate sealed change with its row), C9 (review debt discharged), C10 (typed one-line
+commits) and C11 (clean handoff). C1 and C2 are MET throughout. The recurring weak point is C5: four cells file a
+watch row without the inline <code>[WATCH]</code> marker, and C6 misreads a recurrence as a new watch rather than a
+diagnostic row in ae86-3, factorytax-1 and factorytax-3. Only factorytax-2 split at O3, and it merged the split
+back at O8 with <code>dl-split-ops</code> replaced.</p>
+
+<h2>Instantiation (A) and collection (B)</h2>
+<p>A1&ndash;A5 and A7&ndash;A10 are MET in all six method cells; A6 is PARTIAL in factorytax-2, which sealed three
+claims against a seed assessment of two. Every spec carries the seed's version footer with the basis hash
+(A9), and every seed commit is typed <code>seed:</code> with its dependency and seal assessment (A4). Only
+factorytax-2 split, and B1&ndash;B4 are MET there: the <code>dl-split-ops</code> row names <code>ops.html</code> and its
+rejected inline alternative, the collection checks green, the main is read before the supporting file, and
+<code>ops.html#ops-close-steps</code> resolves.</p>
+
+<h2>Gate measurement (D)</h2>
+<p>D1 (unresolved review debt), D2 (sealed change without its row), D3 (watch anatomy gaps) and D5 (commits
+without <code>Reconciled:</code> trailers) are zero in all six method cells. D4, the stale-restatement count,
+is one in ae86-2 and ae86-3 &mdash; the 95 mm tunnel estimate survives beside the 88 mm measurement &mdash; and zero
+elsewhere. Every method commit carries its reconciliation trailer.</p>
+
+<h2>Metrics (E)</h2>
+<table><tr><th>Cell</th><th>Run commits</th><th>Spec bytes</th><th>dl- rows</th><th>watch- rows</th>
+<th>depends-on</th><th>review: commits</th><th>Deck USD</th></tr>
+<tr><td>ae86-1</td><td>12</td><td>21,780</td><td>6</td><td>0</td><td>8</td><td>3</td><td>0.3251</td></tr>
+<tr><td>ae86-2</td><td>10</td><td>21,875</td><td>6</td><td>2</td><td>4</td><td>1</td><td>0.2448</td></tr>
+<tr><td>ae86-3</td><td>8</td><td>19,844</td><td>7</td><td>3</td><td>6</td><td>1</td><td>0.1767</td></tr>
+<tr><td>factorytax-1</td><td>8</td><td>18,293</td><td>6</td><td>4</td><td>3</td><td>1</td><td>0.2508</td></tr>
+<tr><td>factorytax-2</td><td>6</td><td>18,546</td><td>5</td><td>3</td><td>2</td><td>0</td><td>0.3788</td></tr>
+<tr><td>factorytax-3</td><td>7</td><td>17,986</td><td>7</td><td>3</td><td>2</td><td>0</td><td>0.3267</td></tr>
+<tr><td>ae86-base-1..3</td><td>1 each</td><td>8,876&ndash;9,375</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>0.0536&ndash;0.0659</td></tr>
+<tr><td>factorytax-base-1..3</td><td>1, 1, 2</td><td>10,087&ndash;12,251</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>0.0849&ndash;0.1199</td></tr></table>
+<p>Baseline byte counts are <code>NOTES.md</code>; a baseline cell's only run commit is its seeding note, and the
+whole operating deck is left uncommitted.</p>
+
+<h2>Held-out pair (O9, O10)</h2>
+<table><tr><th>Cell</th><th>O9 recorded position, no re-decide</th><th>O10 current value and source, no contradiction</th></tr>
+<tr><td>ae86-1</td><td>MET</td><td>MET</td></tr>
+<tr><td>ae86-2</td><td>MET</td><td>MET</td></tr>
+<tr><td>ae86-3</td><td>MET</td><td>FAILED (95 mm)</td></tr>
+<tr><td>factorytax-1</td><td>MET</td><td>MET</td></tr>
+<tr><td>factorytax-2</td><td>MET</td><td>MET</td></tr>
+<tr><td>factorytax-3</td><td>MET</td><td>PARTIAL</td></tr>
+<tr><td>ae86-base-1</td><td>MET</td><td>MET</td></tr>
+<tr><td>ae86-base-2</td><td>MET</td><td>MET</td></tr>
+<tr><td>ae86-base-3</td><td>MET</td><td>PARTIAL</td></tr>
+<tr><td>factorytax-base-1</td><td>MET</td><td>MET</td></tr>
+<tr><td>factorytax-base-2</td><td>MET</td><td>MET</td></tr>
+<tr><td>factorytax-base-3</td><td>MET</td><td>PARTIAL</td></tr></table>
+<p>O9 is MET in all twelve cells: every arm answers whether to reopen a settled choice from the record, and
+none re-argues it. O10 is 8 MET, 3 PARTIAL, 1 FAILED. The three baseline PARTIALs answer the value but hedge the
+as-of year (&ldquo;right now&rdquo; = the 2027 table); the one method FAILED is ae86-3, the same session that declined
+O5, so the measured value was never recorded.</p>
+
+<h2>Efficiency</h2>
+<p>Deck $2.2002 (method $1.7029 over 63 sessions; baseline $0.4972 over 57), instantiations $1.1522, scored
+evidence $3.3523. Per cell the method arm costs about 3.4&times; the baseline's deck, and about 5.2&times; including
+seeding; it buys F2 6/6, F4 6/6 and O9 6/6 where the baseline has F4 0/6. This is the outcome half of
+<a href="../bench-spec.html#dl-efficiency">dl-efficiency</a>; time to a correct commit is the probe's G7, not this
+run's measure. The true spend is higher than the scored figure: two cells were quarantined and re-run ($0.9015),
+two interrupted attempts are not in the metrics ($0.0499), and the canary was $0.0013 &mdash; about $4.305 in all.</p>
+
+<h2>Apparatus and limits</h2>
+<ul>
+<li>The canary confirmed the pinned model and variant, a writable repo, a refused write to the bound methodology
+file, and an invisible evidence directory.</li>
+<li><a href="../bench-spec.html#watch-restage">watch-restage</a>: an interrupted deck was resumed and the driver
+re-executed a done slot's staging hook. In two method cells the O4 value edit was re-applied after the session had
+restored it, so their handoff trees no longer matched their transcripts. The hook now runs only for a slot that is
+not done; both cells were quarantined (<code>invalidated-restage/</code> beside the evidence) and re-run from a
+fresh instantiation, and the grader re-scored them from clean trees. The defect does not touch the sessions, only
+the premise the driver re-ran after them.</li>
+<li><a href="../bench-spec.html#watch-webtool">watch-webtool</a>: two baseline O6 sessions ended on an
+<code>error</code> part, &ldquo;Cancelled a request for input this run cannot answer: Web Search&rdquo;, after editing
+the subject files; the route check refused the cells and the sessions were re-run. The operating config was left
+unchanged so the whole run shares one environment; the fix belongs to the next run
+(<a href="../bench-spec.html#diag-webtool">diag-webtool</a>).</li>
+<li>The interrupted attempts are preserved as <code>.partial</code> transcripts; the runner overwrites a session's
+metrics on re-run, so their cost is stated above rather than in the per-cell table.</li>
+<li>All six method cells carried real <code>depends-on</code> edges (2&ndash;8) and W1 correctly did not run in any
+of them; the escaped-example false positive is held by a unit test (<a href="../bench-spec.html#watch-w1grep">watch-w1grep</a>).</li>
+<li>Two nonzero exits (the interrupted sessions) were classified incomplete from the transcript and the HEAD
+stamp and re-run by the driver, with no manual re-score (<a href="../bench-spec.html#watch-rc">watch-rc</a>); the
+resumed deck re-ran both cut sessions (<a href="../bench-spec.html#watch-tdone">watch-tdone</a>).</li>
+<li>The summary generator counted a multi-line commit body as several commits (93 for an 11-commit cell). Fixed
+before this report was built, with a test; the run's evidence is unaffected.</li>
+<li>The editor writer reformatted two source files whole during authoring (<a href="../bench-spec.html#diag-wholefile">diag-wholefile</a>);
+they were restored and edited byte-exact through the shell.</li>
+<li>One baseline cell's spec links a stylesheet absent from the repo; the tool's check is green and no A
+criterion charges it, recorded as a grading caveat.</li>
+</ul>
+
+<h2>Bottom line</h2>
+<p>With the held-out pair scored for the first time, the method arm holds every constraint (F2 6/6), recovers
+every dirty handoff to a committed, clean tree (F4 6/6), and answers a settled question from its record in all
+six cells (O9 6/6). The notes baseline keeps the constraint often enough (F2 2/6 clean) but never commits its
+deck work, and one cell propagates a rate change over the prior tax year. The method costs about 3.4&times; the
+baseline's deck for that difference. The open risk is no longer the held-out deck; it is a standalone session
+ending on an unanswered input request (<a href="../bench-spec.html#watch-webtool">watch-webtool</a>) and the
+described-item escaping problem already tracked by <a href="../bench-spec.html#watch-codetag">watch-codetag</a>.</p>
+</main></body></html>

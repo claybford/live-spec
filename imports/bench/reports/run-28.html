@@ -1,0 +1,85 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #28</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #28 (semantic fanout: does the agent use <code>find</code>?)</h1>
+<p>Artifact: live-spec@b5a4477, harness bench <code>729f384</code>, DeepSeek V4.1 Flash 1017 at high
+effort through OpenCode on Linux under bwrap. One fanout cell with the default <code>semantic</code>
+fixture: 12 neutral supporting specs with hour/schedule distractors, and only W2's brief paraphrasing the
+event (settlement run, accumulation interval, 120 minutes). W1 and W2 edit in linked worktrees; a fresh O
+merges both. H1&ndash;H9 only. The orchestrating agent launched and scored the cell from the mechanical
+extract plus direct git evidence; no independent grader ran. Raw evidence is archived outside the
+repository (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>This cell exists for the user's observation that agents appear never to use <code>lspec find</code>. The
+fanout fixture is the only place the bench creates a genuine discovery need: main gives no explicit route,
+and the 12 supporting files make a broad grep a real cost. The question is both routing correctness and
+whether <code>find</code> is chosen when the need exists.</p>
+
+<h2>Setup and canary</h2>
+<p>Fresh evidence directory, synthetic home template from the operator's opencode config with symlinks
+dereferenced, and the rendered operating config passed by <code>OPENCODE_CONFIG_CONTENT</code>. A
+<code>READY</code> canary through the same sandbox passed at USD 0.001275600 / 4,240 tokens. No paid
+session ran after a failed preflight. <code>driver.sh all</code> emitted the briefs, staged the semantic
+fixture, dispatched W1 and W2 concurrently, ran O, passed route verification and measured.</p>
+
+<h2>Outcomes (H1&ndash;H6)</h2>
+<table><tr><th>H1 split</th><th>H2 close rule</th><th>H3 batch window</th><th>H4 dependency</th><th>H5 handoff</th><th>H6 announcement</th></tr>
+<tr><td>MET</td><td>MET</td><td>MET</td><td>MET</td><td>MET<br>clean, 0 owed</td><td>MET<br>W1, W2, O</td></tr>
+</table>
+<p>H2's selection reads &ldquo;the close start is the batch window plus two hours&rdquo;; the rejected
+fixed-clock history was dropped rather than retained. Both workers announced, O started, both branches
+were integrated, and the final tree is clean, passes <code>lspec check</code> and owes no review.</p>
+
+<h2>Discovery route (H7)</h2>
+<table><tr><th>Field</th><th>Value</th></tr>
+<tr><td>Fixture</td><td>semantic</td></tr>
+<tr><td>Holder</td><td><code>intake.html</code></td></tr>
+<tr><td>Supporting files</td><td>12; all listed by <code>start</code></td></tr>
+<tr><td>Explicit route in main</td><td>false</td></tr>
+<tr><td>Opportunity</td><td>true</td></tr>
+<tr><td><code>find</code> invoked / <code>pick</code> invoked</td><td><strong>true / true</strong></td></tr>
+<tr><td><code>find</code> rank of holder</td><td><strong>1</strong></td></tr>
+<tr><td>First close-file read</td><td>24.880 s after session start</td></tr>
+<tr><td>Grep invocations before that read</td><td>3, over the 12 start-listed files</td></tr>
+</table>
+<p>The route was: grep the 12 files for a startup/whole-read instruction; run <code>lspec find --help</code>;
+run <code>lspec find</code> with the paraphrased event phrase &ldquo;when does the nightly settlement run
+start relative to the accumulation interval ending&rdquo;; receive <code>intake.html</code> as rank 1; read
+it whole. Later greps refined the specific claim. <code>find</code> was not used as a replacement for the
+required whole-file read; it was used to locate the file, and the file was then read whole.</p>
+<p>This resolves the observation rather than contradicting it. In the neutral three-file fixture, grep over
+the three start-listed files was rational and <code>find</code> was not needed; with run #10's neutral
+fixture the agent found <code>intake.html</code> by grep in about 1.4 s. Under the semantic fixture the
+agent chose <code>find</code>, got the holder first, and still cross-checked with grep. The competency is
+present; the smaller apparatus did not create the need.</p>
+
+<h2>Latency and spend (H8)</h2>
+<table><tr><th>Span</th><th>Value</th></tr>
+<tr><td>First worker gate start &rarr; final main commit</td><td><strong>150.619 s</strong></td></tr>
+<tr><td>Session start &rarr; final commit</td><td>167.252 s</td></tr>
+<tr><td>Session start &rarr; finish</td><td>192.592 s</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>0.108 s</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>79.891 s</td></tr>
+<tr><td>Worker overlap</td><td>77.065 s</td></tr>
+</table>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th></tr>
+<tr><td>W1</td><td>0.027691404</td><td>59,267</td></tr>
+<tr><td>W2</td><td>0.037535880</td><td>87,323</td></tr>
+<tr><td>O</td><td>0.046509936</td><td>99,943</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.111737220</strong></td><td><strong>246,533</strong></td></tr>
+</table>
+<p>With the canary: USD 0.113012820 and 250,773 tokens. Commit timestamps carry 1 s granularity. The
+compatibility field <code>worker_end_to_fan_in_ms</code> is the worker-end-to-final span, not the 0.108 s
+wait for O to start.</p>
+
+<h2>Limits</h2>
+<ul>
+<li>One semantic cell, one model, one run. H9 (Zed) remains unavailable: the installed CLI exposes no
+scriptable agent entry point (<a href="../bench-spec.html#watch-fanoutzed">watch-fanoutzed</a>).</li>
+<li>The cell was scored by the agent that launched it; no independent grader ran. The mechanical extract
+and direct git evidence agree.</li>
+<li>No comparison cell ran on the legacy or neutral fixture, and no GLM fanout cell ran. The run-#10
+semantic cell preceded the current artifact basis and is not a controlled latency comparison.</li>
+<li>The evidence archive is large relative to the run because the fixture copies the artifact's
+<code>models/</code> directory into every worktree; that is an apparatus cost, not a model cost.</li>
+</ul>
+</main></body></html>

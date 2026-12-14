@@ -1,0 +1,131 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #20</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #20 (final combined cache, batching and discovery consolidation)</h1>
+<p>Artifact: live-spec@b7d9431e749cdf2d977db2cb613b0e1f53dc2c93. Comparisons: run #17 baseline at
+live-spec@84b1438, run #18 cache-only at live-spec@3fc3a04, and run #19 combined cache and blob batching at
+live-spec@1073f9b. Harness: <code>native_process_probe.py</code> at bench <code>b25d389</code>
+(<a href="../native-process-probe.md">probe contract</a>). Python 3.14.10 on both sides; Git 2.56.1 on Linux
+and 2.56.1.windows.2 on native Windows 11. No model session ran, no network was used during the measured
+operations, and no paid benchmark cell was run. The artifact changed; the probe did not. Raw traces, logs
+and summaries remain outside the repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>This run records the final combined endpoint at sizes 1 and 8 on Linux (local) and native Windows (over
+SSH). It combines three artifact changes: the immutable per-merge disposition cache, cold blob batching,
+and per-process discovery/config consolidation. Every cell passed all checks, and the measured final files
+are unchanged within each operating system and equal to the run-17 baseline.</p>
+<p>The disposition cache keys an endpoint by merge base, ordered parents, candidate tree, parser/tool
+identity and object environment, stored in <code>.git/lspec/merge.json</code>, so an unchanged endpoint is
+not re-read. Cold blob batching reads an endpoint&rsquo;s needed blobs in one <code>cat-file --batch</code>
+pass instead of launching one process per blob. Discovery/config consolidation reuses root, git-dir, git
+path, branch, config and configured-remote answers within a process under the effective cwd, repository
+environment and the fingerprints of HEAD, its ref and packed-refs, shallow and config files; it reads
+<code>MERGE_HEAD</code> fresh, disables config memoization when include directives appear, and recomputes
+the push remote each call.</p>
+
+<h2>Linux, baseline &rarr; cache-only &rarr; combined &rarr; final</h2>
+<table>
+<tr><th>Size</th><th>#17 wall s</th><th>#18 wall s</th><th>#19 wall s</th><th>#20 wall s</th><th>#17 records</th><th>#20 records</th><th>#17 child s</th><th>#20 child s</th></tr>
+<tr><td>1</td><td>11.479</td><td>11.616</td><td>11.321</td><td>10.963</td><td>2,873</td><td>1,548</td><td>4.337</td><td>2.862</td></tr>
+<tr><td>8</td><td>12.137</td><td>11.726</td><td>11.644</td><td>11.436</td><td>3,272</td><td>1,753</td><td>4.840</td><td>3.174</td></tr>
+</table>
+<p>Against the baseline, the final Linux run is 0.516 s faster at size 1 (&minus;4.5%) and 0.702 s faster at
+size 8 (&minus;5.8%), with 1,325 and 1,519 fewer subprocess records (46.1% and 46.4%) and 1.475 s / 1.666 s
+lower child wall. Final wall is also lower than run #19 at both endpoints (11.321 and 11.644). The
+1&rarr;8 wall slope is 0.068 s per merge against 0.094 s for the baseline, but run #19 was 0.046 s; the
+slope is not monotonic because the final size-1 wall fell more than size 8. Records grow by 205 from size 1
+to size 8 (29.3 per merge) against 399 (57.0 per merge) at the baseline. Final hashes are unchanged within
+the OS and equal to the run-17 baseline (main <code>349cfa03</code>, motor <code>fc7fa80e</code>, notes
+<code>ed0a4e9e</code>).</p>
+
+<h2>Native Windows, baseline &rarr; cache-only &rarr; combined &rarr; final</h2>
+<table>
+<tr><th>Size</th><th>#17 wall s</th><th>#18 wall s</th><th>#19 wall s</th><th>#20 wall s</th><th>#17 records</th><th>#20 records</th><th>#17 child s</th><th>#20 child s</th><th>#20 launcher / observed real Git</th></tr>
+<tr><td>1</td><td>141.701</td><td>135.025</td><td>130.029</td><td>90.981</td><td>2,937</td><td>1,548</td><td>158.159</td><td>95.231</td><td>1,441 / 107</td></tr>
+<tr><td>8</td><td>155.181</td><td>155.644</td><td>138.659</td><td>96.476</td><td>3,339</td><td>1,759</td><td>176.139</td><td>104.508</td><td>1,652 / 107</td></tr>
+</table>
+<p>Against the baseline, the final Windows run is 50.719 s faster at size 1 (&minus;35.8%) and 58.706 s
+faster at size 8 (&minus;37.8%), with 1,389 and 1,580 fewer subprocess records (47.3% at both sizes) and
+62.928 s / 71.631 s lower child wall. Launcher records fall from 2,704 to 1,441 and from 3,106 to 1,652;
+the observed real-Git count is 107 at both final sizes, down from 233. Final wall is lower than run #19 at
+both endpoints (130.029 and 138.659). The 1&rarr;8 wall slope falls from 1.926 to 0.785 s per merge, and
+record growth falls from +402 to +211 (30.1 per merge against 57.4). Final hashes are unchanged within the
+OS and equal to the run-17 baseline (main <code>5a271478</code>, motor <code>1f549a4d</code>, notes
+<code>b034c96b</code>).</p>
+
+<h2>Setup, hooks and Git processes</h2>
+<p>Historical setup is reported separately and excluded from measured wall. Linux setup is essentially
+flat: 7.489 s and 54.383 s at sizes 1 and 8 against 7.546 s and 54.205 s at the baseline. Windows setup is
+lower: 48.401 s and 352.585 s against 55.730 s and 430.541 s. Hook wall covers the same 16 invocations at
+every size: 2.909 s / 2.954 s on Linux against 2.880 s / 2.942 s at the baseline, and 14.452 s / 12.176 s
+on Windows against 15.250 s / 15.197 s. Git process starts fall from 2,966 / 3,365 to 1,641 / 1,846 on
+Linux and from 3,030 / 3,432 to 1,641 / 1,852 on Windows.</p>
+<p>All Linux ladder checks pass (<code>all_sizes_passed</code>, <code>requested_sizes_run</code>,
+<code>history_sizes_match</code>, <code>final_replay_equivalent</code>, <code>subprocess_complete</code>).
+All sixteen Windows checks pass at both sizes (<code>overall_pass</code> true with no errors). Final content
+hashes are identical across sizes within each operating system; cross-OS hashes differ because the
+checkouts are independent, so this is not a byte-identical cross-OS fixture.</p>
+
+<h2>Correctness repairs in discovery/config consolidation</h2>
+<p>The discovery/config change is not only a record reduction; it repairs correctness defects found
+against the earlier discovery memo at live-spec <code>a40bed4</code>. The repair commits are
+<code>7b513bc</code> (core repair, tree <code>6483ebe</code>) and <code>b7d9431</code> (Windows home
+environment names).</p>
+<ul>
+<li><strong>Valueless config</strong> was read as the literal string <code>true</code>.
+<code>_config_snapshot</code> now stores the empty string for both a valueless record and an empty value,
+matching <code>git config --get</code>; a valueless <code>lspec.protect</code>,
+<code>lspec.claimremote</code> or <code>lspec.target</code> now behaves as absence, not as a value.</li>
+<li><strong>Push remote</strong> went stale when a remote-tracking ref appeared. The config/branch memo was
+removed so <code>par_push_remote</code> recomputes whenever any remote exists. A repository with no
+configured remote skips the <code>@{push}</code>/<code>@{u}</code> probes because no resolved name can
+match one.</li>
+<li><strong>Linked-worktree HEAD</strong> went stale. <code>_head_fingerprint</code> reads HEAD from the
+per-worktree git dir and the named ref plus packed-refs from the common dir (commondir or
+<code>GIT_COMMON_DIR</code>); per-worktree ref namespaces stay in the worktree git dir.</li>
+<li><strong>Include fallbacks</strong>: any include/includeIf directive now disables config memoization, and
+<code>config_get</code> falls back to <code>git config --get</code>, which re-reads conditional includes on
+every call. A late-created include target is no longer served from a memo.</li>
+<li><strong>Numbered environment config</strong> was absent from the discovery environment tag.
+<code>_repo_env_tag</code> now appends every <code>GIT_CONFIG_KEY_n</code>/<code>GIT_CONFIG_VALUE_n</code>
+name present, plus USERPROFILE, HOMEDRIVE and HOMEPATH, which can decide <code>~</code> when HOME is unset
+on Windows.</li>
+<li><strong>Abbreviated hex refs</strong> were cached as immutable objects although they can be moving ref
+names. That cache was removed; only a full 40-character hexadecimal object name is trusted without a
+lookup.</li>
+<li><strong>Diagnostic wording</strong>: the artifact&rsquo;s diag-gatecost row now says MERGE_HEAD is read
+fresh, names the common-dir ref fingerprint, the include fallback and push-remote recomputation.</li>
+</ul>
+<p>A focused single-size probe (history size 0) records 1,543 subprocess records before and 1,515 after,
+with identical final contents and all probe checks passing. <code>git rev-parse --abbrev-ref</code> falls
+87&rarr;29 (&minus;58), <code>--verify</code> rises 101&rarr;133 (+32, the price of resolving abbreviated
+hex every time), <code>git diff</code> 53&rarr;52, and <code>git ls-files</code> 80&rarr;79. A deterministic
+CLI regression over check, start, reconcile --next, board report and finish reports
+<code>output_equal</code> true (identical rc, stdout and stderr for every command); start, board report and
+finish each drop <code>--abbrev-ref</code> from 3 to 1. The test record: 21 DiscoveryMemo tests pass and
+fail nine ways at <code>a40bed4</code>; Parallel* plus HookIntegration 142 tests pass; the full
+<code>LSPEC_TIER=all</code> run reports 74 classes in 32 shards, OK, on tree <code>6483ebe</code>. These are
+correctness repairs; the 28-record reduction is a side effect, not the claim.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>The final combined cache, blob batching and discovery consolidation passed every check at both
+endpoints on both operating systems, with final measured content unchanged within each OS and equal to the
+run-17 baseline.</li>
+<li>Against the baseline, the final run lowers wall on both operating systems, nearly halves subprocess
+records, and lowers the 1&rarr;8 Windows wall slope from 1.926 to 0.785 s per merge. Linux wall falls at both
+endpoints, though its slope is above run #19&rsquo;s.</li>
+<li>This is one sample per cell with independently created fixture graphs. There is no confidence interval,
+no variance estimate and no scaling law, and one sample cannot separate the three mechanisms&rsquo;
+contributions from host variance.</li>
+<li>No causal split among the cache, the batching and the discovery consolidation is claimed. The
+Windows launcher/real-Git split is what the tracer observed; it does not infer a launcher&rsquo;s re-executed
+child, so the 107 real-Git records are an observed direct-start count, not a decomposition of child time.</li>
+<li>This is a local/native process measurement, not a model-driven end-to-end or paid-benchmark result. No
+model session ran, no paid benchmark was run, and measured operations used no network. Setup is excluded
+from measured wall; Windows child-wall sums overlap in wall time and exceed it; the Windows ladder is a VM
+over SSH with a different Git build and uncontrolled host services.</li>
+<li>The discovery repairs are reported as correctness, with output equality over five commands; the full
+test-suite result is the recorded repair evidence on tree <code>6483ebe</code>, not a new measurement in
+this probe.</li>
+</ul>
+</main></body></html>

@@ -1,0 +1,110 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #17</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #17 (merge-history ladder and subprocess traces)</h1>
+<p>Artifact: live-spec@84b1438. Harness: <code>native_process_probe.py</code> at bench
+<code>b25d389</code> (<a href="../native-process-probe.md">probe contract</a>). Python 3.14.10 on both
+sides; Git 2.56.1 on Linux and 2.56.1.windows.2 on native Windows 11. No model session ran. The artifact
+is live-spec <code>84b143808847931c2f282a34028d12bdf6ca7cd4</code> on both sides; it carries the opt-in
+<code>LSPEC_SUBPROCESS_TRACE</code>, which remains off by default on an ordinary live-spec run. Measured
+fixture operations were offline, with no remotes, tracking imports, index warming or network. Raw traces,
+logs, summaries and history manifests remain outside the repository and are archived
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The run is a deterministic merge-history ladder at sizes 1, 2, 4 and 8. Each size builds a fresh
+normalized fixture with the same measured worker/O replay and a different number of relevant historical
+merges on w3's branch: every historical merge is a real gated two-parent merge with a receipt, hook spans
+and a <code>history.html</code> entry. Setup is separated from measured spans. The measured replay is
+equivalent at every size: the three measured final files are byte-identical across sizes within each
+operating system. A local Linux ladder and a native Windows ladder over SSH were recorded; all checks pass
+on every size on both.</p>
+
+<h2>Ladder by size</h2>
+<table>
+<tr><th>Size</th><th>Linux setup s</th><th>Linux measured s</th><th>Linux Git</th><th>Linux hooks</th><th>Linux records</th><th>Linux subproc s</th></tr>
+<tr><td>1</td><td>7.546</td><td>11.479</td><td>2,966</td><td>16</td><td>2,873</td><td>4.337</td></tr>
+<tr><td>2</td><td>13.901</td><td>11.547</td><td>3,028</td><td>16</td><td>2,935</td><td>4.357</td></tr>
+<tr><td>4</td><td>26.573</td><td>11.841</td><td>3,137</td><td>16</td><td>3,044</td><td>4.541</td></tr>
+<tr><td>8</td><td>54.205</td><td>12.137</td><td>3,365</td><td>16</td><td>3,272</td><td>4.840</td></tr>
+</table>
+<table>
+<tr><th>Size</th><th>Win setup s</th><th>Win measured s</th><th>Win Git</th><th>Win hooks</th><th>Win records</th><th>Win child wall s</th></tr>
+<tr><td>1</td><td>55.730</td><td>141.701</td><td>3,030</td><td>16</td><td>2,937</td><td>158.159</td></tr>
+<tr><td>2</td><td>103.309</td><td>142.074</td><td>3,084</td><td>16</td><td>2,991</td><td>158.142</td></tr>
+<tr><td>4</td><td>206.242</td><td>151.007</td><td>3,300</td><td>16</td><td>3,207</td><td>168.741</td></tr>
+<tr><td>8</td><td>430.541</td><td>155.181</td><td>3,432</td><td>16</td><td>3,339</td><td>176.139</td></tr>
+</table>
+<p>Setup grows steeply with the merge count and is excluded from measured wall; it is reported
+separately as <code>history_setup_s</code>. Every size has the same 26 Git children and 16 hook
+invocations in the measured spans on both operating systems. The Windows/Linux measured-wall ratios are
+12.34&times;, 12.30&times;, 12.75&times; and 12.79&times;; setup ratios are 7.39&times;, 7.43&times;,
+7.76&times; and 7.94&times;. One run per size gives no scaling law and no confidence interval.</p>
+
+<h2>Subprocess traces</h2>
+<p>Tracing was enabled for every measured CLI and hook process. Each size produced 65 traced processes
+and 65 trace files on both operating systems, with zero malformed lines, zero partial final lines, zero
+schema mismatches and no errors; <code>subprocess_traces_complete</code> passes at every size. On Linux
+every record is a real Git binary (<code>git-binary</code>), so the record totals equal the binary counts.
+On Windows most records are the <code>Git\cmd\git.exe</code> launcher (<code>git-launcher</code>):
+2,704, 2,758, 2,974 and 3,106, while the real Git binary behind it contributes a fixed 233 records at
+every size. The tracer names the process that actually started; it does not infer the real Git a launcher
+re-executes, so the record growth is launcher-side and no direct-Git saving is claimed. GIT_TRACE2_EVENT
+is retained as complementary Git-process evidence.</p>
+<p>From size 1 to size 8, records rise by 399 on Linux (57.0 per merge) and 402 on Windows (57.43 per
+merge). Most of that growth is the tree/blob/disposition group: <code>_par_tree_files</code> 104&rarr;216
+(+16 per merge), <code>_par_blob</code> 229&rarr;313 (+12), <code>git</code> +56 on Linux and +57 on
+Windows, and <code>par_dispositions</code> 52&rarr;108 (+8). The group totals 308 Linux and 309 Windows
+records, about 44 per merge. At size 8, <code>_par_blob</code> issued 313 measured reads over 14 unique
+blob objects and <code>_par_tree_files</code> issued 216 measured reads over 31 distinct tree-ish
+arguments. The mechanism is the intended one: O's final measured merge scans w3's branch, which carries
+the additional real historical merges.</p>
+<p>The Windows child-wall sum exceeds the measured wall at every size (for example 158.159 s versus
+141.701 s at size 1, and 176.139 s versus 155.181 s at size 8) because worker spans overlap in wall time.
+It is a sum of child roundtrips, not a wall clock, and the difference must not be read as negative Python
+time.</p>
+
+<h2>Hooks and Git</h2>
+<p>Hook wall is stable across the ladder: 2.880&ndash;2.942 s on Linux and 14.883&ndash;15.250 s on
+Windows over the same 16 invocations, a Windows/Linux ratio of 5.12&ndash;5.29&times;. Git process
+starts rise with the merges, from 2,966 to 3,365 on Linux and 3,030 to 3,432 on Windows, and are
+explained by the tree/blob/disposition traffic above rather than by any new hook or logical step.</p>
+
+<h2>Defects found and repaired</h2>
+<ul>
+<li>Every raw summary at <code>84b1438</code> carried the inherited sentence &ldquo;this revision makes
+no new Windows measurement&rdquo;, although this run is a new native Windows measurement; the same fixed
+sentence also appeared in the Linux summaries. The limitation was a constant string in
+<code>summarize</code>, and the SSH wrapper appended a copy-back line without replacing it.</li>
+<li>The probe now generates the Windows limitation from the actual run: a local run states that it
+measured Linux only and makes no Windows claim; a remote run names its own artifact commit and remote
+platform and states that trace2, subprocess traces and logs were copied back.
+<code>run_windows_ssh</code> removes any inherited Windows line before appending the generated one, and a
+regression test holds a summary that names its commit and platform and contains no
+&ldquo;no new Windows measurement&rdquo; sentence (<a
+href="../bench-spec.html#watch-nativeprobe-winsummary">watch-nativeprobe-winsummary</a>).</li>
+<li>The raw summaries are preserved unchanged as evidence. The repair is in the generator, the probe
+contract and the regression test; only the wording was wrong, and the timing data in this run are
+unaffected.</li>
+</ul>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>The ladder produces valid, relevant merge history without weakening the gate. Every historical merge
+is two-parent with a real receipt and hook spans, the counted merges equal the requested size, and the
+measured replay and final measured contents are equivalent across sizes within an operating system.</li>
+<li>Subprocess tracing is complete at every size on both operating systems, and the record growth is
+concentrated in tree/blob/disposition work triggered by scanning w3's longer branch. That is a
+call-site and process-count observation, not a causal attribution or a latency model.</li>
+<li>On Windows the launcher record count grows with the merges while the observed real-Git record count
+stays fixed. Because the tracer does not observe the re-executed Git, the ladder cannot divide Windows
+child time into launcher and real-Git parts; trace2 counts Git processes but does not time them
+separately.</li>
+<li>Measured wall rises modestly on Linux (11.479 to 12.137 s) and more on Windows (141.701 to 155.181 s),
+but this is one run per size with independently created fixture graphs. The final hashes differ across the
+two operating systems (independent checkouts), so this is not a byte-identical cross-OS fixture, and the
+figures are not a scaling law, confidence interval or bare-metal Windows claim.</li>
+<li>The Windows run is a VM over SSH with NTFS, a different Git build and uncontrolled host services;
+it is one native Windows ladder, not a new plan, and no further Windows measurement beyond the archived
+evidence is claimed. Historical setup time and child-wall overlap are reported separately and are not
+added to measured wall.</li>
+</ul>
+</main></body></html>

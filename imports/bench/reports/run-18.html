@@ -1,0 +1,73 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #18</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #18 (disposition-cache endpoint validation)</h1>
+<p>Artifact: live-spec@3fc3a046a5c58375da257f77c0c105fda9724973. Baseline: run #17 at
+live-spec@84b1438. Harness: <code>native_process_probe.py</code> at bench <code>b25d389</code>
+(<a href="../native-process-probe.md">probe contract</a>). Python 3.14.10 on both sides; Git 2.56.1 on
+Linux and 2.56.1.windows.2 on native Windows 11. No model session ran, and the measured fixture
+operations were offline. The artifact changed; the probe did not. This run records the already-run
+per-merge disposition-cache endpoint validation at sizes 1 and 8 on cached Linux (local) and cached
+native Windows (over SSH), paired against the run-17 baseline cells. Raw traces, logs and summaries
+remain outside the repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The artifact caches a merge endpoint&rsquo;s disposition questions. The cache identity binds the merge
+base, ordered parents, candidate tree, the parser/tool identity and the object environment, and is stored
+in <code>.git/lspec/merge.json</code>; the artifact keeps its existing parent, shallow and base checks.
+Every cell passed all checks. The measured final files are identical within each run and, on Linux, to
+the run-17 baseline.</p>
+
+<h2>Linux, baseline versus cached</h2>
+<table>
+<tr><th>Size</th><th>Baseline wall s</th><th>Cached wall s</th><th>Baseline records</th><th>Cached records</th><th>Baseline child wall s</th><th>Cached child wall s</th></tr>
+<tr><td>1</td><td>11.479</td><td>11.616</td><td>2,873</td><td>2,624</td><td>4.337</td><td>4.118</td></tr>
+<tr><td>8</td><td>12.137</td><td>11.726</td><td>3,272</td><td>2,880</td><td>4.840</td><td>4.353</td></tr>
+</table>
+<p>The 1&rarr;8 wall slope falls from 0.094 s to 0.016 s per merge, and the 1&rarr;8 record growth falls
+from +399 to +256. At size 8 the cached wall is 0.412 s lower than the baseline and the child-wall sum is
+0.486 s lower; at size 1 the cached wall is 0.138 s higher. The final measured hashes are identical across
+sizes and to the baseline (main <code>349cfa03</code>, motor <code>fc7fa80e</code>, notes
+<code>ed0a4e9e</code>).</p>
+
+<h2>Native Windows, baseline versus cached</h2>
+<table>
+<tr><th>Size</th><th>Baseline wall s</th><th>Cached wall s</th><th>Baseline records</th><th>Cached records</th><th>Baseline child wall s</th><th>Cached child wall s</th><th>Cached launcher / real Git</th></tr>
+<tr><td>1</td><td>141.701</td><td>135.025</td><td>2,937</td><td>2,680</td><td>158.159</td><td>150.230</td><td>2,447 / 233</td></tr>
+<tr><td>8</td><td>155.181</td><td>155.644</td><td>3,339</td><td>2,935</td><td>176.139</td><td>182.002</td><td>2,702 / 233</td></tr>
+</table>
+<p>The record growth falls from +402 to +255, so the call reduction is consistent across operating
+systems. The Windows wall result is mixed: at size 1 the cached wall is 6.676 s lower, but at size 8 it is
+0.462 s <em>higher</em> than the baseline, so this run demonstrates no Windows wall improvement at size 8.
+The cached Windows child-wall sum at size 8 rose 5.86 s (176.139 to 182.002) even though records fell by
+404; nothing here establishes why, and no cause is claimed. Real Git is 233 records at both cached sizes,
+as at the baseline; the drop is launcher-side. Windows final hashes are identical across the cached sizes
+(main <code>5a271478</code>, motor <code>1f549a4d</code>, notes <code>b034c96b</code>) and match the
+run-17 Windows baseline.</p>
+
+<h2>Fresh-process correctness regression</h2>
+<p>A small standalone regression exercised the cache at artifact <code>3fc3a04</code>. A cold process did
+<strong>4 tree and 4 blob reads</strong> and returned the endpoint&rsquo;s disposition question. After HEAD
+advanced, a fresh process did <strong>0 tree and 0 blob reads</strong> and returned byte-identical
+sorted-JSON questions (<code>same_questions</code> true). The recorded merge is <code>827e800b</code> over
+base <code>b5c7709</code> with ordered parents <code>61ead6f</code> and <code>7491aeb</code>, candidate tree
+<code>d26ae70</code>. This shows the cache returns the same endpoint questions without repeating the reads;
+it is a correctness check, not a timing sample.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>The disposition-cache endpoint validation passed all checks at both endpoints on both operating
+systems, and the measured final content is unchanged.</li>
+<li>The cache reduces subprocess records materially and consistently: 249 fewer at size 1 and 392 fewer at
+size 8 on Linux; 257 and 404 fewer on Windows. Marginal records per merge fall from about 57 to about 37 on
+Linux and from about 57 to about 36 on Windows.</li>
+<li>Linux scaling improved across the tested endpoints, but this is one sample per cell with independently
+created fixtures. There is no variance estimate, no scaling law and no confidence interval.</li>
+<li>Windows shows the same call reduction but no demonstrated wall improvement at size 8, and its cached
+child-wall sum rose there. That mixed result is reported as observed; the prompt does not license a cause,
+and none is offered.</li>
+<li>The cache identity binds merge base, ordered parents, candidate tree, parser/tool and object
+environment; the artifact keeps its parent, shallow and base checks. This run does not prove invalidation
+behavior beyond the tested endpoints.</li>
+<li>No model, network or paid session ran. Cross-OS final hashes differ because the checkouts are
+independent; they are not a byte-identical cross-OS fixture.</li>
+</ul>
+</main></body></html>

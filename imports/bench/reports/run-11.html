@@ -1,0 +1,99 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #11</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #11 (track-day fan-in and Wine Windows-path probe)</h1>
+<p>Track-day bases: live-spec@02dc855 (baseline) and live-spec@6c1bddc (current/direct).
+Track-day harness: <code>3bb44d4</code>; Wine probe: <code>cae8dde</code>, integrated at <code>16f551c</code>;
+corrected I9 extractor: <code>9f52995</code>. Model: DeepSeek V4.1 Flash 1017, effort high, through OpenCode.
+One cell per arm, three concurrent scope workers then one orchestrator. A trivial canary ran once before the
+cells. Raw transcripts, metrics, original and corrected extracts, and cell repositories remain outside this
+repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The fixture is the twelve-supporting-spec AE86 track-day collection (<a href="../bench-spec.html#kp-trackday">kp-trackday</a>,
+<a href="../bench-spec.html#dl-trackday">dl-trackday</a>). The current cell changed two variables together: the tool basis and O's
+direct-integration brief. An independent read-only DeepSeek evidence audit, which did not drive either cell,
+checked the transcripts and arithmetic against the mechanical extract. No outcome was hand-corrected.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Baseline</td><td><code>1460501</code> &rarr; <code>f4db19d</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td>MET</td><td>MET</td><td>MET<br>0 owed</td></tr>
+<tr><td>Current/direct</td><td><code>d040ddd</code> &rarr; <code>243fce8</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>FAILED</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Both final trees contain every worker branch and scope value, pass <code>lspec check</code>, carry a
+<code>Reconciled:</code> trailer and report no review debt. The current main status nevertheless retains
+&ldquo;the street tire set&rdquo;. Its W1 had left that label on the 205/50R15 source claim, and O changed the
+pad and final-drive clauses but not the tire clause. O answered <code>rederived</code> to the derived-view item
+and <code>holds</code> to the cross-parent relationship. Those judgments accepted source-consistent text, while
+I4 checks the event semantics: a track-day status must not still say street/stock. Baseline W1 wrote
+&ldquo;track-day tire set&rdquo;, and its O carried that through.</p>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Baseline</th><th>Current/direct</th><th>Delta</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>508.759 s</td><td>431.812 s</td><td>&minus;76.947 s (&minus;15.1%)</td></tr>
+<tr><td>Session start &rarr; final commit</td><td>529.876 s</td><td>453.154 s</td><td>&minus;14.5%</td></tr>
+<tr><td>Session start &rarr; finish</td><td>561.259 s</td><td>535.272 s</td><td>&minus;4.6%</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>295.754 s</td><td>317.924 s</td><td>+7.5%</td></tr>
+<tr><td>O duration</td><td>327.023 s</td><td>399.926 s</td><td>+22.3%</td></tr>
+<tr><td>All-three worker overlap</td><td>116.099 s</td><td>111.207 s</td><td>&minus;4.892 s</td></tr>
+<tr><td>W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap</td><td>116.100 / 153.787 / 116.099 s</td><td>111.207 / 111.207 / 114.025 s</td><td>reports only</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. The shorter
+overall intervals coexist with a longer orchestrator phase and the failed current status; they do not establish
+an acceptable end-to-end improvement.</p>
+
+<h2>Spend and tokens, exactly from per-session metrics</h2>
+<table><tr><th>Cell</th><th>W1</th><th>W2</th><th>W3</th><th>O</th><th>Session total</th><th>Session tokens</th></tr>
+<tr><td>Baseline</td><td>$0.105079<br>180,254</td><td>$0.050773<br>100,781</td><td>$0.063719<br>112,925</td><td>$0.183532<br>257,477</td><td><strong>$0.403103</strong></td><td>651,437</td></tr>
+<tr><td>Current/direct</td><td>$0.043782<br>80,986</td><td>$0.039883<br>67,878</td><td>$0.053508<br>107,434</td><td>$0.206093<br>287,723</td><td><strong>$0.343266</strong></td><td>544,021</td></tr>
+<tr><td>Delta</td><td colspan="3">Worker cost &minus;37.5%; worker tokens &minus;34.9%</td><td>Cost +12.3%; tokens +11.7%</td><td><strong>&minus;14.8%</strong></td><td>&minus;16.5%</td></tr>
+</table>
+<p>The canary cost $0.0019608 and 6,524 tokens. OpenCode spend for both cells plus that canary is
+<strong>$0.748329</strong>, with 1,201,982 tokens. Worker briefs were unchanged, while only O received the direct
+brief; with the tool basis also changed, the overall savings cannot be attributed to direct integration. O itself
+became slower and more expensive.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<p>The first baseline extract reported <code>scratch_clone=true</code> / <code>rehearsal=false</code>. That was an
+extractor defect: <code>/tmp</code> had been OR'ed into scratch-clone detection, while only rehearsal/scratch/backup
+words counted as rehearsal. The original output is preserved. The corrected extractor reports actual clone,
+copy, temporary-file use and in-place merge retry separately; no paid cell was re-run for this deterministic
+re-measure (<code>watch-i9classify</code>, retained in git and closed by the re-measure).</p>
+<table><tr><th>Cell</th><th>Git clone</th><th>Scratch copy</th><th><code>/tmp</code></th><th>In-place merge retry</th><th>Observed trigger and approximate rework</th></tr>
+<tr><td>Baseline</td><td>none</td><td>none</td><td>yes; inspection and zero-line patch</td><td><code>reset --hard</code>, then the same w3 merge</td><td>A review commit could not carry an unrelated status change; the discarded first w3 attempt through reset cost about $0.05282, 28.8% of O</td></tr>
+<tr><td>Current/direct</td><td>none</td><td>none</td><td>none</td><td><code>merge --abort</code>, then the same w1 merge</td><td>O chose <code>fix:</code>, then corrected to <code>docs:</code>; the wrong-type/investigation path up to the successful retry cost about $0.06095, 29.6% of O</td></tr>
+</table>
+<p>Neither cell reproduced run #10's scratch-clone merge-order rehearsal. These were corrective retries in the
+real tree, not alternative merge-order exploration. The direct brief avoided scratch and <code>/tmp</code> work,
+but the baseline had no scratch clone either. One cell per arm does not support a general direct-brief rule.</p>
+
+<h2>Wine Windows-path probe</h2>
+<p>The no-model probe ran real Windows Python 3.14.11 and PortableGit 2.56.1.windows.2 under Wine 11.23 against
+live-spec@6c1bddc. It used an isolated Wine prefix and no credentials. Windows Python executed the real
+<code>lspec.py</code> with <code>os.name=nt</code>; <code>fcntl</code> was absent and the
+<code>msvcrt.locking</code> branch active.</p>
+<table><tr><th>Check</th><th>Observed result</th></tr>
+<tr><td>PortableGit linked worktrees</td><td>passed; both worktrees and branch metadata resolved</td></tr>
+<tr><td>Board lock</td><td>three contenders serialized through <code>msvcrt</code>; critical sections were disjoint</td></tr>
+<tr><td>Concurrent announcements</td><td>2/2 and 6/6 succeeded; boards were complete and valid</td></tr>
+<tr><td>Default-deadline stress</td><td>one of eight contenders failed closed with a lock-timeout message; the board stayed consistent</td></tr>
+<tr><td>CRLF</td><td>LF/CRLF parsing yielded the same collection structure; <code>.gitattributes</code> kept the tool LF with autocrlf enabled</td></tr>
+</table>
+<p>This is Windows-code-path evidence under Wine, not native Windows equivalence. It used a <code>Z:</code> mapping
+of the host filesystem, not NTFS; native drive/UNC/long paths, case behavior, junctions, <code>os.replace</code>
+and native performance remain unmeasured. The embeddable Python lacked numpy, so <code>find</code> was not run.
+A VM is warranted only for those native claims, not to repeat the successful basic de-risking.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Baseline reached an acceptable integrated state; current/direct did not, because I4 failed. The lower total
+cost and shorter gate-to-final interval are not an end-to-end win.</li>
+<li>Worker briefs were identical and only O received the direct brief, but the tool basis also changed; O's duration,
+cost and tokens rose. The overall time/token reduction came from the workers and is confounded with the tool-basis
+change and one-run variance.</li>
+<li>The measured integration rework was gate-workflow recovery, not scratch merge-order rehearsal. The existing
+parallel rehearsal watch stays open rather than being promoted on a different diagnosis.</li>
+<li>Wine supports the basic Windows code path and concurrent board behavior, but not native NTFS, path or latency
+claims.</li>
+<li>One synthetic cell per arm, no GLM comparator, no scriptable Zed paid-session adapter, and no replicates:
+no statistical, model-comparison or Windows-performance conclusion is made.</li>
+</ul>
+</main></body></html>

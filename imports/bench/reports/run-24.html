@@ -1,0 +1,51 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #24</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #24 (hook checker cache)</h1>
+<p>Artifact: live-spec@b5a447779204146cfb09e0fce146e71f0b1ba833. Comparison: the run #23 engine
+arm at live-spec@6825056 on the same fixture. Harness: <code>native_process_probe.py</code> at bench
+<code>b25d389</code>. One native Windows 11 cell over SSH, history size 8, Python 3.14.10 and Git
+2.56.1.windows.2. No model session, no network, no paid cell. Raw evidence is archived outside the
+repository (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+
+<h2>Change under test</h2>
+<p>The four gate hooks now run the staged checker as a blob-keyed imported module at
+<code>$GIT_DIR/lspec-&lt;blob&gt;.py</code> instead of extracting a fresh temp copy for each hook. Python
+therefore writes one <code>__pycache__</code> entry per tool revision and reuses the bytecode across the
+four hooks and across commits. <code>LSPEC_TOOL_ROOT</code> points <code>util/</code> and
+<code>models/</code> lookups at the instance, and a tool without <code>main</code> runs as
+<code>__main__</code>. Each hook also makes one <code>rev-parse</code> for the root, git dir, index and
+staged blob instead of four separate calls; <code>git show</code> runs only when the cache is absent.</p>
+
+<h2>Results, size 8</h2>
+<table>
+<tr><th>Arm</th><th>Wall s</th><th>Subprocess wall s</th><th>Hook wall s</th><th>Records</th><th>Git processes</th></tr>
+<tr><td>@6825056 (run #23 engine)</td><td>78.742</td><td>80.776</td><td>11.846</td><td>1,748</td><td>1,841</td></tr>
+<tr><td>@b5a4477 (hook cache)</td><td>73.209</td><td>77.575</td><td>6.962</td><td>1,751</td><td>1,806</td></tr>
+</table>
+<p>Hook wall falls 4.884 s (&minus;41.2%), measured wall 5.533 s (&minus;7.0%) and subprocess wall
+3.201 s (&minus;4.0%); Git process starts fall 35. Record count is essentially unchanged, so the gain is
+fixed per-invocation cost, not fewer calls. The fixture's 16 hook invocations each previously recompiled
+the 20k-line checker; the first hook in each worktree now compiles once and later hooks reuse the cached
+bytecode. Final file hashes are identical in both arms (main <code>5a271478</code>, motor
+<code>1f549a4d</code>, notes <code>b034c96b</code>).</p>
+
+<h2>Fixed-cost decomposition (same VM, medians)</h2>
+<p><code>sh -c exit</code> 13.9 ms; <code>python -c pass</code> 21.1 ms; one combined
+<code>rev-parse</code> 20.7 ms; a hook with Python stubbed 79.2 ms (was 128.3 ms with four
+<code>rev-parse</code> calls and <code>mktemp</code>); a first checker import 226.4 ms and a cached
+import 56&ndash;59 ms; <code>python lspec.py --help</code> 238.3 ms. Linux equivalents:
+<code>sh</code> 1.0 ms, cached hook 60.7 ms, cached import not measured separately. The dominant
+per-hook cost was recompiling the checker, not shell startup.</p>
+
+<h2>Checks and limitations</h2>
+<p>All seventeen probe checks passed, including <code>start_spans_clean</code>,
+<code>subprocess_traces_complete</code> and <code>overall_pass</code>. One sample per arm on the same
+fixture; the probe is almost entirely tool time, so the 7.0% is not a gate&rarr;final claim for a
+model-driven cell. The cache is transaction state under <code>$GIT_DIR</code>, deletable at any time;
+a failed cache write falls back to a per-process temp copy. No paid or model claim is made.</p>
+
+<h2>Evidence</h2>
+<p><code>native-git-hookcache-20261214/engine</code> under the bench evidence root, archived beside it;
+the comparison summary is <code>native-git-resolver-20261214/engine</code>.</p>
+</main></body></html>

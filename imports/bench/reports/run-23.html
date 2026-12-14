@@ -1,0 +1,57 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #23</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #23 (native Git engine A/B)</h1>
+<p>Artifact: live-spec@6825056c215d3a21941d733b39baf922ecbafb24. Harness:
+<code>native_process_probe.py</code> at bench <code>b25d389</code>. One native Windows 11 cell pair over
+SSH, history size 8, Python 3.14.10 and Git 2.56.1.windows.2. No model session, no network, no paid
+cell. Raw evidence is archived outside the repository (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+
+<h2>Change under test</h2>
+<p><code>configure_native_git()</code> runs in <code>main()</code> before the first Git subprocess. On
+Windows, when PATH resolves <code>git</code> to a Git for Windows launcher
+(<code>Git\cmd\git.exe</code> or <code>Git\bin\git.exe</code>), it prepends the engine's directory
+(<code>Git\ucrt64\bin</code>, else <code>Git\mingw64\bin</code>) to PATH, so every subprocess call site
+resolves the engine directly. <code>LSPEC_NO_NATIVE_GIT=1</code> disables the rewrite; POSIX is
+unchanged. Three focused tests hold the launcher layout, an engine path left alone, and the escape
+hatch. The launcher re-executes the engine on every call, which the probe's subprocess trace shows as a
+<code>git-launcher</code> record.</p>
+
+<h2>Method</h2>
+<p>Both arms ran the same commit and fixture; the only difference was the environment variable. The
+baseline arm set <code>LSPEC_NO_NATIVE_GIT=1</code> before the run; the engine arm removed it. The probe
+is fail-closed: a nonzero start, an incomplete subprocess trace or a changed final file fails the run.
+Both arms passed every check.</p>
+
+<h2>Results, size 8</h2>
+<table>
+<tr><th>Arm</th><th>Wall s</th><th>Subprocess wall s</th><th>Records</th><th>Launcher / engine</th><th>Git processes</th><th>Hook wall s</th></tr>
+<tr><td>Launcher (<code>LSPEC_NO_NATIVE_GIT=1</code>)</td><td>98.797</td><td>107.204</td><td>1,754</td><td>1,647 / 107</td><td>1,847</td><td>12.441</td></tr>
+<tr><td>Engine (resolver active)</td><td>78.742</td><td>80.776</td><td>1,748</td><td>0 / 1,748</td><td>1,841</td><td>11.846</td></tr>
+</table>
+<p>Wall falls 20.055 s (&minus;20.3%); summed subprocess wall falls 26.428 s (&minus;24.6%). The
+launcher's 1,647 records cost 103.897 s in the baseline arm; in the engine arm every record resolves
+the engine and the summed subprocess wall is 80.776 s. Record count is essentially unchanged (six
+fewer), so the gain is per-call startup, not fewer calls. Hook wall falls 0.595 s, consistent with the
+hooks' own Git calls also resolving the engine. Final file hashes are identical in both arms and equal
+the run-17 baseline (main <code>5a271478</code>, motor <code>1f549a4d</code>, notes
+<code>b034c96b</code>).</p>
+
+<h2>Checks and limitations</h2>
+<p>All seventeen probe checks passed in both arms: <code>final_clean</code>,
+<code>final_commit_gated</code>, <code>final_contents</code>, <code>final_merge_has_two_parents</code>,
+<code>fixture_green</code>, <code>history_entries</code>, <code>history_valid</code>,
+<code>no_network</code>, <code>review_ordering_preserved</code>, <code>start_spans_clean</code>,
+<code>subprocess_available</code>, <code>subprocess_traces_complete</code>, <code>trace2_available</code>,
+<code>w1_w3_gated</code>, <code>w2_ungated_by_design</code>, <code>worker_commits</code> and
+<code>overall_pass</code>. The measured replay is almost entirely tool time, so the 20.3% is not a
+gate-to-final gain for a model-driven track-day cell; it isolates the tool component that run #22's
+1,031.851 s includes. One sample per arm; no variance estimate, CI, or causal split between Git
+startup and the rest. The classification comes from the subprocess trace's own resolve step, not from
+observed grandchildren. No paid or model claim is made.</p>
+
+<h2>Evidence</h2>
+<p>Evidence directories <code>native-git-resolver-20261214/baseline-launcher</code> and
+<code>native-git-resolver-20261214/engine</code> under the bench evidence root, archived beside them;
+each holds <code>summary.json</code>, trace2 spans, per-process subprocess traces and logs.</p>
+</main></body></html>

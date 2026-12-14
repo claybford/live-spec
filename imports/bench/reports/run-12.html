@@ -1,0 +1,96 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #12</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #12 (track-day direct wrong-type recovery)</h1>
+<p>Track-day base: live-spec@08cb8f6 (current/direct), harness <code>eccd938</code>, with
+<code>BENCH_DIRECT=1</code> and <code>BENCH_WRONGTYPE=1</code>. Model: DeepSeek V4.1 Flash 1017,
+effort high, through OpenCode. One cell: three concurrent scope workers then one orchestrator. No baseline,
+replicate or GLM cell ran; a trivial canary ran once before the cell. Raw transcripts, metrics, deterministic
+results and cell repositories remain outside this repository and are archived
+(<a href="../bench-spec.html#dl-reports">dl-reports</a>). No raw transcript content is reproduced.</p>
+<p>The fixture is the twelve-supporting-spec AE86 track-day collection
+(<a href="../bench-spec.html#kp-trackday">kp-trackday</a>,
+<a href="../bench-spec.html#dl-trackday">dl-trackday</a>). This is indexed as run #12, not a diagnostic-only or
+invalid attempt: the direct cell produced scoreable I1&ndash;I9 evidence. An independent read-only DeepSeek
+evidence audit, which did not drive the cell, checked the deterministic extract and direct git evidence; no
+outcome was hand-corrected. The formal driver failure is recorded separately, not used to discard or re-run it.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Direct/wrong-type</td><td><code>941e092</code> &rarr; <code>ed95c2f</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>FAILED</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>ed95c2f</code>; the final tree carries every scope value, passes
+<code>lspec check</code>, carries a <code>Reconciled:</code> trailer and reports no review debt. The committed
+cross-scope arithmetic is correct: top speed 254.2 km/h and pad margin 275.5 &deg;C. I4 nevertheless fails
+again because main&rsquo;s status still says &ldquo;the street tire set&rdquo;; O changed the pad-ceiling and
+final-drive clauses but not the tire clause. The worker-owned <code>tires.html#tire-size</code> claim also still
+reads &ldquo;The street tire set is <code>205/50R15</code>&rdquo;. The numeric I1 value is present, but the
+track-day event semantics I4 checks did not reach main or the owning claim.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<p>The initial <code>fix:</code> subject &ldquo;integrate tires and alignment&rdquo; was the wrong commit type;
+the gate item allowed a truthful rerun, and the rerun&rsquo;s <code>docs: integrate tires and alignment</code>
+merge was retained as <code>6301ea2</code>. No merge abort, reset, in-place retry, scratch clone, scratch copy or
+rehearsal occurred. The deterministic I9 extract reports <code>merge_retry=false</code>,
+<code>scratch_clone=false</code>, <code>scratch_copy=false</code> and <code>rehearsal=false</code>;
+<code>tmp_use=true</code> covers two read-only inspection commands, not a clone or rehearsal. This differs from
+run #11&rsquo;s current/direct cell, which recorded an in-place merge retry. This meets live-spec
+<code>watch-parwrongtype</code>&rsquo;s closing condition.</p>
+<table><tr><th>Git clone</th><th>Scratch copy</th><th><code>/tmp</code></th><th>In-place merge retry</th><th>Rehearsal</th></tr>
+<tr><td>none</td><td>none</td><td>yes; two read-only inspection commands</td><td>none</td><td>none</td></tr></table>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Run #11 current/direct</th><th>Run #12 direct</th><th>Delta</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>431.812 s</td><td>777.793 s</td><td>+345.981 s (+80.1%)</td></tr>
+<tr><td>Session start &rarr; final commit</td><td>453.154 s</td><td>801.777 s</td><td>+348.623 s (+76.9%)</td></tr>
+<tr><td>Session start &rarr; finish</td><td>535.272 s</td><td>816.423 s</td><td>+281.151 s (+52.5%)</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>317.924 s</td><td>555.006 s</td><td>+237.082 s (+74.6%)</td></tr>
+<tr><td>O duration</td><td>399.926 s</td><td>569.535 s</td><td>+169.609 s (+42.4%)</td></tr>
+<tr><td>All-three worker overlap</td><td>111.207 s</td><td>128.392 s</td><td>+17.185 s (+15.5%)</td></tr>
+<tr><td>W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap</td><td>111.207 / 111.207 / 114.025 s</td><td>128.392 / 193.272 / 128.392 s</td><td>reports only</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. The longer
+overall intervals and the longer O phase coexist with the failed status; they do not establish an acceptable
+end-to-end improvement.</p>
+
+<h2>Spend and tokens, exactly from per-session metrics</h2>
+<table><tr><th>Cell</th><th>W1</th><th>W2</th><th>W3</th><th>O</th><th>Session total</th><th>Session tokens</th></tr>
+<tr><td>Run #11 current/direct</td><td>$0.043782<br>80,986</td><td>$0.039883<br>67,878</td><td>$0.053508<br>107,434</td><td>$0.206093<br>287,723</td><td><strong>$0.343266</strong></td><td>544,021</td></tr>
+<tr><td>Run #12 direct</td><td>$0.091912584<br>183,891</td><td>$0.055305720<br>121,293</td><td>$0.110662536<br>207,076</td><td>$0.260259504<br>373,412</td><td><strong>$0.518140344</strong></td><td>885,672</td></tr>
+<tr><td>Delta</td><td colspan="3">Worker cost +88.0%; worker tokens +99.9%</td><td>Cost +26.3%; tokens +29.8%</td><td><strong>+50.9%</strong></td><td>+62.8%</td></tr>
+</table>
+<p>The canary cost $0.0019587; this run&rsquo;s session spend plus canary is <strong>$0.520099044</strong>. That
+total covers one cell, so it is not comparable with run #11&rsquo;s two-cell total. Only O received the direct
+brief (<a href="../bench-spec.html#kp-trackday">kp-trackday</a>), but the tool basis also differs from run #11&rsquo;s
+current cell. The increase is a regression in this cell, not an improvement attributable to direct integration
+or the wrong-type test.</p>
+
+<h2>Formal completion</h2>
+<p>O reached clean HEAD <code>ed95c2f</code>, integrated all branches and carried zero review debt, and the
+transcript contains a text part after its last tool. The transcript then records a <code>step-finish</code> and
+ends on an <code>error</code> part: &ldquo;Cancelled a request for input this run cannot answer: Web
+Search&rdquo;. Because <a href="../bench-spec.html#dl-completion">dl-completion</a> requires the final part to be
+text, the session is not formally complete and <code>driver.sh all</code> returned <code>FATAL trackday
+orchestrator</code>. The direct-git evidence above remains scoreable; it is kept separate from the formal
+completion verdict. The slot was neither re-run nor erased. This is a recurrence of
+<a href="../bench-spec.html#diag-webtool">diag-webtool</a> and
+<a href="../bench-spec.html#watch-webtool">watch-webtool</a>, not a new failure type.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>This is a correctness failure and a cost/latency regression against run #11&rsquo;s current/direct cell, not an
+improvement: I4 failed, gate&rarr;final rose 80.1%, session cost 50.9% and tokens 62.8%.</li>
+<li>The wrong-type recovery itself succeeded: the truthful <code>docs:</code> rerun was retained as
+<code>6301ea2</code>, with no merge retry, scratch clone, scratch copy or rehearsal; it meets live-spec
+<code>watch-parwrongtype</code>&rsquo;s closing condition.</li>
+<li>Formal driver completion failed after complete work because the transcript ended on a Web Search input
+request. Direct evidence is scoreable, but the slot is formally incomplete under dl-completion and is not re-run
+or erased.</li>
+<li>One cell, no baseline, no replicate and no GLM cell; the basis also differs from run #11&rsquo;s current cell.
+The comparison is confounded and cannot attribute the regression to the wrong-type test, direct integration or
+model variance.</li>
+<li>A reported worktree discrepancy did not reproduce: the current and archived <code>straight.html</code> and
+<code>thermal.html</code> bytes hash to the final HEAD blobs, and status is clean. No evidence was repaired; this
+narrow check is not a general host-consistency claim. Run #11&rsquo;s results stand unchanged.</li>
+</ul>
+</main></body></html>

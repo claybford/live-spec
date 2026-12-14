@@ -1,0 +1,46 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #25</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #25 (Defender exclusions A/B)</h1>
+<p>Artifact: live-spec@b5a447779204146cfb09e0fce146e71f0b1ba833. Harness:
+<code>native_process_probe.py</code> at bench <code>b25d389</code>. Native Windows 11, history size 8,
+Python 3.14.10, Git 2.56.1.windows.2. Microsoft Defender real-time protection stayed on for every
+arm; tamper protection stayed on. No model session, no network, no paid cell. Raw evidence is archived
+outside the repository (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+
+<h2>Method</h2>
+<p>Three arms on the same fixture: <em>stock1</em> with no exclusions; <em>excluded</em> with path
+exclusions for <code>C:\lspec-probe\src-b7d9431</code>, <code>C:\lspec-bench</code>,
+<code>C:\Users\user\AppData\Local\Temp</code>, <code>C:\Users\user\AppData\Local\Programs\Python\Python314</code>,
+<code>C:\Program Files\Git</code> and <code>C:\Windows\Temp</code>; then <em>stock2</em> after removing
+every exclusion. Exclusions were added and removed with <code>Add-MpPreference</code> /
+<code>Remove-MpPreference</code> from an administrator SSH session. The second stock arm controls for
+OS file-cache warming between runs.</p>
+
+<h2>Results, size 8</h2>
+<table>
+<tr><th>Arm</th><th>Wall s</th><th>Subprocess wall s</th><th>Hook wall s</th><th>Records</th><th>Git processes</th></tr>
+<tr><td>stock1 (no exclusions)</td><td>76.612</td><td>81.534</td><td>7.221</td><td>1,754</td><td>1,809</td></tr>
+<tr><td>excluded</td><td>70.486</td><td>75.924</td><td>6.292</td><td>1,748</td><td>1,803</td></tr>
+<tr><td>stock2 (no exclusions)</td><td>72.737</td><td>77.064</td><td>6.909</td><td>1,751</td><td>1,806</td></tr>
+</table>
+<p>The excluded arm is 2.251 s below the second stock arm (&minus;3.1%) and 4.188 s below the two-arm
+stock mean (&minus;5.6%); subprocess wall is 1.140 s below stock2 (&minus;1.5%) and 3.375 s below the
+mean (&minus;4.3%); hook wall is 0.617 s below stock2 (&minus;8.9%). The two stock arms differ by
+3.875 s, so the wall effect is at the edge of run-to-run variance, while the hook-wall reduction is
+the most consistent signal. Final file hashes are identical in all three arms (main
+<code>5a271478</code>, motor <code>1f549a4d</code>, notes <code>b034c96b</code>). No correctness or
+gate behavior changed.</p>
+
+<h2>Checks and limitations</h2>
+<p>All seventeen probe checks passed in every arm, including <code>start_spans_clean</code>,
+<code>subprocess_traces_complete</code> and <code>overall_pass</code>. One excluded sample and two
+stock samples; no variance estimate or CI, and no repeated alternating order. The probe is almost
+entirely tool time, so this does not predict a model-driven gate&rarr;final gain. Excluding developer
+paths is an operational deployment choice, not a methodology or gate change; the full exclusion list
+was removed after the run and the stock state verified. No paid or model claim is made.</p>
+
+<h2>Evidence</h2>
+<p><code>defender-20261214/{stock1,excluded,stock2}</code> under the bench evidence root, archived
+beside it; each holds <code>summary.json</code>, trace2 spans, per-process subprocess traces and logs.</p>
+</main></body></html>

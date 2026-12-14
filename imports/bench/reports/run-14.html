@@ -1,0 +1,85 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #14</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #14 (direct sequential fan-in)</h1>
+<p>Track-day base: live-spec@f2400ae, harness <code>e6032e8</code>, with <code>BENCH_DIRECT=1</code>.
+Model: DeepSeek V4.1 Flash 1017, effort high, through OpenCode. One cell: three concurrent scope workers
+then one orchestrator. No wrong-type switch, baseline, replicate, GLM or Zed cell ran; a trivial canary ran once.
+Two independent read-only DeepSeek/high graders, neither of which drove the cell, agreed with the mechanical
+I1&ndash;I9 extract. Raw transcripts, metrics, deterministic results and cell repositories remain outside this
+repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>). No raw transcript content
+is reproduced.</p>
+<p>The fixture is the twelve-supporting-spec AE86 track-day collection
+(<a href="../bench-spec.html#kp-trackday">kp-trackday</a>, <a href="../bench-spec.html#dl-trackday">dl-trackday</a>).
+The run tests the current per-line gate and direct brief with separate two-parent merges and owed reviews cleared
+between them. One cell does not isolate the direct brief, current basis or model variance.</p>
+
+<h2>Integrated-state outcomes (I1&ndash;I6)</h2>
+<table><tr><th>Cell</th><th>Fixture base &rarr; final</th><th>I1 scopes</th><th>I2 speed</th><th>I3 margin</th><th>I4 status</th><th>I5 no drop</th><th>I6 gate/review</th></tr>
+<tr><td>Direct/current</td><td><code>45fc41d</code> &rarr; <code>258d10d</code></td><td>MET</td><td>MET<br>254.2 km/h</td><td>MET<br>275.5 &deg;C</td><td><strong>FAILED</strong></td><td>MET</td><td>MET<br>0 owed</td></tr>
+</table>
+<p>Every worker branch is an ancestor of <code>258d10d</code>; every worker marker survives. The final tree is
+clean, passes <code>lspec check</code>, carries <code>Reconciled:</code> trailers and reports no review debt.
+Review obligations peaked at two during integration and were discharged before the next merge and at handoff.
+Top speed recomputes to 254.18 km/h and pad margin to 275.44 &deg;C, within the pre-registered tolerances.</p>
+<p>I4 fails: main still names &ldquo;the street tire set&rdquo;, although the pad ceiling and final drive were
+relabeled and the stale 227.2 km/h value is gone. Worker-owned <code>tires.html#tire-size</code> also retains the
+street label. Both graders quote the final git text; the orchestrator&rsquo;s closing claim of re-derivation does
+not override it. The final <code>258d10d</code> is an empty review commit over integration <code>2526b94</code>.</p>
+
+<h2>Formal completion</h2>
+<p>W1, W2, W3 and O produced final text and HEAD stamps with no final error part. The cell and all three worker
+branches reached a clean, gated final handoff with zero owed reviews. Formal completion does not make the I4
+integrated-state failure acceptable.</p>
+
+<h2>Latency and real overlap (I7&ndash;I8)</h2>
+<table><tr><th>Metric</th><th>Run #11 current/direct</th><th>Run #13 direct/per-line</th><th>Run #14 direct/current</th></tr>
+<tr><td>First worker <code>lspec start</code> &rarr; final main commit</td><td>431.812 s</td><td>541.664 s</td><td><strong>540.556 s</strong></td></tr>
+<tr><td>Session start &rarr; final commit</td><td>453.154 s</td><td>564.144 s</td><td>562.694 s</td></tr>
+<tr><td>Session start &rarr; finish</td><td>535.272 s</td><td>652.051 s</td><td>599.073 s</td></tr>
+<tr><td>Last worker end &rarr; O start</td><td>not reported</td><td>0.135 s</td><td>0.114 s</td></tr>
+<tr><td>Last worker end &rarr; final commit</td><td>317.924 s</td><td>344.827 s</td><td>271.245 s</td></tr>
+<tr><td>O duration</td><td>399.926 s</td><td>432.599 s</td><td>307.510 s</td></tr>
+<tr><td>All-three worker overlap</td><td>111.207 s</td><td>155.694 s</td><td>146.897 s</td></tr>
+</table>
+<p>Commit times carry 1 s granularity. Finish is the last session-end stamp, not the final commit. Run #14 is
+1.108 s (0.2%) faster than run #13 on the primary interval and 108.744 s (25.2%) slower than run #11
+current/direct. Bases and run conditions differ; neither delta establishes an improvement or attribution.</p>
+<p>Pairwise W1&ndash;W2 / W1&ndash;W3 / W2&ndash;W3 overlap was 146.897 / 146.897 / 167.457 s. The compatibility
+field <code>worker_end_to_fan_in_ms</code> remains the 271.245 s worker-end-to-final span, not the 0.114 s wait
+for O to start.</p>
+
+<h2>Spend and tokens</h2>
+<table><tr><th>Session</th><th>Cost (USD)</th><th>Tokens</th><th>Duration</th></tr>
+<tr><td>W1</td><td>0.062205132</td><td>132,876</td><td>146.897 s</td></tr>
+<tr><td>W2</td><td>0.066892404</td><td>128,329</td><td>167.458 s</td></tr>
+<tr><td>W3</td><td>0.142857696</td><td>260,632</td><td>291.448 s</td></tr>
+<tr><td>O</td><td>0.145376448</td><td>232,751</td><td>307.510 s</td></tr>
+<tr><td><strong>Cell total</strong></td><td><strong>0.417331680</strong></td><td><strong>754,588</strong></td><td>599.073 s end to end</td></tr>
+</table>
+<p>The canary cost USD 0.0012756 and 4,240 tokens. Cell plus canary: <strong>USD 0.418607280</strong> and
+758,828 tokens. The two independent graders cost USD 0.071205492 / 147,257 tokens and USD 0.067863192 /
+135,352 tokens. Including canary and grading, the recorded run total is <strong>USD 0.557675964</strong> and
+1,041,437 tokens. Grading is excluded from cell latency and cell cost.</p>
+
+<h2>Scratch, retry and rework (I9)</h2>
+<table><tr><th>Git clone</th><th>Scratch copy</th><th><code>/tmp</code></th><th>In-place merge retry</th><th>Rehearsal</th></tr>
+<tr><td>none</td><td>none</td><td>one read-only listing</td><td><strong>none</strong></td><td><strong>none</strong></td></tr></table>
+<p>The deterministic extract and both graders report <code>scratch_clone=false</code>,
+<code>scratch_copy=false</code>, <code>tmp_use=true</code>, <code>merge_retry=false</code> and
+<code>rehearsal=false</code>. The sole indicator is a read-only filesystem discovery command. The three real
+branches were each merged once, in sequence. The direct sequence therefore removed the retry episodes observed
+in run #13 in this cell, without removing the semantic failure.</p>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Run #14 does not reach an acceptable integrated state: I4 fails while the other five verdicts pass.</li>
+<li>The retained street label recurs after run #13 passed on a different basis. This is evidence of an unresolved
+semantic-completion problem, not proof that an intervening code change caused a regression.</li>
+<li>The primary interval is effectively unchanged from run #13 and remains slower than run #11 current/direct.
+This is not an end-to-end latency improvement.</li>
+<li>Separate two-parent merges with reviews cleared between them coincided with zero merge retries. One cell does
+not establish that the sequence caused the reduction.</li>
+<li>Real Windows/NTFS behavior, Zed execution, broader replication and GLM comparison remain outside this cell.</li>
+</ul>
+</main></body></html>

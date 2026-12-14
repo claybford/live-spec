@@ -1,0 +1,95 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #16</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #16 (native Windows process overhead)</h1>
+<p>Artifact: live-spec@75b9bf1. Harness: <code>native_process_probe.py</code> integrated at bench
+<code>90bcc1a</code> (<a href="../native-process-probe.md">probe contract</a>). Python 3.14.10 on both sides;
+Git 2.56.1 on Linux and 2.56.1.windows.2 on native Windows 11. No model session ran. Measured fixture operations
+were offline, with no remotes, tracking imports or index warming. Raw traces, logs, summaries and launch samples
+remain outside the repository and are archived (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The primary pair runs the same three-worker/orchestrator recipe at one tool revision. Each side has 50 CLI
+spans, 28 Git spans and 16 hook invocations; all fixture, review, clean-tree and start-return checks pass. The
+independently created fixture commit graphs and working-tree hashes differ, so this is not a byte-identical
+fixture. Small process-count differences are not attributed to the OS.</p>
+
+<h2>Operation wall time</h2>
+<table><tr><th>Operation</th><th>Linux s</th><th>Windows s</th><th>Windows / Linux</th></tr>
+<tr><td>W1 start / reconcile / gated commit</td><td>0.318 / 0.197 / 0.682</td><td>6.564 / 3.285 / 2.962</td><td>20.66&times; / 16.64&times; / 4.34&times;</td></tr>
+<tr><td>W2 start / reconcile / ungated commit</td><td>0.317 / 0.206 / 0.004</td><td>6.462 / 3.250 / 0.322</td><td>20.41&times; / 15.78&times; / 73.61&times;</td></tr>
+<tr><td>W3 start / reconcile / gated commit</td><td>0.314 / 0.199 / 0.712</td><td>6.416 / 3.103 / 4.161</td><td>20.42&times; / 15.56&times; / 5.85&times;</td></tr>
+<tr><td>O start / W2 merge reconcile</td><td>0.215 / 0.231</td><td>2.690 / 2.703</td><td>12.51&times; / 11.71&times;</td></tr>
+<tr><td>O review retry / final gated merge commit</td><td>0.979 / 0.751</td><td>7.075 / 4.487</td><td>7.22&times; / 5.97&times;</td></tr>
+<tr><td>O finish</td><td>0.396</td><td>10.648</td><td><strong>26.87&times;</strong></td></tr>
+<tr><td>Whole W1 / W2 / W3 span</td><td>3.994 / 0.531 / 2.832</td><td>40.913 / 10.275 / 32.004</td><td>10.24&times; / 19.35&times; / 11.30&times;</td></tr>
+<tr><td>Whole O span</td><td>7.146</td><td>101.357</td><td><strong>14.18&times;</strong></td></tr>
+</table>
+<p>W2's branch commit and O's W2 merge are deliberately ungated premises of the review-recovery replay. Every
+other commit runs the real four hooks. The O review row is the recorded retry, not the intentional first refusal.</p>
+
+<h2>Hooks and process counts</h2>
+<p>Total hook wall is <strong>2.880966 s on Linux and 15.600177 s on Windows (5.41&times;)</strong> over 16
+invocations on each side. In the three measured gated commits, hooks account for 96&ndash;99% of commit wall on
+both platforms. Improving hook overhead therefore matters, but commits are only part of the operation: start,
+reconcile and finish have larger Windows ratios and no hook coverage.</p>
+<p>Recorded Git starts total 2,847 on Linux and 2,920 on Windows. Ordinary spans commonly have one extra Windows
+<code>rev-parse --absolute-git-dir</code>; gated commits have three extra hook-side Git starts but exactly four
+hooks on both sides. Finish differs by +19 and two merge/review spans differ in the other direction because their
+independently generated histories differ. The large slowdown is therefore not a proportional increase in logical
+work or hook count.</p>
+
+<h2>Git-active time versus the rest of a CLI operation</h2>
+<p>For each start, reconcile and finish trace, Git <code>start</code> and <code>exit</code> events were paired by
+session id and their intervals unioned. Every inspected start had a matching exit and no negative or overlapping
+intervals. &ldquo;Git-active&rdquo; is that union; &ldquo;remainder&rdquo; is total CLI wall minus Git-active.
+It includes Python work, process creation/teardown, shell work, waiting and decoding; it is <em>not</em> proven
+to be Python time.</p>
+<table><tr><th>Span</th><th>Linux wall / Git / remainder s</th><th>Windows wall / Git / remainder s</th><th>Git ratio</th><th>Remainder ratio</th></tr>
+<tr><td>W1 start</td><td>0.318 / 0.105 / 0.213</td><td>6.564 / 1.393 / 5.171</td><td>13.27&times;</td><td>24.31&times;</td></tr>
+<tr><td>W1 reconcile</td><td>0.197 / 0.010 / 0.188</td><td>3.285 / 0.590 / 2.694</td><td>60.86&times;</td><td>14.36&times;</td></tr>
+<tr><td>O start</td><td>0.215 / 0.015 / 0.200</td><td>2.690 / 0.517 / 2.173</td><td>34.70&times;</td><td>10.86&times;</td></tr>
+<tr><td>O merge-W2 reconcile</td><td>0.231 / 0.019 / 0.212</td><td>2.703 / 0.567 / 2.136</td><td>30.46&times;</td><td>10.06&times;</td></tr>
+<tr><td>O finish</td><td>0.396 / 0.057 / 0.340</td><td>10.648 / 2.314 / 8.334</td><td>40.81&times;</td><td>24.53&times;</td></tr>
+</table>
+<p>The time between Git intervals is material: W1 start has 0.046 s of inter-Git gaps on Linux versus 4.557 s on
+Windows; W1 reconcile 0.025 versus 2.118 s; finish 0.183 versus 8.044 s. These gaps cannot yet be assigned
+wholly to process creation or computation.</p>
+
+<h2>Targeted fresh-child baseline</h2>
+<p>Thirty direct child roundtrips per command used discarded output, not pipes. These are fresh-process baselines,
+not pure <code>CreateProcess</code> timings and not live-spec operations.</p>
+<table><tr><th>Child</th><th>Linux median s</th><th>Windows median s</th><th>Ratio</th></tr>
+<tr><td><code>git --version</code></td><td>0.000761</td><td>0.028802</td><td>37.82&times;</td></tr>
+<tr><td><code>git -C REPO rev-parse --absolute-git-dir</code></td><td>0.000823</td><td>0.031547</td><td>38.32&times;</td></tr>
+<tr><td>Direct interpreter <code>python -c pass</code></td><td>0.009409</td><td>0.020373</td><td>2.17&times;</td></tr>
+</table>
+<p>Git-for-Windows child overhead is large enough to matter in a tool that issues dozens to hundreds of Git
+commands. The Python baseline is much closer. These baselines support a process-cost contribution, but cannot be
+multiplied by trace counts to explain the whole live-spec delta.</p>
+
+<h2>Defects found and repaired</h2>
+<ul>
+<li>At <code>b74cd96</code>, the native linked-worktree run passed after the hooks accepted drive-letter and UNC
+message paths. The same run exposed a CP1252 <code>UnicodeEncodeError</code> on an owed-review arrow.</li>
+<li>The probe initially reported overall pass despite that failed <code>start</code>, and did not copy remote logs.
+The integrated probe now fails closed on unexpected start returns and copies logs on success and failure
+(<a href="../bench-spec.html#watch-nativeprobe-rc">watch-nativeprobe-rc</a>).</li>
+<li>At <code>75b9bf1</code>, redirected Windows output uses UTF-8. The formerly failing start exits 0, its arrow
+is retained, and both live-spec Windows watches closed at <code>ff4977d</code>.</li>
+</ul>
+
+<h2>Conclusions and limits</h2>
+<ul>
+<li>Native Windows is grossly slower across every measured live-spec operation. Two pairs agree on the gross
+ratios: whole O 14.04&times; then 14.18&times;; total hooks 5.47&times; then 5.41&times;.</li>
+<li>Hook optimization alone is insufficient. The largest targets are the whole operation path and repeated Git
+work in start/reconcile/finish, especially finish.</li>
+<li>The next attribution tool should record total child roundtrip and call site around the existing subprocess
+wrappers. That would divide the current remainder into child launch/execution and in-process work without
+changing gate semantics.</li>
+<li>This is a VM comparison across NTFS and Linux filesystems, different Git builds and uncontrolled host services
+or antivirus. It is not a bare-metal Windows claim, a confidence interval, or proof that one specific optimization
+will recover a fixed fraction of model-driven fan-in latency.</li>
+<li>No third full pair is warranted for the gross-overhead conclusion. Further runs should follow targeted
+instrumentation rather than repeat the same matrix.</li>
+</ul>
+</main></body></html>

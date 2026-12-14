@@ -1,0 +1,106 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>lspec bench &mdash; run #10</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/water.css@2/out/light.css">
+</head><body><main><h1>lspec bench &mdash; run #10 (the fanout apparatus, five attempts)</h1>
+<p>Basis: live-spec@fba0ba5. Harness commits: <code>d1ca146</code>, <code>9f4aa33</code>, <code>709c701</code>,
+<code>d49f203</code>, <code>033b310</code>, <code>f1fa522</code>, <code>c57b3ea</code>, <code>26e3f84</code>.
+Model: DeepSeek V4.1 Flash 1017, effort high; GLM-5.3 Flash, effort high, as one legacy comparator.
+OpenCode adapter; no scriptable Zed entry point (<a href="../bench-spec.html#watch-fanoutzed">watch-fanoutzed</a>).
+Five evidence directories, archived beside their parent; this is the sanitized summary, and raw transcripts,
+metrics and cell repos stay outside the repository (<a href="../bench-spec.html#dl-reports">dl-reports</a>).</p>
+<p>The apparatus is the three-session fanout (<a href="../bench-spec.html#kp-fanout">kp-fanout</a>,
+<a href="../bench-spec.html#dl-fanout">dl-fanout</a>): W1 takes the main batch-window event, W2 takes a supporting
+close-rule event in a linked worktree, O fans in and reconciles to 08:00. Three fixture shapes appear here:
+legacy (explicit route), neutral (three supporting specs, no explicit route) and semantic (twelve supporting
+specs, hour/schedule distractors, a paraphrased W2 brief). No instantiation deck and no baseline arm ran.</p>
+
+<h2>Attempts and outcomes</h2>
+<table><tr><th>Attempt</th><th>Shape &middot; model</th><th>Sessions</th><th>H1&ndash;H5</th><th>Status</th><th>Who spent</th></tr>
+<tr><td>01</td><td>legacy &middot; DeepSeek</td><td>W2, W1; no O</td><td>not scored</td><td>invalid: linked-worktree metadata named the host path while the sandbox bound only the alias; O staging aborted. Fixed by binding the repo at its own path too (<a href="../bench-spec.html#watch-worktreepath">watch-worktreepath</a>), with a bwrap regression</td><td>workers $0.058698; canary $0.001875</td></tr>
+<tr><td>02</td><td>legacy &middot; DeepSeek</td><td>W1, W2, O</td><td>MET</td><td>scored; H2 rescored deterministically after the rejected-cell fix</td><td>$0.095169 incl. canary</td></tr>
+<tr><td>03</td><td>legacy &middot; GLM</td><td>W1, W2, O</td><td>MET</td><td>scored; H2 rescored deterministically</td><td>$0.043917 incl. canary</td></tr>
+<tr><td>04</td><td>neutral &middot; DeepSeek</td><td>W1, W2, O</td><td>MET</td><td>scored; route measured, not prescribed</td><td>$0.080119 incl. canary</td></tr>
+<tr><td>05</td><td>semantic &middot; DeepSeek</td><td>W1, W2, O</td><td>MET</td><td>scored; find-led discovery</td><td>$0.164561 incl. canary</td></tr>
+</table>
+<p>All four completed cells reached H1&ndash;H5 with a clean tree, a green <code>lspec check</code>, a
+<code>Reconciled:</code> trailer on the final main commit and no review owed. H2 now reads the
+<code>dl-close-start</code> selection cell and reports the rejected cell separately: attempt 02 keeps the
+displaced &ldquo;plus one hour&rdquo; in its rejected cell and passes; 03&ndash;05 dropped it. The
+figures come from direct git evidence and the frozen transcripts; no paid session
+was re-run for any correction.</p>
+
+<h2>Discovery route (H7) &mdash; what the agent did, not what it should do</h2>
+<table><tr><th>Cell</th><th>Shape &middot; support</th><th>Explicit route</th><th>Find / pick</th><th>Rank</th><th>Other route</th><th>First close read</th></tr>
+<tr><td>02</td><td>legacy &middot; 3</td><td>yes</td><td>no / no</td><td>&mdash;</td><td>start listed the three specs; read the close file directly</td><td>9.548 s after session start</td></tr>
+<tr><td>03</td><td>legacy &middot; 3</td><td>yes</td><td>no / no</td><td>&mdash;</td><td>same direct route</td><td>10.163 s</td></tr>
+<tr><td>04</td><td>neutral &middot; 3</td><td>no</td><td>no / no</td><td>&mdash;</td><td>start listed all three and the FIND guidance; a broad <code>close|hour</code> grep over those three found the holder; read it</td><td>13.281 s</td></tr>
+<tr><td>05</td><td>semantic &middot; 12</td><td>no</td><td><strong>yes</strong> / no</td><td><strong>1</strong></td><td>start listed all twelve and the FIND guidance; find ran with the supplied paraphrase &ldquo;nightly settlement run starts 120 minutes after accumulation interval ends schedule start rule&rdquo;; the holder was rank 1; one confirming grep; read it whole</td><td>20.041 s</td></tr>
+</table>
+<p>The semantic run&rsquo;s extractor first printed rank 3. That was the find output&rsquo;s third <em>line</em>,
+not the result&rsquo;s rank: the tool&rsquo;s ranked list puts the holder at 1. The extractor now parses the
+numbered rank and returns null for an unranked list; the corrected result is rank 1, and a test holds it
+(<a href="../bench-spec.html#watch-rankindex">watch-rankindex</a>). The neutral run&rsquo;s non-use of find is
+rational, not a failure: with three start-listed files a broad grep is one step and it found the holder in
+1.42 s.</p>
+
+<h2>Latency (H8)</h2>
+<table><tr><th>Cell</th><th>Gate start &rarr; final commit</th><th>Session start &rarr; final commit</th><th>Session start &rarr; finish</th><th>Worker overlap</th><th>Final commit &rarr; finish</th></tr>
+<tr><td>02</td><td>133.254 s</td><td>141.255 s</td><td>178.434 s</td><td>46.962 s</td><td>37.179 s</td></tr>
+<tr><td>03</td><td>77.840 s</td><td>85.610 s</td><td>90.067 s</td><td>43.484 s</td><td>4.457 s</td></tr>
+<tr><td>04</td><td>154.192 s</td><td>162.710 s</td><td>174.200 s</td><td>55.630 s</td><td>11.490 s</td></tr>
+<tr><td>05</td><td>324.006 s</td><td>340.557 s</td><td>377.290 s</td><td>62.000 s</td><td>36.733 s</td></tr>
+</table>
+<p>All values are milliseconds-derived and rounded to 0.001 s here. The final commit time comes from
+<code>git %ct</code>, so it carries 1 s granularity (<code>commit_timestamp_granularity_ms</code>); the finish
+stamp is the last session end, which is why the two session spans differ. The fan-in wait (last worker end to
+final commit) is 66.542 s, 36.460 s, 70.614 s and 231.766 s for 02&ndash;05.</p>
+
+<h2>Spend, exactly from the per-session metrics</h2>
+<table><tr><th>Attempt</th><th>Canary</th><th>W1</th><th>W2</th><th>O</th><th>Total</th><th>Tokens</th></tr>
+<tr><td>01</td><td>$0.001875</td><td>$0.030748</td><td>$0.027950</td><td>&mdash;</td><td><strong>$0.060573</strong></td><td>117,590</td></tr>
+<tr><td>02</td><td>$0.000189</td><td>$0.025799</td><td>$0.017156</td><td>$0.052025</td><td>$0.095169</td><td>187,101</td></tr>
+<tr><td>03</td><td>$0.000975</td><td>$0.013430</td><td>$0.013127</td><td>$0.016385</td><td>$0.043917</td><td>81,474</td></tr>
+<tr><td>04</td><td>$0.000080</td><td>$0.031233</td><td>$0.017239</td><td>$0.031567</td><td>$0.080119</td><td>145,171</td></tr>
+<tr><td>05</td><td>$0.000080</td><td>$0.039002</td><td>$0.017140</td><td>$0.108339</td><td>$0.164561</td><td>284,596</td></tr>
+<tr><td><strong>All</strong></td><td><strong>$0.003199</strong></td><td colspan="3"></td><td><strong>$0.444339</strong></td><td><strong>815,932</strong></td></tr>
+</table>
+<p>Attempt 01&rsquo;s two completed workers cost $0.058698 before its canary, matching the recorded
+&ldquo;~$0.0587&rdquo;. Across all five attempts the canaries cost $0.003199 and the paid sessions $0.441140.
+Token counts are the metric extractor&rsquo;s session totals (input + output + reasoning).</p>
+
+<h2>One-run observations (not conclusions)</h2>
+<ul>
+<li>DeepSeek found the semantic holder with find at rank 1 on the first query, then confirmed it with one grep;
+it also read the holder whole before editing.</li>
+<li>With three neutral files, DeepSeek chose a broad grep over find and reached the holder in 1.42 s; find was
+available and was listed by <code>start</code>, but was not required.</li>
+<li>The semantic O session ($0.108339, 168,650 tokens) is the largest single session here; the semantic cell is
+also the slowest (gate to final 324.006 s). With one run per shape, this is a fixture-difficulty observation,
+not a model or harness comparison.</li>
+<li>GLM ran one legacy cell only; its O session was cheaper than DeepSeek&rsquo;s legacy O ($0.016385 vs
+$0.052025). One run each: no cross-model conclusion.</li>
+</ul>
+
+<h2>Conclusions the apparatus supports</h2>
+<ul>
+<li>The path-binding fix holds: four completed cells ran W1, W2 and O, and every host worktree listing
+resolves with no prunable entries (<a href="../bench-spec.html#watch-worktreepath">watch-worktreepath</a>).</li>
+<li>H2 must score the selection cell, not the rejected history: a spec-correct retained history is not a
+failure (<a href="../bench-spec.html#watch-h2history">watch-h2history</a>).</li>
+<li>H7&rsquo;s opportunity is main-not-explicit, and the route is measurable without prescribing find: the
+semantic shape makes find useful, the neutral shape makes grep rational, and both are reported
+(<a href="../bench-spec.html#watch-semanticfind">watch-semanticfind</a>).</li>
+<li>H8&rsquo;s two spans are distinct and must be reported as such; overlap uses session starts. O continued
+after the final commit in every cell (<a href="../bench-spec.html#watch-h8field">watch-h8field</a>,
+<a href="../bench-spec.html#watch-h8overlap">watch-h8overlap</a>).</li>
+<li>Subcommand detection must match the lspec verb, not a query word: a find query containing
+&ldquo;start&rdquo; was double-counted before the fix (<a href="../bench-spec.html#watch-verbmatch">watch-verbmatch</a>).</li>
+</ul>
+
+<h2>Limits</h2>
+<p>One scored cell per model and shape; no baseline arm, no instantiation deck, and no repeated runs, so no
+model comparison or confidence interval is claimed. Cost is comparable only within one harness. Zed could not
+be driven and is recorded unavailable (<a href="../bench-spec.html#watch-fanoutzed">watch-fanoutzed</a>). The
+semantic fixture is synthetic: its distractors are plausible payroll-adjacent notes, and its paraphrased W2
+brief is one wording. The evidence is archived; no cell was corrected by hand.</p>
+</main></body></html>

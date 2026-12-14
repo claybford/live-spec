@@ -969,6 +969,8 @@ def forget_history():
         _BASELINES,
         _MERGE_SCANS,
         _PAR_DISP_MEMO,
+        _PAR_TREE_FILES,
+        _PAR_BLOBS,
         _SHALLOW,
         _HEADS,
         _TREES,
@@ -14564,6 +14566,11 @@ def _par_block_changes(base, parent):
 
 
 def _par_tree_files(tree):
+    cwd = os.getcwd()
+    key = (cwd, tree)
+    cached = _PAR_TREE_FILES.get(key)
+    if cached is not None:
+        return dict(cached)
     r = subprocess.run(
         ["git", "ls-tree", "--full-tree", "-r", "-z", tree], capture_output=True
     )
@@ -14575,16 +14582,118 @@ def _par_tree_files(tree):
             meta, path = ent.split(b"\t", 1)
             mode, _, oid = meta.decode().split()
             out[os.fsdecode(path)] = (mode, oid)
-    return out
+    _PAR_TREE_FILES[key] = out
+    return dict(out)
 
 
 def _par_blob(oid):
     if oid is None:
         return None
+    cwd = os.getcwd()
+    key = (cwd, oid)
+    cached = _PAR_BLOBS.get(key)
+    if cached is not None:
+        return cached
     r = subprocess.run(["git", "cat-file", "blob", oid], capture_output=True)
     if r.returncode:
         raise ParallelError(f"cannot read blob {oid[:12]}")
+    _PAR_BLOBS[key] = r.stdout
     return r.stdout
+
+
+_PAR_TREE_FILES = {}  # (cwd, tree argument) -> {path: (mode, oid)}
+_PAR_BLOBS = {}  # (cwd, blob oid) -> raw bytes
+
+
+def _par_blob_batch(oids):
+    """Read OIDS through one `cat-file --batch`, strictly parsing every
+    record. Any malformed response raises ParallelError so the caller can
+    fall back to the exact individual reads."""
+    wanted = list(dict.fromkeys(oids))
+    if not wanted:
+        return {}
+    r = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input="".join(oid + "\n" for oid in wanted).encode("ascii"),
+        capture_output=True,
+    )
+    if r.returncode:
+        raise ParallelError(
+            r.stderr.decode(errors="replace").strip() or "git cat-file --batch failed"
+        )
+    out, pos, got = r.stdout, 0, {}
+    for oid in wanted:
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        header = out[pos:nl].split()
+        pos = nl + 1
+        if len(header) != 3 or header[1] != b"blob":
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        try:
+            returned, size = header[0].decode("ascii"), int(header[2])
+        except (UnicodeDecodeError, ValueError):
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        if returned != oid:
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        data = out[pos : pos + size]
+        if len(data) != size:
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        pos += size
+        if pos >= len(out) or out[pos : pos + 1] != b"\n":
+            raise ParallelError(f"cannot read blob {oid[:12]}")
+        pos += 1
+        got[oid] = data
+    if out[pos:].strip():
+        raise ParallelError("git cat-file --batch returned extra data")
+    return got
+
+
+def _par_prefetch_blobs(T):
+    """One batch read of the blobs this disposition walk will need. Tree data
+    is already shared; individual reads remain the exact fallback."""
+    sides = ("base", 0, 1, "final")
+    oids = []
+
+    def add(side, path):
+        entry = T[side].get(path)
+        if entry and entry[0].startswith(("100", "120")):
+            oids.append(entry[1])
+
+    for i in (0, 1):
+        for path in set(T["base"]) | set(T[i]):
+            if T["base"].get(path) == T[i].get(path):
+                continue
+            for side in ("base", i, "final"):
+                add(side, path)
+    for path in T[0].keys() & T[1].keys() & T["base"].keys() & T["final"].keys():
+        entries = [T[side][path] for side in sides]
+        ids = [oid for _, oid in entries]
+        if (
+            not path.endswith((".html", ".htm"))
+            and len(set(ids)) == 4
+            and all(mode.startswith("100") for mode, _ in entries)
+        ):
+            for side in sides:
+                add(side, path)
+    wanted = list(dict.fromkeys(oids))
+    cwd = os.getcwd()
+    missing = [oid for oid in wanted if (cwd, oid) not in _PAR_BLOBS]
+    if not missing:
+        return
+    try:
+        got = _par_blob_batch(missing)
+    except ParallelError:
+        for oid in missing:
+            try:
+                _par_blob(oid)
+            except ParallelError:
+                # A prefetch may name a blob the walk would not actually
+                # read; the walk raises for it only if it truly needs it.
+                pass
+        return
+    for oid, data in got.items():
+        _PAR_BLOBS[(cwd, oid)] = data
 
 
 def _par_h(*parts):
@@ -14749,6 +14858,7 @@ def par_dispositions(parents, tree):
     T = {"base": _par_tree_files(bases[0] + "^{tree}"), "final": _par_tree_files(tree)}
     for i, p in enumerate(parents):
         T[i] = _par_tree_files(p + "^{tree}")
+    _par_prefetch_blobs(T)
     cache, changes = {}, {}
 
     def P(side, path):

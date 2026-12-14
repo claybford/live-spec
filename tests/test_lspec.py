@@ -12344,8 +12344,7 @@ class ParallelDispositionCache(unittest.TestCase):
         finally:
             index.unlink(missing_ok=True)
 
-    def test_symlink_submodule_empty_mode_and_block_shapes_are_identical(self):
-        self.reset()
+    def _shape_repo(self):
         page = lambda a, b: (
             '<html><body><main>\n<p id="a">%s</p>\n<p>%s</p>\n</main></body></html>\n'
             % (a, b)
@@ -12412,6 +12411,11 @@ class ParallelDispositionCache(unittest.TestCase):
             "shape right",
             cwd=self.d,
         ).strip()
+        return left, right, left_tree
+
+    def test_symlink_submodule_empty_mode_and_block_shapes_are_identical(self):
+        self.reset()
+        left, right, left_tree = self._shape_repo()
         with contextlib.chdir(self.d):
             cold, trees, blobs = self.observed(
                 lambda: lspec.par_dispositions([left, right], left_tree)
@@ -12433,6 +12437,139 @@ class ParallelDispositionCache(unittest.TestCase):
         )
         self.assertEqual(trees, [])
         self.assertEqual(blobs, [])
+
+    def launches(self, fn):
+        """Run FN and record the argv prefix of every subprocess it launches."""
+        calls, real = [], subprocess.run
+
+        def run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and cmd:
+                calls.append(tuple(str(part) for part in cmd))
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=run):
+            return fn(), calls
+
+    @staticmethod
+    def blob_reads(calls):
+        batch = [c for c in calls if c[:3] == ("git", "cat-file", "--batch")]
+        single = [c for c in calls if c[:3] == ("git", "cat-file", "blob")]
+        trees = [c for c in calls if c[:3] == ("git", "ls-tree", "--full-tree")]
+        return batch, single, trees
+
+    def test_cold_blob_reads_are_one_batch_and_a_hit_reads_no_objects(self):
+        """One cold walk launches a single cat-file --batch and no individual
+        blob reads; the later cache hit launches neither blob nor tree reads."""
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            cold, calls = self.launches(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        batch, single, trees = self.blob_reads(calls)
+        self.assertEqual(len(batch), 1, calls)
+        self.assertEqual(single, [], calls)
+        self.assertEqual(len(trees), 4, trees)
+        self.assertEqual(len(cold), 1, cold)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            again, calls = self.launches(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(self.blob_reads(calls), ([], [], []), calls)
+        self.assertEqual(
+            json.dumps(cold, sort_keys=True), json.dumps(again, sort_keys=True)
+        )
+        self.reset()
+        with mock.patch.object(lspec, "_par_prefetch_blobs", lambda T: None):
+            with contextlib.chdir(self.d):
+                individual, calls = self.launches(
+                    lambda: lspec.par_dispositions(self.parents, tree)
+                )
+        no_batch, singles, _ = self.blob_reads(calls)
+        self.assertEqual(no_batch, [], calls)
+        self.assertGreater(len(singles), len(batch), calls)
+        self.assertEqual(
+            json.dumps(cold, sort_keys=True), json.dumps(individual, sort_keys=True)
+        )
+
+    def test_batched_and_individual_reads_agree_on_every_disposition_shape(self):
+        """The batch must reproduce the individual-read answer for symlinks,
+        submodules, empty files, mode-only changes and mixed block shapes."""
+        left, right, left_tree = self._shape_repo()
+        self.reset()
+        with mock.patch.object(
+            lspec, "_par_blob_batch", side_effect=lspec.ParallelError("no batch")
+        ):
+            with contextlib.chdir(self.d):
+                individual, _, _ = self.observed(
+                    lambda: lspec.par_dispositions([left, right], left_tree)
+                )
+        self.reset()
+        with contextlib.chdir(self.d):
+            batched, calls = self.launches(
+                lambda: lspec.par_dispositions([left, right], left_tree)
+            )
+        self.assertEqual(
+            json.dumps(batched, sort_keys=True),
+            json.dumps(individual, sort_keys=True),
+        )
+        batch, single, _ = self.blob_reads(calls)
+        self.assertEqual(len(batch), 1, calls)
+        self.assertEqual(single, [], calls)
+
+    def test_malformed_batch_headers_raise_instead_of_answering(self):
+        oid = sh("git", "rev-parse", "HEAD:main.html", cwd=self.d).strip()
+        cases = [
+            b"",
+            oid.encode() + b" missing\n",
+            oid.encode() + b" tree 3\nabc\n",
+            oid.encode() + b" blob 3\nab\n",
+            (b"f" * 40) + b" blob 0\n\n",
+            oid.encode() + b" blob 3\nabc",
+            oid.encode() + b" blob 0\n\nextra\n",
+        ]
+        for stdout in cases:
+            done = subprocess.CompletedProcess(["git"], 0, stdout, b"")
+            with mock.patch.object(lspec.subprocess, "run", return_value=done):
+                with self.assertRaises(lspec.ParallelError, msg=stdout):
+                    lspec._par_blob_batch([oid])
+
+    def test_missing_blob_raises_the_same_error_with_or_without_batching(self):
+        missing, real = "1" * 40, self.shape_blob("present")
+
+        def tree(oid):
+            made = subprocess.run(
+                ["git", "mktree", "--missing"],
+                cwd=self.d,
+                input=("100644 blob %s\tmissing.txt\n" % oid).encode(),
+                capture_output=True,
+            )
+            if made.returncode:
+                self.skipTest("git mktree --missing unavailable")
+            return made.stdout.decode().strip()
+
+        base = sh("git", "commit-tree", tree(missing), "-m", "base", cwd=self.d).strip()
+        left_tree = tree(real)
+        left = sh(
+            "git", "commit-tree", left_tree, "-p", base, "-m", "left", cwd=self.d
+        ).strip()
+        right = sh(
+            "git", "commit-tree", tree(missing), "-p", base, "-m", "right", cwd=self.d
+        ).strip()
+        self.reset()
+        with contextlib.chdir(self.d):
+            with self.assertRaises(lspec.ParallelError) as batched:
+                lspec.par_dispositions([left, right], left_tree)
+        lspec.forget_history()
+        with mock.patch.object(
+            lspec, "_par_blob_batch", side_effect=lspec.ParallelError("no batch")
+        ):
+            with contextlib.chdir(self.d):
+                with self.assertRaises(lspec.ParallelError) as individual:
+                    lspec.par_dispositions([left, right], left_tree)
+        self.assertEqual(str(batched.exception), str(individual.exception))
+        self.assertIn(missing[:12], str(batched.exception))
 
 
 def gated(*answers):

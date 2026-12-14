@@ -10458,6 +10458,59 @@ class StartHooks(unittest.TestCase):
             self.assertTrue(os.access(hook, os.X_OK), name)
 
 
+class NativeGit(unittest.TestCase):
+    """Windows launcher shims are re-executed on every git call; the resolver
+    points PATH at the engine instead, and an escape hatch leaves PATH alone."""
+
+    def layout(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cmd = os.path.join(d, "Git", "cmd")
+        engine = os.path.join(d, "Git", "ucrt64", "bin")
+        os.makedirs(cmd)
+        os.makedirs(engine)
+        launcher = os.path.join(cmd, "git.exe")
+        real = os.path.join(engine, "git.exe")
+        Path(launcher).write_text("launcher")
+        Path(real).write_text("engine")
+        return cmd, engine, launcher, real
+
+    def test_launcher_path_is_replaced_by_the_engine(self):
+        cmd, engine, launcher, real = self.layout()
+        env = {"PATH": os.pathsep.join([cmd, "/usr/bin"])}
+        changed = lspec.configure_native_git(
+            windows=True, environ=env, which=lambda name, path=None: launcher
+        )
+        self.assertTrue(changed)
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], engine)
+        self.assertIn(cmd, env["PATH"].split(os.pathsep))
+
+    def test_an_engine_path_is_left_alone(self):
+        cmd, engine, launcher, real = self.layout()
+        env = {"PATH": engine}
+        changed = lspec.configure_native_git(
+            windows=True, environ=env, which=lambda name, path=None: real
+        )
+        self.assertFalse(changed)
+        self.assertEqual(env["PATH"], engine)
+
+    def test_escape_hatch_and_posix_are_noops(self):
+        cmd, engine, launcher, real = self.layout()
+        env = {"PATH": cmd, "LSPEC_NO_NATIVE_GIT": "1"}
+        self.assertFalse(
+            lspec.configure_native_git(
+                windows=True, environ=env, which=lambda name, path=None: launcher
+            )
+        )
+        self.assertEqual(env["PATH"], cmd)
+        env = {"PATH": cmd}
+        self.assertFalse(
+            lspec.configure_native_git(
+                windows=False, environ=env, which=lambda name, path=None: launcher
+            )
+        )
+
+
 class VersionNotice(unittest.TestCase):
     """start's live-spec version suggestion (portability.html dl-versioncheck)."""
 

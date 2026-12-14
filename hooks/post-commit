@@ -4,7 +4,19 @@
 # lspec post-commit: list files still uncommitted after this commit; print
 # nothing when there are none. The commit already succeeded. Uses the
 # committed checker, so working-tree edits to lspec.py cannot change it.
-root=$(git rev-parse --show-toplevel) || exit 0
+rev=$(git rev-parse --show-toplevel --absolute-git-dir HEAD:lspec.py) || exit 0
+NL='
+'
+root=${rev%%"$NL"*}
+rest=${rev#*"$NL"}
+gitdir=${rest%%"$NL"*}
+blob=${rest#*"$NL"}
+cache="$gitdir/lspec-$blob.py"
+if [ ! -f "$cache" ]; then
+  tmp="$cache.$$.py"
+  git show HEAD:lspec.py > "$tmp" 2>/dev/null || exit 0
+  mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
+fi
 cd "$root" || exit 0
 if [ -f "$root/hooks/python.sh" ]; then
   . "$root/hooks/python.sh"
@@ -23,7 +35,20 @@ if ! command -v lspec_python >/dev/null 2>&1; then
 fi
 py=$(lspec_python)
 # Preserve Git's selected index, including linked-worktree/alternate indexes.
-"$py" -c 'import subprocess, sys; source = subprocess.check_output(["git", "show", "HEAD:lspec.py"], text=True, encoding="utf-8"); sys.argv = ["lspec.py", "check", "--clean"]; exec(compile(source, "HEAD:lspec.py", "exec"), {"__name__": "__main__"})' || true
+LSPEC_TOOL_ROOT="$root" "$py" -c '
+import importlib.util, runpy, sys
+p = sys.argv[1]
+s = importlib.util.spec_from_file_location("lspec_tool", p)
+m = importlib.util.module_from_spec(s)
+s.loader.exec_module(m)
+a = ["lspec.py"] + sys.argv[2:]
+sys.argv = a
+f = getattr(m, "main", None)
+if f is None:
+    runpy.run_path(p, run_name="__main__")
+else:
+    raise SystemExit(f(a))
+' "$cache" check --clean || true
 # Embed the passages this commit changed, so lspec find answers at once
 # (live-spec.html#dl-find). Detached: the commit never waits on it. lspec.py
 # runs it under .venv when the selected Python lacks numpy, and skips without one.

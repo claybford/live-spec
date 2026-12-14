@@ -2923,14 +2923,22 @@ def attribution_failure(path, raw):
     )
 
 
+def tool_root():
+    """The directory holding this instance's tool set (util/, models/, hooks/).
+    A hook may load a bytecode-cached copy under .git; LSPEC_TOOL_ROOT names
+    the repository root so __file__-relative lookups still resolve there."""
+    return os.environ.get("LSPEC_TOOL_ROOT") or os.path.dirname(
+        os.path.abspath(globals().get("__file__") or "lspec.py")
+    )
+
+
 def required_tooling():
     """The instance's required files, directories and Python libraries, from
     util/required.json beside this tool: one declaration for checks, copies,
     imports and the one-command seeder. None means the set is not carried."""
     # A hook executes HEAD:lspec.py with no __file__; its working repository
     # root is then the tool's directory for this read.
-    tool = globals().get("__file__") or os.path.abspath("lspec.py")
-    path = os.path.join(os.path.dirname(os.path.abspath(tool)), "util", "required.json")
+    path = os.path.join(tool_root(), "util", "required.json")
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -9975,7 +9983,7 @@ class Embedder:
 
 def model_folder():
     """The model beside this lspec.py: the tool and its model share a revision."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), MODEL_DIR)
+    return os.path.join(tool_root(), MODEL_DIR)
 
 
 def model_problems(folder):
@@ -10340,13 +10348,13 @@ def copy_tool(root, dest):
             "copy the complete tool set from one live-spec commit"
         )
     copied = []
-    tool_root = os.path.dirname(os.path.abspath(__file__))
+    tool_dir = tool_root()
     for name in REQUIRED_TOOLING["files"] + REQUIRED_TOOLING["directories"]:
         # The executable, its manifest/utilities, hooks and pinned model all
         # come from the running tool's own revision, as the model always has;
         # the other paths come from the source repository root, as before.
         base = (
-            tool_root
+            tool_dir
             if name in ("lspec.py", "hooks") or name.startswith("util/")
             else root
         )

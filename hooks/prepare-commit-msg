@@ -6,19 +6,31 @@
 # Commit with `git commit --no-edit`. Install:
 #   ln -sf ../../hooks/prepare-commit-msg .git/hooks/prepare-commit-msg
 set -e
-root=$(git rev-parse --show-toplevel)
+# One rev-parse for the paths and the staged checker's blob; the blob-keyed
+# copy reuses Python's bytecode cache across hooks and commits.
+rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py)
+NL='
+'
+root=${rev%%"$NL"*}
+rest=${rev#*"$NL"}
+gitdir=${rest%%"$NL"*}
+rest=${rest#*"$NL"}
+index=${rest%%"$NL"*}
+blob=${rest#*"$NL"}
 case "$1" in
   # POSIX absolute, Windows drive-letter absolute, and UNC (\\server or //server)
   /* | [A-Za-z]:/* | [A-Za-z]:\\* | \\\\*) msg="$1" ;;
-  *)  msg="$root/$1" ;;
+  *) msg="$root/$1" ;;
 esac
-export GIT_DIR="$(git rev-parse --absolute-git-dir)"
-export GIT_INDEX_FILE="$(git rev-parse --path-format=absolute --git-path index)"
+export GIT_DIR="$gitdir"
+export GIT_INDEX_FILE="$index"
 export GIT_OPTIONAL_LOCKS=0
-tmp=$(mktemp -d "$GIT_DIR/lspec-hook.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-tool="$tmp/lspec.py"
-git -C "$root" show :lspec.py > "$tool" 2>/dev/null || tool="$root/lspec.py"
+cache="$gitdir/lspec-$blob.py"
+if [ ! -f "$cache" ]; then
+  tmp="$cache.$$.py"
+  git show :lspec.py > "$tmp"
+  mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
+fi
 cd "$root"
 if [ -f "$root/hooks/python.sh" ]; then
   . "$root/hooks/python.sh"
@@ -36,4 +48,17 @@ if ! command -v lspec_python >/dev/null 2>&1; then
   }
 fi
 py=$(lspec_python)
-"$py" "$tool" hook prepare-commit-msg "$msg" ${2:+"$2"}
+LSPEC_TOOL_ROOT="$root" "$py" -c '
+import importlib.util, runpy, sys
+p = sys.argv[1]
+s = importlib.util.spec_from_file_location("lspec_tool", p)
+m = importlib.util.module_from_spec(s)
+s.loader.exec_module(m)
+a = ["lspec.py"] + sys.argv[2:]
+sys.argv = a
+f = getattr(m, "main", None)
+if f is None:
+    runpy.run_path(p, run_name="__main__")
+else:
+    raise SystemExit(f(a))
+' "$cache" hook prepare-commit-msg "$msg" ${2:+"$2"}

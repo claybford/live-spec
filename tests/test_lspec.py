@@ -4765,6 +4765,35 @@ class HookIntegration(unittest.TestCase):
         self.assertNotIn("No such file or directory", result.stdout + result.stderr)
         self.assertNotIn("lspec_python: not found", result.stdout + result.stderr)
 
+    def test_hook_reuses_a_blob_keyed_tool_copy(self):
+        """The hooks share one blob-keyed copy, so Python's bytecode cache
+        survives across them and across commits."""
+        d = self.hrepo()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
+        cache = Path(gitdir, "lspec-%s.py" % blob)
+        self.assertTrue(cache.is_file())
+        self.assertEqual(
+            cache.read_text(encoding="utf-8"),
+            sh("git", "show", ":lspec.py", cwd=d),
+        )
+        before = cache.stat().st_mtime_ns
+        Path(d, "note.txt").write_text("note\n")
+        r = self.gcommit(d, "docs: note", add=["note.txt"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(Path(gitdir, "lspec-%s.py" % blob).stat().st_mtime_ns, before)
+
+    def test_tool_root_names_the_instance_beside_a_cached_copy(self):
+        """A copy loaded from .git still finds util/ and models/ in the
+        instance, not beside the cache file."""
+        d = self.track(tempfile.mkdtemp())
+        os.makedirs(os.path.join(d, "util"))
+        manifest = {"files": [], "directories": [], "python_libraries": {}}
+        Path(d, "util", "required.json").write_text(json.dumps(manifest))
+        with mock.patch.dict(os.environ, {"LSPEC_TOOL_ROOT": d}):
+            self.assertEqual(lspec.required_tooling(), manifest)
+            self.assertEqual(lspec.model_folder(), os.path.join(d, lspec.MODEL_DIR))
+
     def test_fix_without_a_watch_entry_gets_no_receipt(self):
         """S4: an artifact fix with a decision row but no watch entry."""
         d = self.hrepo()

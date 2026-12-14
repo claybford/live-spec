@@ -10435,6 +10435,115 @@ class Requests(unittest.TestCase):
             )
 
 
+class SessionBriefContinuity(unittest.TestCase):
+    """The brief is bound to the worktree that opened it
+    (portability.html#dl-session): another worktree, or a linked repository
+    reading through a pointer, may learn it exists but not read its task text
+    or write it; clear prunes the pointers the home recorded."""
+
+    def open_brief(self, d, intent="event", done="integrated"):
+        rc, out = cli(
+            d, "session", "open", "--intent", intent, "--done", done, "--next", "step"
+        )
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def worktree(self, d):
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)  # git worktree add creates the path itself
+        sh("git", "worktree", "add", "-q", wt, "HEAD", cwd=d)
+        return wt
+
+    def test_opening_worktree_prints_the_brief_in_full(self):
+        needs_git()
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open_brief(d)
+        rc, out = cli(d, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("intent: event", out)
+        self.assertIn("done: integrated", out)
+
+    def test_second_worktree_sees_only_that_a_brief_exists(self):
+        needs_git()
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open_brief(d)
+        wt = self.worktree(d)
+        rc, out = cli(wt, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("intent: event", out)
+        rc, out = cli(wt, "session", "show", "--adopt")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("intent: event", out)
+        self.assertIn("read-only", out)
+
+    def test_linked_repository_sees_only_that_a_brief_exists(self):
+        needs_git()
+        home = repo()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        other = repo()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        self.open_brief(home)
+        rc, out = cli(home, "session", "link", other)
+        self.assertEqual(rc, 0, out)
+        rc, out = cli(other, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("intent: event", out)
+
+    def test_a_mismatched_brief_refuses_writes(self):
+        needs_git()
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open_brief(d)
+        wt = self.worktree(d)
+        rc, out = cli(wt, "session", "note", "--next", "hijack")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("belongs to another session", out)
+        rc, out = cli(wt, "session", "clear")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("belongs to another session", out)
+        rc, out = cli(d, "session", "note", "--next", "mine")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("mine", cli(d, "start")[1])
+
+    def test_clear_prunes_the_linked_pointer(self):
+        needs_git()
+        home = repo()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        other = repo()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        self.open_brief(home)
+        rc, out = cli(home, "session", "link", other)
+        self.assertEqual(rc, 0, out)
+        pointer = Path(
+            sh("git", "rev-parse", "--absolute-git-dir", cwd=other).strip(),
+            "lspec",
+            "session-home",
+        )
+        self.assertTrue(pointer.exists())
+        rc, out = cli(home, "session", "clear")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(pointer.exists())
+
+    def test_a_brief_without_a_token_is_another_session(self):
+        needs_git()
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open_brief(d)
+        path = state_file(d, "session.json")
+        data = json.loads(path.read_text())
+        data.pop("session", None)
+        path.write_text(json.dumps(data))
+        rc, out = cli(d, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("intent: event", out)
+
+
 class StartHooks(unittest.TestCase):
     def test_start_reports_missing_or_old_hooks(self):
         d = repo()
@@ -16062,7 +16171,7 @@ class SessionContinuity(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("next: run the focused suite", out)
 
-    def test_a_participating_repo_reads_the_home_through_one_pointer(self):
+    def test_a_participating_repo_reaches_the_home_only_by_explicit_adoption(self):
         a, b = repo(), repo()
         self.addCleanup(shutil.rmtree, a, ignore_errors=True)
         self.addCleanup(shutil.rmtree, b, ignore_errors=True)
@@ -16071,13 +16180,20 @@ class SessionContinuity(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.brief(b).exists())
         self.assertTrue(self.brief(b, "session-home").exists())
+        # A different worktree's brief is not read as this session's.
         rc, out = cli(b, "session", "show")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("recover across repositories", out)
+        rc, out = cli(b, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("next: run the focused suite", out)
+        # Explicit adoption reads it, read-only.
+        rc, out = cli(b, "session", "show", "--adopt")
         self.assertEqual(rc, 0, out)
         self.assertIn("recover across repositories", out)
         self.assertIn(str(self.brief(a)), out)
-        rc, out = cli(b, "start")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("next: run the focused suite", out)
 
     def test_mirrored_tracking_policy_is_recorded_and_enforced_regardless(self):
         u, d = upstream(), importer()

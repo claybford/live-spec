@@ -6708,6 +6708,28 @@ def _read_json_file(path):
         return None
 
 
+def _session_token():
+    """The worktree's session token if one exists; never creates it. This is
+    the local identity `session open` records, so a brief is adopted only by
+    the worktree that opened it (dl-session)."""
+    if os.environ.get("LSPEC_SESSION"):
+        return os.environ["LSPEC_SESSION"]
+    try:
+        with open(state_path("session")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def session_adopted(data):
+    """True when the current worktree opened this brief. A different worktree
+    of the same repository, a linked repository reading through a pointer, or
+    a brief with no recorded token is another session's: it may only learn the
+    brief exists (dl-session)."""
+    owner = (data or {}).get("session")
+    return bool(owner) and owner == _session_token()
+
+
 def session_load():
     """-> (path, data, origin, problem). One hop only: a pointer names the home."""
     home = session_home_path()
@@ -6850,6 +6872,12 @@ def session_start_lines():
         ]
     if data is None:
         return []
+    if not session_adopted(data):
+        return [
+            f"SESSION — another session's brief exists at {path} "
+            "(task state, not spec; opt-in)",
+            "  read it explicitly: python3 lspec.py session show --adopt",
+        ]
     return session_lines(data, session_stale(data), path)
 
 
@@ -6859,6 +6887,11 @@ def session_finish_line():
         return f"SESSION — {problem}; finish does not clear it"
     if data is None:
         return ""
+    if not session_adopted(data):
+        return (
+            f"SESSION — another session's brief remains at {path} "
+            "(task state, not spec); finish never clears it"
+        )
     task = data.get("task") or {}
     return (
         f"SESSION — an active brief remains at {path} (task state, not spec); "
@@ -6877,9 +6910,19 @@ def session_show(_args):
             "SESSION — none (opt-in: python3 lspec.py session open --intent TEXT --done TEXT)"
         )
         return 0
+    adopted = session_adopted(data)
+    if not adopted and not getattr(_args, "adopt", False):
+        print(
+            f"SESSION — another session's brief exists at {path} "
+            "(task state, not spec; opt-in)"
+        )
+        print("  read it explicitly: python3 lspec.py session show --adopt")
+        return 0
     if getattr(_args, "json", False):
         print(json.dumps(data, sort_keys=True, indent=2))
         return 0
+    if not adopted:
+        print(f"SESSION — showing another session's brief at {path} (read-only)")
     for line in session_lines(data, session_stale(data), path):
         print(line)
     print(f"  origin: {origin}")
@@ -6976,6 +7019,13 @@ def session_note(args):
             file=sys.stderr,
         )
         return 2 if problem else 1
+    if not session_adopted(data):
+        print(
+            f"lspec session note: the brief at {path} belongs to another session; "
+            "this worktree may only read it (session show --adopt)",
+            file=sys.stderr,
+        )
+        return 2
     task = data.setdefault("task", {})
     for key in ("intent", "done", "next"):
         value = getattr(args, key, None)
@@ -7037,6 +7087,33 @@ def session_clear(_args):
     home = session_home_path()
     ptr = session_pointer_path()
     if os.path.exists(home):
+        data = _read_json_file(home)
+        # An unreadable brief cannot mislead anyone; allow removing it. A
+        # readable brief is cleared only by the worktree that opened it.
+        if data is not None and not session_adopted(data):
+            print(
+                f"lspec session clear: the brief at {home} belongs to another "
+                "session; clear it from its home",
+                file=sys.stderr,
+            )
+            return 2
+        for target in (data or {}).get("linked") or []:
+            try:
+                common = git("rev-parse", "--git-common-dir", cwd=target).strip()
+            except (RuntimeError, OSError):
+                continue
+            linked_ptr = os.path.join(
+                os.path.abspath(os.path.join(target, common)),
+                "lspec",
+                "session-home",
+            )
+            if os.path.isfile(linked_ptr) and (_read_json_file(linked_ptr) or {}).get(
+                "home"
+            ) == os.path.abspath(home):
+                try:
+                    os.unlink(linked_ptr)
+                except OSError:
+                    pass
         try:
             os.unlink(home)
         except OSError as exc:
@@ -7076,6 +7153,14 @@ def session_link(args):
             "lspec session link: no brief here; run session open first", file=sys.stderr
         )
         return 2
+    data = _read_json_file(home)
+    if data is not None and not session_adopted(data):
+        print(
+            f"lspec session link: the brief at {home} belongs to another "
+            "session; link from its home",
+            file=sys.stderr,
+        )
+        return 2
     if not args.path:
         print("lspec session link: name the participating repository", file=sys.stderr)
         return 2
@@ -7103,6 +7188,12 @@ def session_link(args):
         os.path.join(common, "lspec", "session-home"),
         {"format": "lspec-session-pointer-1", "home": os.path.abspath(home)},
     )
+    if data is not None:
+        linked = data.setdefault("linked", [])
+        if target not in linked:
+            linked.append(target)
+            data["updated"] = now_iso()
+            write_json(home, data)
     print(f"SESSION — linked {target} to {home}")
     return 0
 
@@ -13030,15 +13121,21 @@ git dir's lspec state, one home and one-hop pointers from participating repos.
 Design facts stay in specs and commits; the brief may be stale and is never
 evidence for a commit.
 
+The brief records the session token of the worktree that opened it. `start`,
+`show`, `note`, `clear` and `link` treat a different worktree, or a linked
+repository reading through a pointer, as another session: it may only be told
+the brief exists. `show --adopt` reads that other brief explicitly, read-only.
+
   open   create the brief here (--intent, --done, optional --next and --repo)
-  show   print it; --json for the raw file
+  show   print it; --json for the raw file; --adopt to read another session's
   note   append one next action, pending interpretation, change, or repo;
          --refresh re-derives bases and import settings
-  link   write a one-hop pointer into another repository
-  clear  delete the home brief (only the home may clear it)
+  link   write a one-hop pointer into another repository and record it
+  clear  delete the home brief and the pointers it recorded (home only)
 
-`start` prints an existing brief and marks moved bases or import settings
-stale; `finish` reports it and never deletes it. `lspec session` alone adds no
+`start` prints an existing brief in full only where it was opened, and marks
+moved bases or import settings stale; elsewhere it says another session's brief
+exists. `finish` reports it and never deletes it. `lspec session` alone adds no
 state and prints nothing for an ordinary solo start.
 """,
     "import": """\
@@ -20032,6 +20129,11 @@ def main(argv):
         "--refresh", action="store_true", help="re-derive bases and import settings"
     )
     se.add_argument("--json", action="store_true", help="show: the raw brief")
+    se.add_argument(
+        "--adopt",
+        action="store_true",
+        help="show: read another session's brief explicitly, read-only",
+    )
     add_main(se)
     vi = sub.add_parser(
         "verify-integration",

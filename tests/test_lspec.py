@@ -12013,6 +12013,428 @@ class ParallelDispositions(unittest.TestCase):
             self.assertTrue(lspec.par_dispositions([left, right], right))
 
 
+class ParallelDispositionCache(unittest.TestCase):
+    """A historical merge's disposition computation is immutable and is
+    memoized under its complete identity in merge.json (dl-scanmemo,
+    diag-gatecost): a later process, or a scan after HEAD advanced, reuses it
+    without reading the merge's trees or blobs again."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "core.hooksPath=/dev/null",
+    )
+
+    def setUp(self):
+        self.d = repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        d, G = self.d, self.G
+        self.base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.base_motor = Path(d, "motor.html").read_text()
+        sh(*G, "checkout", "-q", "-b", "x", cwd=d)
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: x")
+        self.left = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*G, "checkout", "-q", "-b", "y", self.base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: y")
+        self.right = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*G, "checkout", "-q", "x", cwd=d)
+        sh(*G, "merge", "-q", "--no-ff", "-m", "docs: merge y", "y", cwd=d)
+        self.merge = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.parents = [self.left, self.right]
+        self.tree = sh("git", "rev-parse", self.merge + "^{tree}", cwd=d).strip()
+
+    def cache_path(self):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=self.d).strip()
+        return Path(gd, "lspec", "merge.json")
+
+    def reset(self):
+        """Forget every in-process memo, delete merge.json, and forget again:
+        the next call is a cold process."""
+        lspec.forget_history()
+        self.cache_path().unlink(missing_ok=True)
+        lspec.forget_history()
+
+    def observed(self, fn):
+        """Run FN and count the disposition tree and blob reads it makes."""
+        trees, blobs = [], []
+        real_tree, real_blob = lspec._par_tree_files, lspec._par_blob
+
+        def tree(t):
+            trees.append(t)
+            return real_tree(t)
+
+        def blob(oid):
+            blobs.append(oid)
+            return real_blob(oid)
+
+        with mock.patch.object(
+            lspec, "_par_tree_files", side_effect=tree
+        ), mock.patch.object(lspec, "_par_blob", side_effect=blob):
+            return fn(), trees, blobs
+
+    def dropped_tree(self):
+        """The merge tree with the second parent's motor change reverted: one
+        parent change the candidate drops."""
+        old = Path(self.d, "motor.html").read_text()
+        try:
+            Path(self.d, "motor.html").write_text(self.base_motor)
+            sh("git", "add", "motor.html", cwd=self.d)
+            return sh("git", "write-tree", cwd=self.d).strip()
+        finally:
+            Path(self.d, "motor.html").write_text(old)
+            sh("git", "add", "motor.html", cwd=self.d)
+
+    def test_cached_result_is_identical_and_reads_no_trees_or_blobs(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            cold, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertTrue(trees, cold)
+        self.assertTrue(blobs, cold)
+        self.assertEqual(len(cold), 1, cold)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            again, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(
+            json.dumps(cold, sort_keys=True), json.dumps(again, sort_keys=True)
+        )
+        self.assertEqual(trees, [])
+        self.assertEqual(blobs, [])
+
+    def test_moved_head_keeps_the_historical_entry(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            cold, _, _ = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        lspec.forget_history()
+        commit(self.d, "docs: advance")
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            again, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(
+            json.dumps(cold, sort_keys=True), json.dumps(again, sort_keys=True)
+        )
+        self.assertEqual(trees, [])
+        self.assertEqual(blobs, [])
+
+    def test_scanner_reuses_after_head_advance(self):
+        self.reset()
+        with contextlib.chdir(self.d):
+            _, trees, blobs = self.observed(
+                lambda: lspec.MergeScanner("main.html").scan(self.merge)
+            )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+        lspec.forget_history()
+        commit(self.d, "docs: advance")
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            _, trees, blobs = self.observed(
+                lambda: lspec.MergeScanner("main.html").scan("HEAD")
+            )
+        self.assertEqual(trees, [])
+        self.assertEqual(blobs, [])
+
+    def test_identity_names_base_order_tree_tool_and_environment(self):
+        base, left, right, tree = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        with mock.patch.object(
+            lspec, "par_object_environment_tag", return_value="objects"
+        ):
+            key = lspec.par_disposition_key(base, [left, right], tree)
+            self.assertNotEqual(
+                key, lspec.par_disposition_key("e" * 40, [left, right], tree)
+            )
+            self.assertNotEqual(
+                key, lspec.par_disposition_key(base, [right, left], tree)
+            )
+            self.assertNotEqual(
+                key, lspec.par_disposition_key(base, [left, "e" * 40], tree)
+            )
+            self.assertNotEqual(
+                key, lspec.par_disposition_key(base, [left, right], "e" * 40)
+            )
+            with mock.patch.object(lspec, "parser_tag", return_value="other"):
+                self.assertNotEqual(
+                    key, lspec.par_disposition_key(base, [left, right], tree)
+                )
+            with mock.patch.object(lspec, "_PAR_DISPOSITION_SCHEMA", "other"):
+                self.assertNotEqual(
+                    key, lspec.par_disposition_key(base, [left, right], tree)
+                )
+            with mock.patch.object(sys, "getfilesystemencoding", return_value="ascii"):
+                self.assertNotEqual(
+                    key, lspec.par_disposition_key(base, [left, right], tree)
+                )
+        with mock.patch.object(
+            lspec, "par_object_environment_tag", return_value="other-objects"
+        ):
+            self.assertNotEqual(
+                key, lspec.par_disposition_key(base, [left, right], tree)
+            )
+
+    def test_parent_order_candidate_tree_and_tool_miss(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            _, _, _ = self.observed(lambda: lspec.par_dispositions(self.parents, tree))
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            _, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(list(reversed(self.parents)), tree)
+            )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            _, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, self.tree)
+            )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+        lspec.forget_history()
+        with mock.patch.object(lspec, "parser_tag", return_value="other-tool"):
+            with contextlib.chdir(self.d):
+                _, trees, blobs = self.observed(
+                    lambda: lspec.par_dispositions(self.parents, tree)
+                )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+
+    def test_base_miss(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            self.observed(lambda: lspec.par_dispositions(self.parents, tree))
+        lspec.forget_history()
+        real = lspec._pgit
+
+        def pgit(*args, **kw):
+            if args[:2] == ("merge-base", "--all"):
+                return self.left + "\n"
+            return real(*args, **kw)
+
+        with mock.patch.object(lspec, "_pgit", side_effect=pgit):
+            with contextlib.chdir(self.d):
+                _, trees, blobs = self.observed(
+                    lambda: lspec.par_dispositions(self.parents, tree)
+                )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+
+    def test_malformed_and_stale_entries_recompute(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with contextlib.chdir(self.d):
+            cold, _, _ = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        expected = json.dumps(cold, sort_keys=True)
+
+        lspec.forget_history()
+        self.cache_path().write_text("{")
+        with contextlib.chdir(self.d):
+            bad, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(json.dumps(bad, sort_keys=True), expected)
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+
+        lspec.forget_history()
+        data = json.loads(self.cache_path().read_text())
+        entry = next(iter(data["dispositions"].values()))
+        entry["digest"] = "0" * 64
+        self.cache_path().write_text(json.dumps(data))
+        with contextlib.chdir(self.d):
+            stale, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(json.dumps(stale, sort_keys=True), expected)
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+
+        lspec.forget_history()
+        data = json.loads(self.cache_path().read_text())
+        data["tool"] = "other-tool"
+        self.cache_path().write_text(json.dumps(data))
+        with contextlib.chdir(self.d):
+            foreign, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(json.dumps(foreign, sort_keys=True), expected)
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+
+    def test_write_failure_cannot_change_answers(self):
+        self.reset()
+        tree = self.dropped_tree()
+        with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+            with contextlib.chdir(self.d):
+                result, _, _ = self.observed(
+                    lambda: lspec.par_dispositions(self.parents, tree)
+                )
+            lspec.flush_merges()  # best effort, never raises
+        self.assertEqual(len(result), 1, result)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            again, _, _ = self.observed(
+                lambda: lspec.par_dispositions(self.parents, tree)
+            )
+        self.assertEqual(
+            json.dumps(result, sort_keys=True), json.dumps(again, sort_keys=True)
+        )
+
+    def shape_blob(self, data):
+        return subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.d,
+            input=data,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+    def shape_tree(self, entries):
+        index = Path(self.d, "shape.index")
+        env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        try:
+            subprocess.run(
+                ["git", "read-tree", "--empty"],
+                cwd=self.d,
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            for mode, oid, path in entries:
+                subprocess.run(
+                    [
+                        "git",
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"{mode},{oid},{path}",
+                    ],
+                    cwd=self.d,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                )
+            return subprocess.run(
+                ["git", "write-tree"],
+                cwd=self.d,
+                env=env,
+                text=True,
+                check=True,
+                capture_output=True,
+            ).stdout.strip()
+        finally:
+            index.unlink(missing_ok=True)
+
+    def test_symlink_submodule_empty_mode_and_block_shapes_are_identical(self):
+        self.reset()
+        page = lambda a, b: (
+            '<html><body><main>\n<p id="a">%s</p>\n<p>%s</p>\n</main></body></html>\n'
+            % (a, b)
+        )
+        base_page = self.shape_blob(page("base a", "base block"))
+        left_page = self.shape_blob(page("left a", "base block"))
+        right_page = self.shape_blob(page("base a", "right block"))
+        empty = self.shape_blob("")
+        filled = self.shape_blob("filled")
+        p2empty = self.shape_blob("p2")
+        target_a = self.shape_blob("target-a")
+        target_left = self.shape_blob("target-left")
+        target_right = self.shape_blob("target-right")
+        one = self.shape_blob("one")
+        old = self.shape_blob("old")
+        gone = self.shape_blob("gone")
+        base_tree = self.shape_tree(
+            [
+                ("100644", base_page, "page.html"),
+                ("100644", empty, "empty.txt"),
+                ("120000", target_a, "link"),
+                ("160000", self.base, "sub"),
+                ("100644", one, "exe.txt"),
+                ("100644", old, "old.txt"),
+                ("100644", gone, "gone.txt"),
+            ]
+        )
+        base = sh(
+            "git", "commit-tree", base_tree, "-m", "shape base", cwd=self.d
+        ).strip()
+        sub1 = sh("git", "commit-tree", base_tree, "-m", "sub1", cwd=self.d).strip()
+        sub2 = sh("git", "commit-tree", base_tree, "-m", "sub2", cwd=self.d).strip()
+        left_tree = self.shape_tree(
+            [
+                ("100644", left_page, "page.html"),
+                ("100644", filled, "empty.txt"),
+                ("120000", target_left, "link"),
+                ("160000", sub1, "sub"),
+                ("100755", one, "exe.txt"),
+                ("100644", old, "new.txt"),
+                ("100644", gone, "gone.txt"),
+            ]
+        )
+        right_tree = self.shape_tree(
+            [
+                ("100644", right_page, "page.html"),
+                ("100644", p2empty, "empty.txt"),
+                ("120000", target_right, "link"),
+                ("160000", sub2, "sub"),
+                ("100644", one, "exe.txt"),
+                ("100644", old, "old.txt"),
+            ]
+        )
+        left = sh(
+            "git", "commit-tree", left_tree, "-p", base, "-m", "shape left", cwd=self.d
+        ).strip()
+        right = sh(
+            "git",
+            "commit-tree",
+            right_tree,
+            "-p",
+            base,
+            "-m",
+            "shape right",
+            cwd=self.d,
+        ).strip()
+        with contextlib.chdir(self.d):
+            cold, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions([left, right], left_tree)
+            )
+        self.assertTrue(trees)
+        self.assertTrue(blobs)
+        passages = {q["passage"] for q in cold}
+        self.assertIn("(symlink target)", passages)
+        self.assertIn("(submodule commit)", passages)
+        self.assertIn("(file)", passages)
+        self.assertTrue(any(p.startswith("(text") for p in passages), passages)
+        lspec.forget_history()
+        with contextlib.chdir(self.d):
+            again, trees, blobs = self.observed(
+                lambda: lspec.par_dispositions([left, right], left_tree)
+            )
+        self.assertEqual(
+            json.dumps(cold, sort_keys=True), json.dumps(again, sort_keys=True)
+        )
+        self.assertEqual(trees, [])
+        self.assertEqual(blobs, [])
+
+
 def gated(*answers):
     """A digest-valid gate receipt naming ANSWERS, as a commit-body suffix."""
     return (

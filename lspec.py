@@ -952,6 +952,8 @@ _BASELINES = {}  # (root, head, boundaries) -> {key: entry}; mirrors history.jso
 def forget_history():
     """Drop every in-process memo (tests and tools that rewrite history);
     the parse cache is written out first, as at process exit."""
+    global _PAR_OBJECT_ENV
+    _PAR_OBJECT_ENV = None
     flush_specs()
     flush_baselines()
     flush_merges()
@@ -966,6 +968,7 @@ def forget_history():
         _FLOORS,
         _BASELINES,
         _MERGE_SCANS,
+        _PAR_DISP_MEMO,
         _SHALLOW,
         _HEADS,
         _TREES,
@@ -14621,6 +14624,106 @@ def _par_disjoint_text(base, left, right, final):
     return b"".join(result) == final
 
 
+# ---- per-merge disposition memo --------------------------------------------
+# par_dispositions reads every tree and blob a merge's parents and candidate
+# name. A historical merge's inputs never change, so memoize its immutable
+# result under the complete identity of that computation: schema, merge base,
+# ordered parents, candidate tree, parser/tool and the ambient Git object
+# environment. HEAD is deliberately absent: advancing it must not discard a
+# historical merge. Main/collection are absent because this function reads
+# only these trees; file modes ride in the trees. Transaction state, deletable
+# (dl-scanmemo, diag-gatecost).
+
+_PAR_DISPOSITION_SCHEMA = "dispositions-v1"
+_PAR_DISPOSITION_LIMIT = 128
+
+_PAR_OBJECT_ENV = None
+
+
+def par_object_environment_tag():
+    """The ambient Git object reads that tree ids alone do not name. Replace
+    refs may change what an otherwise identical object id means; the object
+    format and GIT_NO_REPLACE_OBJECTS choose which reads apply. Once per
+    process; forget_history clears it."""
+    global _PAR_OBJECT_ENV
+    if _PAR_OBJECT_ENV is None:
+        fmt = _pgit("rev-parse", "--show-object-format", check=False)
+        replace = _pgit(
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/replace",
+            check=False,
+        )
+        _PAR_OBJECT_ENV = _pdigest(
+            dict(
+                format=fmt.stdout.strip() if not fmt.returncode else "",
+                replace=replace.stdout.strip() if not replace.returncode else "",
+                no_replace=os.environ.get("GIT_NO_REPLACE_OBJECTS", ""),
+            )
+        )
+    return _PAR_OBJECT_ENV
+
+
+def par_disposition_key(base, parents, tree):
+    """The complete identity of one par_dispositions computation. Parent order
+    is preserved; HEAD is not here."""
+    return "\0".join(
+        (
+            _PAR_DISPOSITION_SCHEMA,
+            parser_tag(),
+            sys.version,
+            sys.platform,
+            sys.getfilesystemencoding(),
+            sys.getfilesystemencodeerrors(),
+            par_object_environment_tag(),
+            base,
+            *parents,
+            tree,
+        )
+    )
+
+
+def disposition_store():
+    store = merge_store()
+    entries = store.get("dispositions")
+    if not isinstance(entries, dict):
+        entries = {}
+        store["dispositions"] = entries
+    return entries
+
+
+def cached_par_dispositions(key):
+    """RESULT for KEY when the stored entry is intact and this schema, else
+    None. A malformed entry is a miss, never an answer."""
+    entry = disposition_store().get(key)
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("schema") != _PAR_DISPOSITION_SCHEMA:
+        return None
+    result, digest = entry.get("result"), entry.get("digest")
+    if not isinstance(result, list) or not isinstance(digest, str):
+        return None
+    if _pdigest(result) != digest:
+        return None
+    return json.loads(json.dumps(result))
+
+
+def store_par_dispositions(key, result):
+    """Record RESULT for KEY; merge.json is written by flush_merges. Bounded
+    to 128 entries; dropping one costs a walk, never an answer."""
+    if not isinstance(key, str):
+        raise TypeError(f"disposition memo key must be a str, not {type(key).__name__}")
+    entries = disposition_store()
+    entries[key] = dict(
+        schema=_PAR_DISPOSITION_SCHEMA,
+        digest=_pdigest(result),
+        result=json.loads(json.dumps(result)),
+    )
+    while len(entries) > _PAR_DISPOSITION_LIMIT:
+        entries.pop(next(iter(entries)))
+    _MERGE_DIRTY.add(merge_cache_path())
+
+
 def par_dispositions(parents, tree):
     """Every change a parent made since the merge base that TREE does not keep
     (dl-par-dispose). Question ids come from the change alone, so either parent
@@ -14639,6 +14742,10 @@ def par_dispositions(parents, tree):
     bases = _pgit("merge-base", "--all", parents[0], parents[1]).split()
     if len(bases) != 1:
         raise ParallelError(f"exactly one merge base is required, found {len(bases)}")
+    key = par_disposition_key(bases[0], parents, tree)
+    cached = cached_par_dispositions(key)
+    if cached is not None:
+        return cached
     T = {"base": _par_tree_files(bases[0] + "^{tree}"), "final": _par_tree_files(tree)}
     for i, p in enumerate(parents):
         T[i] = _par_tree_files(p + "^{tree}")
@@ -14771,6 +14878,7 @@ def par_dispositions(parents, tree):
             digest=_par_h("evidence", qid, ft),
         )
         out.append(q)
+    store_par_dispositions(key, out)
     return out
 
 

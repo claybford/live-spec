@@ -734,14 +734,18 @@ def git(*args, check=True, cwd=None):
 
 
 # ---- per-process repository discovery memo -------------------------------
-# Root, git dir, git paths, HEAD's branch, config values and remote names are
-# read-only facts about one checkout at one effective cwd and environment.
-# Each is memoized per process under those inputs. Every file whose content can
-# change an answer (HEAD and its ref, packed-refs, MERGE_HEAD, shallow, and the
-# config files Git reports) is fingerprinted, so a process that chdirs, edits
-# .git/config, changes a relevant environment variable or rewrites a ref sees a
-# fresh answer. Network reads and board/claim ownership are never memoized
-# here. forget_discovery() clears the whole layer; forget_history() calls it.
+# Root, git dir, git paths, HEAD's branch, config values and configured remote
+# names are read-only facts about one checkout at one effective cwd and
+# environment. Each is memoized per process under those inputs. The files Git
+# rewrites when an answer moves — HEAD and its ref plus packed-refs (the ref
+# files in the common dir), shallow, and the config files Git reports — are
+# fingerprinted, so a process that chdirs, edits .git/config, changes a
+# relevant environment variable or rewrites a ref sees a fresh answer. Config
+# values are not memoized at all when an include/includeIf directive appears,
+# because a conditional include can become active without any watched file
+# changing. MERGE_HEAD, network reads, the push remote and board/claim
+# ownership are read fresh, never memoized here. forget_discovery() clears the
+# whole layer; forget_history() calls it.
 
 _DISCOVERY_ENV = (
     "GIT_DIR",
@@ -766,8 +770,15 @@ _DISCOVERY_ENV = (
 
 
 def _repo_env_tag():
-    """The environment Git discovery and config reads depend on."""
-    return tuple((name, os.environ.get(name)) for name in _DISCOVERY_ENV)
+    """The environment Git discovery and config reads depend on, including any
+    numbered ``GIT_CONFIG_KEY_n``/``GIT_CONFIG_VALUE_n`` Git was given."""
+    numbered = sorted(
+        name
+        for name in os.environ
+        if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    )
+    names = _DISCOVERY_ENV + tuple(numbered)
+    return tuple((name, os.environ.get(name)) for name in names)
 
 
 def _stat_fp(path):
@@ -787,9 +798,6 @@ _REMOTES = {}  # (cwd, env, config generation) -> [remote name]
 _BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
 _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
-_COMMIT_SHAS = {}  # (root, env, hex object name) -> resolved commit (hits only)
-_PUSH_REMOTES = {}  # (cwd, env, config generation, branch) -> push remote
-_HEXISH = re.compile(r"[0-9a-fA-F]{4,40}")
 
 
 def _git_path_raw(name):
@@ -943,9 +951,13 @@ def _config_key(key):
 
 def _config_snapshot():
     """{values, files, env, gen} from one `git config --list --show-origin
-    --null`, or None when the listing cannot be parsed. Rebuilt when the cwd,
-    the discovery environment or any watched config file changes. Last value
-    wins, as `git config --get` returns it; a valueless record is `true`."""
+    --null`, or None when the listing cannot be parsed or carries an
+    include/includeIf directive. Rebuilt when the cwd, the discovery
+    environment or any watched config file changes. Last value wins, as
+    `git config --get` returns it; both an empty value and a valueless record
+    read as `""`. An include can become active, or gain a value, without any
+    watched file changing, so such a listing is never memoized: config_get
+    falls back to `git config --get`."""
     global _CONFIG_SNAP, _CONFIG_GEN
     cwd, env = os.getcwd(), _repo_env_tag()
     snap = _CONFIG_SNAP
@@ -972,6 +984,7 @@ def _config_snapshot():
     if len(items) < 2 or items[-1] != "":
         return None  # an unfamiliar shape: never memoize a guess
     values, origins = {}, set()
+    includes = False
     for i in range(0, len(items) - 1, 2):
         origin, record = items[i], items[i + 1]
         if not origin.startswith(
@@ -981,9 +994,13 @@ def _config_snapshot():
         key, sep, value = record.partition("\n")
         if not key:
             return None
-        values[_config_key(key)] = value if sep else "true"
+        norm = _config_key(key)
+        values[norm] = value if sep else ""
+        includes = includes or norm[0] in ("include", "includeif")
         if origin.startswith("file:") and origin[5:]:
             origins.add(os.path.abspath(origin[5:]))
+    if includes:
+        return None
     _CONFIG_GEN += 1
     _CONFIG_SNAP = dict(
         cwd=cwd,
@@ -1028,8 +1045,6 @@ def forget_discovery():
         _BRANCHES,
         _SHALLOW_PROBES,
         _OBJECT_EXISTS,
-        _COMMIT_SHAS,
-        _PUSH_REMOTES,
     ):
         memo.clear()
 
@@ -1414,14 +1429,40 @@ def parsed_blob(root, oid, path, keep=False):
 _HEADS = {}  # (root, repository env) -> (ref-file fingerprint, sha)
 
 
+def _common_dir_for_git_dir(gitdir):
+    """The common git dir for GITDIR. A linked worktree names it in its
+    `commondir` file; a plain repository is its own. GIT_COMMON_DIR overrides
+    it, as Git's own resolution does."""
+    override = os.environ.get("GIT_COMMON_DIR")
+    if override:
+        return os.path.abspath(override)
+    marker = os.path.join(gitdir, "commondir")
+    if os.path.isfile(marker):
+        with open(marker, encoding="utf-8") as f:
+            target = f.read().strip()
+        if target:
+            return os.path.abspath(os.path.join(gitdir, target))
+    return gitdir
+
+
 def _head_fingerprint(gitdir):
-    """What git rewrites when HEAD moves: HEAD's own text and the stats of the
-    ref and packed-refs files it names (missing files are part of the print)."""
+    """What git rewrites when HEAD moves: HEAD's own text (per worktree), plus
+    the stats of the ref and packed-refs files it names (missing files are part
+    of the print). A linked worktree keeps HEAD in its own git dir but the
+    branch ref it names in the shared common dir."""
     with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as f:
         head = f.read().strip()
-    watched = [os.path.join(gitdir, "packed-refs")]
+    common = _common_dir_for_git_dir(gitdir)
+    watched = [os.path.join(common, "packed-refs")]
     if head.startswith("ref: "):
-        watched.append(os.path.join(gitdir, head[5:]))
+        ref = head[5:]
+        # These ref namespaces are per worktree; every other ref is shared.
+        base = (
+            gitdir
+            if ref.startswith(("refs/bisect/", "refs/worktree/", "refs/rewritten/"))
+            else common
+        )
+        watched.append(os.path.join(base, ref))
     return head, tuple(_stat_fp(w) for w in watched)
 
 
@@ -1445,22 +1486,14 @@ def head_commit(root):
 
 def commit_sha(commit, root, _resolve=False):
     """COMMIT resolved to its full sha, or None when it does not name one.
-    A hexadecimal object name denotes an immutable object, so a successful
-    abbreviation is reused for the process; symbolic names (HEAD, branches,
-    @{...}) are never memoized. A miss is never cached: unknown stays unknown."""
+    A full 40-character hexadecimal object name is immutable and returned as
+    is. A shorter hexadecimal name can also be a moving ref name, so it is
+    resolved every call; symbolic names (HEAD, branches, @{...}) are never
+    memoized either. A miss is never cached: unknown stays unknown."""
     if _SHA_RE.fullmatch(commit):
         return commit
     if commit == "HEAD" and not _resolve:
         return head_commit(root)
-    cache = None
-    if _HEXISH.fullmatch(commit):
-        cache = (
-            root if root is not None else os.getcwd(),
-            _repo_env_tag(),
-            commit,
-        )
-        if cache in _COMMIT_SHAS:
-            return _COMMIT_SHAS[cache]
     try:
         sha = (
             git(
@@ -1470,8 +1503,6 @@ def commit_sha(commit, root, _resolve=False):
         )
     except (RuntimeError, OSError):
         return None
-    if cache is not None and sha is not None:
-        _COMMIT_SHAS[cache] = sha
     return sha
 
 
@@ -15536,15 +15567,12 @@ def par_claim_remote():
 
 def par_push_remote():
     """The Git push destination for this branch, independent of the claim
-    transport. It is local config plus the branch's symbolic upstream, so it is
-    reused while the config snapshot and branch are unchanged; no network read
-    enters this decision."""
-    snap = _config_snapshot()
-    branch = _par_branch()
-    key = (os.getcwd(), snap["env"], snap["gen"], branch) if snap is not None else None
-    if key is not None and key in _PUSH_REMOTES:
-        return _PUSH_REMOTES[key]
+    transport. Recomputed on every call: a fetch can create or move the
+    remote-tracking ref behind `@{push}`/`@{u}` without changing config, so a
+    memo keyed on config and branch would answer stale. No network read enters
+    this decision; only local config and refs are read."""
     remotes = _par_remotes()
+    branch = _par_branch()
     for name in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
         configured = config_get(name)
         if configured:
@@ -15552,6 +15580,10 @@ def par_push_remote():
             break
     else:
         value = None
+    if value is None and not remotes:
+        # With no configured remote, no `@{push}`/`@{u}` name can match one,
+        # so these probes cannot change the answer.
+        return None
     if value is None:
         for spec in ("@{push}", "@{u}"):
             up = _pgit(
@@ -15571,8 +15603,6 @@ def par_push_remote():
             if "origin" in remotes
             else (remotes[0] if len(remotes) == 1 else None)
         )
-    if key is not None:
-        _PUSH_REMOTES[key] = value
     return value
 
 

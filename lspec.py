@@ -76,8 +76,8 @@ Implementation details beyond the seed's operating rules:
   confirm its own sealed correction), and
   history.json (review baselines memoized under the HEAD and tool they were
   derived from; stale under any other, deletable at any time), merge.json
-  (parallel merge-history scans memoized under the head, roots and tool they
-  were derived from; deletable) and specs.marshal (parsed files by blob, under
+  (merge events, histories and candidate scans cached separately under the
+  tool and their Git inputs; deletable) and specs.marshal (parsed files by blob, under
   the parser that wrote them; deletable).
   A receipt names the request that earned it (its opened_at); once a
   different request is open the hooks refuse it, so a session never commits
@@ -124,6 +124,8 @@ import tempfile
 import time
 import unicodedata
 import uuid
+import zipfile
+from bisect import bisect_left
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -307,8 +309,21 @@ class Spec(HTMLParser):
         return claim_text(self.element(eid)) if eid in self.elems else None
 
     def links_in(self, eid):
+        # Parser order is source order. Locate the span without scanning the
+        # entire file for every claim in a merge snapshot.
         s, e = self.elems[eid]
-        return [l for l in self.links if s <= l["off"] < e]
+        if not hasattr(self, "_link_offsets"):
+            self._link_offsets = [link["off"] for link in self.links]
+        offsets = self._link_offsets
+        return self.links[bisect_left(offsets, s) : bisect_left(offsets, e)]
+
+    def own_links(self, eid):
+        """Links attributed to EID by the parser, in source order."""
+        if not hasattr(self, "_own_links"):
+            self._own_links = {}
+            for link in self.links:
+                self._own_links.setdefault(link["src"], []).append(link)
+        return self._own_links.get(eid, ())
 
     def struct(self, eid, own=False):
         """The claim's cited structure in document order: every link's
@@ -325,8 +340,7 @@ class Spec(HTMLParser):
                 + " "
                 + repr(self.label(l)),
             )
-            for l in self.links
-            if (l["src"] == eid if own else s <= l["off"] < e)
+            for l in (self.own_links(eid) if own else self.links_in(eid))
         ]
         toks += [
             (
@@ -352,7 +366,7 @@ class Spec(HTMLParser):
             return href.strip()
         tp = tp or canon(self.path)
         try:
-            tp = repo_rel(tp) if repo_root() else tp
+            tp = repo_rel(tp)
         except (RuntimeError, OSError):
             pass
         return f"{tp}#{fr}"
@@ -454,7 +468,7 @@ def resolve(from_path, href):
 
 _CANON = {}  # (cwd, path) -> canonical path; realpath is slow on Windows
 _RELS = {}  # (cwd, path) -> rel(path)
-_REPO_RELS = {}  # (cwd, path) -> repo_rel(path)
+_REPO_RELS = {}  # (cwd, root, path) -> repo_rel(path)
 
 
 def canon(path):
@@ -774,14 +788,26 @@ _DISCOVERY_ENV = (
 
 def _repo_env_tag():
     """The environment Git discovery and config reads depend on, including any
-    numbered ``GIT_CONFIG_KEY_n``/``GIT_CONFIG_VALUE_n`` Git was given."""
-    numbered = sorted(
-        name
-        for name in os.environ
-        if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    numbered command config. Git reads exactly GIT_CONFIG_COUNT pairs. Avoid
+    enumerating unrelated variables on every repo_root() call."""
+    env = os.environ
+    values = tuple(map(env.get, _DISCOVERY_ENV))
+    count = env.get("GIT_CONFIG_COUNT")
+    if not count:
+        return values
+    if count.isdecimal() and len(count) < 10 and int(count) <= len(env):
+        return values + tuple(
+            (env.get(f"GIT_CONFIG_KEY_{i}"), env.get(f"GIT_CONFIG_VALUE_{i}"))
+            for i in range(int(count))
+        )
+    # An unusual or invalid count must not cause an unbounded allocation.
+    return values + tuple(
+        sorted(
+            (name, value)
+            for name, value in env.items()
+            if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        )
     )
-    names = _DISCOVERY_ENV + tuple(numbered)
-    return tuple((name, os.environ.get(name)) for name in names)
 
 
 def _stat_fp(path):
@@ -1096,7 +1122,7 @@ def repo_rel(path):
     root = repo_root()
     if root is None:
         raise HistoryUnavailable("not a git checkout")
-    key = (os.getcwd(), path)
+    key = (os.getcwd(), root, path)
     out = _REPO_RELS.get(key)
     if out is None:
         out = _REPO_RELS[key] = posix(os.path.relpath(canon(path), canon(root)))
@@ -2062,7 +2088,28 @@ def merge_store():
 
 
 def merge_key(main, head, roots):
-    return "\0".join((main, head, *roots))
+    return "\0".join((main, par_object_environment_tag(), head, *roots))
+
+
+def merge_part(section, key, limit, build):
+    """Cache a JSON history fragment independently of the candidate. Verify
+    the payload before reuse: losing an event could hide an obligation."""
+    store = merge_store()
+    entries = store.get(section)
+    if not isinstance(entries, dict):
+        entries = store[section] = {}
+    entry = entries.get(key)
+    if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+        if entry.get("digest") == _pdigest([key, entry["data"]]):
+            # Keep a parent used in this walk when adding the staged tree.
+            entries[key] = entries.pop(key)
+            return entry["data"]
+    data = build()
+    entries[key] = dict(data=data, digest=_pdigest([key, data]))
+    while len(entries) > limit:
+        entries.pop(next(iter(entries)))
+    _MERGE_DIRTY.add(merge_cache_path())
+    return data
 
 
 def cached_merge_scan(key):
@@ -4186,10 +4233,7 @@ def own_parts(spec, eid):
         pieces.append(spec.raw[pos:a])
         pos = b
     pieces.append(spec.raw[pos:e])
-    own_links = [l for l in spec.links if l["src"] == eid]
-    links = [
-        (l["href"], l["rel"] or "") for l in sorted(own_links, key=lambda l: l["off"])
-    ]
+    links = [(l["href"], l["rel"] or "") for l in spec.own_links(eid)]
     # <code> is a mention, not a stated value: the seed's status line names the
     # provisional token without stating a provisional value.
     own = re.sub(r"<code\b[^>]*>.*?</code>", " ", " ".join(pieces), flags=re.S)
@@ -4202,6 +4246,8 @@ def changed_claims(head_specs, staged_specs):
     out = {}
     for p in set(head_specs) | set(staged_specs):
         hs, ss = head_specs.get(p), staged_specs.get(p)
+        if hs is ss:
+            continue  # parsed_blob interns the same path and blob across bases
         for eid in (ss.elems if ss else {}):
             if hs is None or eid not in hs.elems:
                 out[(p, eid)] = "added"
@@ -7670,12 +7716,37 @@ def tick_reason(tick):
     return " ".join((tick_given(tick).get("reason") or "").split()).casefold()
 
 
+def mark_answered(it, answer, trailer):
+    """Commit the result of validate(), including any assessment trailers it set."""
+    it.update(status="answered", answer=answer, trailer=trailer)
+    it.pop("stale", None)
+    if it["kind"] == "read":
+        it.pop("probe", None)
+
+
+def apply_reviews(ctx, items):
+    """An answered dependent also discharges its review. Always annotate the
+    original notes so a tick cannot append the same annotation twice."""
+    reviewed = {
+        it["claim"] for it in items if it.get("claim") and it["status"] == "answered"
+    }
+    ctx.notes = [
+        (
+            n + " — reviewed by this commit (holds)"
+            if n.startswith("this commit creates a review obligation ")
+            and n.split()[6] in reviewed
+            else n
+        )
+        for n in ctx.checklist_notes
+    ]
+    return [it for it in items if it.get("dependent") not in reviewed]
+
+
 def evaluate(col, subject=None, today=None, ctx=None):
     """Compute the checklist and apply recorded ticks. -> (ctx, items, state).
     Each item gains 'status' (open/answered), 'answer' and 'trailer'.
     CTX, a context this call already gathered for the same candidate and
-    subject, is reused: the candidate is read once, however many times the
-    checklist is rebuilt (a tick rebuilds it after recording its answer)."""
+    subject, is reused. A tick updates the validated item in this checklist."""
     state = read_state("reconcile.json") or {}
     request = read_state("request.json")
     if subject is not None:
@@ -7702,6 +7773,7 @@ def evaluate(col, subject=None, today=None, ctx=None):
     today = today or datetime.now().date()
     items = mechanical_items(ctx, today) + judgment_items(ctx)
     items = [it for it in items if it.get("parallel_edge") not in ctx.deferred_edges]
+    ctx.checklist_notes = ctx.notes
     ticks = state.get("ticks", {})
     for it in items:
         it["status"], it["answer"], it["trailer"] = "open", None, None
@@ -7718,25 +7790,10 @@ def evaluate(col, subject=None, today=None, ctx=None):
         except ValueError as e:
             it["stale"] = str(e)
             continue
-        it["status"], it["answer"], it["trailer"] = "answered", answer, trailer
+        mark_answered(it, answer, trailer)
         if tick_reason(tick):
             reasons[it["key"]] = tick_reason(tick)
-    # A holds answer on a dependent is its review at this commit: the same
-    # edge's outstanding debt is discharged by it, and the note says so.
-    reviewed = {
-        it["claim"] for it in items if it.get("claim") and it["status"] == "answered"
-    }
-    items = [it for it in items if it.get("dependent") not in reviewed]
-    ctx.notes = [
-        (
-            n + " — reviewed by this commit (holds)"
-            if n.startswith("this commit creates a " "review obligation ")
-            and n.split()[6] in reviewed
-            else n
-        )
-        for n in ctx.notes
-    ]
-    return ctx, items, state
+    return ctx, apply_reviews(ctx, items), state
 
 
 def issue_or_clear(col, ctx, items, state):
@@ -8602,7 +8659,7 @@ def cmd_reconcile(args):
                 if k != it["key"] and k in current and tick_reason(t)
             }
             try:
-                answer, _ = validate(it, given, ctx, others)
+                answer, trailer = validate(it, given, ctx, others)
             except ValueError as e:
                 if it["kind"] == "read" and it.get("probe") and given.get("ref"):
                     probes = state.setdefault("probes", {})
@@ -8610,6 +8667,11 @@ def cmd_reconcile(args):
                     write_state("reconcile.json", state)
                 print(f"lspec reconcile: {e}", file=sys.stderr)
                 return 1
+            if (
+                read_state("request.json") != ctx.request
+                or read_state("reconcile.json") != state
+            ):
+                raise RuntimeError("the request or checklist changed; rerun reconcile")
             state.setdefault("ticks", {})[it["key"]] = {
                 "evidence": it["evidence"],
                 "answer": answer,
@@ -8618,7 +8680,9 @@ def cmd_reconcile(args):
             }
             write_state("reconcile.json", state)
             print(f"answered [{it['kind']}] {it['title']}: {' '.join(answer)}")
-            ctx, items, state = evaluate(col, ctx=ctx)
+            mark_answered(it, answer, trailer)
+            if it.get("claim"):
+                items = apply_reviews(ctx, items)
     receipt = issue_or_clear(col, ctx, items, state)
     # A tick shows the next open item itself, saving a --next round trip; the
     # checklist (mechanical items, receipt) prints once nothing is left to answer.
@@ -10277,24 +10341,34 @@ def cached_vectors(
     work; FOLDER lets embed_batches use worker processes. The memo keeps exactly
     TEXTS, so it never grows past the collection. Outside git, or on any cache
     trouble, computed afresh. NAME is the memo this caller owns; BORROW names
-    memos read, never pruned (serve reads find's). PROGRESS, if given, is
+    memos read, never pruned (serve reads find's). Linked worktrees can also
+    borrow matching find vectors from the main checkout. PROGRESS, if given, is
     called as (passages, batches, workers, batches done) before the first batch
     and after each. Returns (vectors, how many were embedded)."""
     key = lambda t: hashlib.sha256(
         (MODEL_PINS["weights.npz"] + "\0" + t).encode()
     ).hexdigest()[:32]
+    wanted = set(map(key, texts))
     path, memo, owned = None, {}, set()
     if repo_root() is not None:
         path = state_path(name)
-        for other in (*borrow, name):
+        sources = [path, *(state_path(other) for other in reversed(borrow))]
+        if name == "find-vectors.npz":
+            common = os.path.join(_common_dir_for_git_dir(git_dir()), "lspec", name)
+            if common != path:
+                sources.append(common)
+        for source in sources:
             try:
-                with np.load(state_path(other), allow_pickle=False) as z:
-                    memo.update({k: z[k] for k in z.files})
-                    if other == name:
+                if source != path and wanted <= memo.keys():
+                    break
+                with np.load(source, allow_pickle=False) as z:
+                    memo.update(
+                        {k: z[k] for k in z.files if k in wanted and k not in memo}
+                    )
+                    if source == path:
                         owned = set(z.files)
-            except (OSError, ValueError):
+            except (OSError, ValueError, EOFError, zipfile.BadZipFile):
                 pass
-    wanted = set(map(key, texts))
 
     def save():
         if not path:
@@ -14503,6 +14577,8 @@ class MergeScanner:
         self.repo = Path(repo_root() or os.getcwd()).resolve()
         self.main = str(Path(main).resolve())
         self.cache = {}
+        self.collections = {}
+        self.file_claims = {}
         if par_is_shallow() == "true":
             raise ParallelIncomplete(
                 "this is a shallow clone; merge history is incomplete "
@@ -14520,12 +14596,62 @@ class MergeScanner:
     def address(self, path, eid):
         return Path(path).relative_to(self.repo).as_posix() + "#" + eid
 
+    def candidate_snapshot(self, tree):
+        """Persist only candidate and parent trees, never the whole walk.
+        The index has tuple keys, so rebuild it from the ordered edges."""
+        if tree in self.cache:
+            return self.cache[tree]
+
+        def pack():
+            snap = self.snapshot(tree)
+            return dict(
+                claims={k: dict(v) for k, v in snap["claims"].items()},
+                views={k: list(v) for k, v in snap["views"].items()},
+                edges=list(snap["edges"]),
+            )
+
+        key = merge_key(os.path.relpath(self.main, self.repo), tree, ())
+        data = merge_part("snapshots", key, 4, pack)
+        if tree not in self.cache:
+            # Restore the types returned by Spec.sig. Whole-file signatures
+            # are strings. Never let a caller mutate a persisted snapshot.
+            claims = {}
+            for name, claim in data["claims"].items():
+                sig = claim["signature"]
+                if isinstance(sig, (list, tuple)):
+                    sig = (sig[0], tuple(sig[1]))
+                claims[name] = dict(claim, signature=sig)
+            self.cache[tree] = self._indexed(
+                claims,
+                {k: list(v) for k, v in data["views"].items()},
+                [tuple(edge) for edge in data["edges"]],
+            )
+        return self.cache[tree]
+
+    def parent_snapshots(self, parents):
+        """Resolve all parents together. Alias each commit to its tree so a
+        scan of the same parent within this command reuses the same object."""
+        if not parents:
+            return []
+        trees = self.git("rev-parse", *(p + "^{tree}" for p in parents)).splitlines()
+        if len(trees) != len(parents):
+            raise ParallelError("cannot resolve all parent trees")
+        for parent, tree in zip(parents, trees):
+            self.cache[parent] = self.candidate_snapshot(tree)
+        return [self.cache[parent] for parent in parents]
+
     def snapshot(self, sha):
         if sha in self.cache:
             return self.cache[sha]
         c = self.tool.Collection(self.main, basis=sha)
         if c.read_fails:
             raise ParallelError("incomplete collection: " + "; ".join(c.read_fails))
+        # parsed_blob interns each immutable spec by path and blob. Commits
+        # touching only unrelated files can share the entire evidence index.
+        identity = tuple((path, s, c.mirrored(path)) for path, s in c.specs.items())
+        if identity in self.collections:
+            self.cache[sha] = self.collections[identity]
+            return self.cache[sha]
         claims, views, edges, files = {}, {}, set(), {}
         for path, s in c.specs.items():
             # A whole file is a source too: a status line citing it summarizes
@@ -14538,14 +14664,18 @@ class MergeScanner:
             )
             if c.mirrored(path):
                 continue
-            for eid in s.elems:
-                key = self.address(path, eid)
-                claims[key] = dict(
-                    signature=s.sig(eid),
-                    text=s.text(eid),
-                    tag=s.tags.get(eid),
-                    derived=self.tool.within_status(s, eid),
-                )
+            if s not in self.file_claims:
+                local = {}
+                for eid in s.elems:
+                    signature = s.sig(eid)
+                    local[self.address(path, eid)] = dict(
+                        signature=signature,
+                        text=signature[0],
+                        tag=s.tags.get(eid),
+                        derived=self.tool.within_status(s, eid),
+                    )
+                self.file_claims[s] = local
+            claims.update(self.file_claims[s])
         for path, s in c.specs.items():
             if c.mirrored(path):
                 continue
@@ -14584,16 +14714,23 @@ class MergeScanner:
                 ):
                     continue
                 edges.add((src, dst, kind))
-        result = dict(
-            claims=claims,
-            views={k: sorted(v) for k, v in views.items()},
-            edges=sorted(edges),
+        result = self._indexed(
+            claims, {k: sorted(v) for k, v in views.items()}, sorted(edges)
         )
-        self.cache[sha] = result
+        self.cache[sha] = self.collections[identity] = result
         return result
 
+    @staticmethod
+    def _indexed(claims, views, ordered):
+        # Use the unordered pair only for lookup. The digest still covers
+        # the original directed, typed edges in their original sort order.
+        pairs = {}
+        for edge in ordered:
+            pairs.setdefault(tuple(sorted(edge[:2])), []).append(edge)
+        return dict(claims=claims, views=views, edges=ordered, pairs=pairs)
+
     def keys(self, snap):
-        pairs = {("relationship", *sorted((a, b))) for a, b, _ in snap["edges"]}
+        pairs = {("relationship", *pair) for pair in snap["pairs"]}
         return pairs | {("derived-view", key) for key in snap["views"]}
 
     def evidence(self, snap, key):
@@ -14604,7 +14741,7 @@ class MergeScanner:
             links = snap["views"].get(key[1], [])
         else:
             names = list(key[1:])
-            links = [e for e in snap["edges"] if set(e[:2]) == set(names)]
+            links = snap["pairs"].get(tuple(sorted(names)), [])
             if not links and any(n not in snap["claims"] for n in names):
                 return None
         value = dict(
@@ -14627,22 +14764,28 @@ class MergeScanner:
             raise ParallelError("only two-parent merges are supported: " + sha)
         merged = self.snapshot(sha)
         ps = [self.snapshot(p) for p in parents]
+        if any(merged is parent for parent in ps):
+            return []
         events = []
         for key in sorted(self.keys(merged) | self.keys(ps[0]) | self.keys(ps[1])):
             cur = self.evidence(merged, key)
             if cur is None:
                 continue
-            previous = [self.evidence(s, key) for s in ps]
-            if any(p is not None and p["digest"] == cur["digest"] for p in previous):
-                continue
-            events.append(
-                dict(
-                    origin=sha,
-                    key=key,
-                    created_evidence=cur["digest"],
-                    parent_evidence=[p["digest"] if p else None for p in previous],
+            previous = []
+            for parent in ps:
+                old = self.evidence(parent, key)
+                if old and old["digest"] == cur["digest"]:
+                    break
+                previous.append(old["digest"] if old else None)
+            else:
+                events.append(
+                    dict(
+                        origin=sha,
+                        key=key,
+                        created_evidence=cur["digest"],
+                        parent_evidence=previous,
+                    )
                 )
-            )
         return events
 
     def ancestor(self, old, new):
@@ -14651,10 +14794,25 @@ class MergeScanner:
     def scan(self, ref, *, parents=None, tree=None):
         head = tree if parents is not None else self.git("rev-parse", ref + "^{commit}")
         roots = parents if parents is not None else [head]
-        memo_key = merge_key(os.path.relpath(self.main, self.repo), head, roots)
+        main = os.path.relpath(self.main, self.repo)
+        memo_key = merge_key(main, head, roots)
         memo = cached_merge_scan(memo_key)
         if memo is not None:
             return merge_scan_view(memo)
+        # A staged landing archive can add reviews without changing a parent.
+        # All other edits only affect current evidence and restored passages.
+        records = par_archived_records(head, roots)
+        history = merge_part(
+            "histories",
+            merge_key(main, _pdigest(records), roots),
+            8,
+            lambda: self._history(main, roots, records),
+        )
+        result = self._current(head, history)
+        store_merge_scan(memo_key, result)
+        return merge_scan_view(result)
+
+    def _history(self, main, roots, records):
         rows = (
             self.git(
                 "rev-list", "--topo-order", "--reverse", "--parents", *roots
@@ -14663,7 +14821,7 @@ class MergeScanner:
             else []
         )
         history = {line.split()[0] for line in rows}
-        for record, parent in par_archived_records(head, roots):
+        for record, parent in records:
             if record not in history:
                 rows.append(f"{record} {parent}")
         # One size-delimited read for every message in the scan, archived
@@ -14672,12 +14830,18 @@ class MergeScanner:
         # (diag-gatecost). Topology and parent order still come from rev-list.
         bodies = par_commit_bodies([line.split()[0] for line in rows], cwd=self.repo)
         events, reviews, rejected = [], [], []
-        drops, answered = [], {}
+        drops, answered = [], set()
         for line in rows:
             sha, *ps = line.split()
             body = bodies[sha]
             if len(ps) > 1 and any(exists_at(self.main, rev) for rev in (sha, *ps)):
-                events.extend(self.new_at_merge(sha, ps))
+                part = merge_part(
+                    "merges",
+                    merge_key(main, sha, ps),
+                    256,
+                    lambda: dict(events=self.new_at_merge(sha, ps)),
+                )
+                events.extend(dict(e, key=tuple(e["key"])) for e in part["events"])
                 drops.extend(par_inherited_dispositions(self, sha, ps, body))
             # A landing record declares the combination a squash or rebase made
             # (dl-par-landing): its events are owed like a merge's.
@@ -14706,7 +14870,8 @@ class MergeScanner:
                 )
             for origin, qid, ref, reason in _PAR_INHERITED_DISP_RE.findall(body):
                 if self.ancestor(origin, sha) and origin != sha:
-                    answered.setdefault((origin, qid), sha)
+                    answered.add((origin, qid))
+            by_digest = None
             for bound, tree_id, evidence, origins in re.findall(
                 r"^Reconciled: assessment-v1 (-|[0-9a-f]{40}(?:,[0-9a-f]{40})*) "
                 r"([0-9a-f]{40}) ([0-9a-f]{64}) "
@@ -14720,15 +14885,16 @@ class MergeScanner:
                         dict(commit=sha, reason="assessment parents or tree mismatch")
                     )
                     continue
-                snap = self.snapshot(sha)
-                keys = self.keys(snap) | {e["key"] for e in events}
-                for parent in ps:
-                    keys |= self.keys(self.snapshot(parent))
-                matching = [
-                    k
-                    for k in keys
-                    if (ev := self.evidence(snap, k)) and ev["digest"] == evidence
-                ]
+                if by_digest is None:
+                    snap = self.snapshot(sha)
+                    keys = self.keys(snap) | {e["key"] for e in events}
+                    for parent in ps:
+                        keys |= self.keys(self.snapshot(parent))
+                    by_digest = {}
+                    for k in keys:
+                        if ev := self.evidence(snap, k):
+                            by_digest.setdefault(ev["digest"], []).append(k)
+                matching = by_digest.get(evidence, [])
                 if len(matching) != 1:
                     rejected.append(
                         dict(
@@ -14762,26 +14928,34 @@ class MergeScanner:
                         reason="assessment origin does not match this item or ancestry",
                     )
                 )
+        return dict(
+            events=events,
+            reviews=reviews,
+            rejected=rejected,
+            drops=drops,
+            answered=sorted(answered),
+        )
+
+    def _current(self, head, history):
         current = self.snapshot(head)
+        reviews = {
+            (r["origin"], tuple(r["key"]), r["digest"]) for r in history["reviews"]
+        }
+        answered = set(map(tuple, history["answered"]))
         owed, resolved = {}, []
-        for event in events:
-            ev = self.evidence(current, event["key"])
+        for event in history["events"]:
+            key = tuple(event["key"])
+            ev = self.evidence(current, key)
             if ev is None:
                 continue
-            if [
-                r
-                for r in reviews
-                if r["origin"] == event["origin"]
-                and r["key"] == event["key"]
-                and r["digest"] == ev["digest"]
-            ]:
+            if (event["origin"], key, ev["digest"]) in reviews:
                 resolved.append(event)
                 continue
-            group = (event["key"], ev["digest"])
+            group = (key, ev["digest"])
             if group not in owed:
                 owed[group] = dict(
-                    kind=event["key"][0],
-                    key=event["key"],
+                    kind=key[0],
+                    key=key,
                     evidence=ev["digest"],
                     excerpts=ev["excerpts"],
                     origins=[],
@@ -14790,7 +14964,7 @@ class MergeScanner:
         questions = list(owed.values())
         for q in questions:
             q["id"] = _pdigest(q["key"])[:16]
-        for d in drops:
+        for d in history["drops"]:
             qid = _pdigest(list(d["key"]))[:16]
             if (d["origin"], qid) in answered or _par_restored(self, head, d["q"]):
                 continue
@@ -14810,14 +14984,12 @@ class MergeScanner:
                     disposition=q,
                 )
             )
-        result = dict(
+        return dict(
             head=head,
             additional_questions=questions,
             resolved=resolved,
-            rejected_reviews=rejected,
+            rejected_reviews=history["rejected"],
         )
-        store_merge_scan(memo_key, result)
-        return merge_scan_view(result)
 
 
 def par_merge_heads():
@@ -14855,13 +15027,13 @@ def par_owed(sc, parents, tree):
     every relationship or status view whose evidence is new against all of its
     parents, at a merge; and inherited obligations whose evidence it changes
     against any parent. An unchanged inherited question can carry forward."""
-    now = sc.snapshot(tree)
-    before = [sc.snapshot(p) for p in parents]
-    keys = sc.keys(now)
-    for prior in before:
-        keys |= sc.keys(prior)
+    before = sc.parent_snapshots(parents)
+    now = sc.candidate_snapshot(tree)
     novel = set()
     if len(parents) == 2:
+        keys = sc.keys(now)
+        for prior in before:
+            keys |= sc.keys(prior)
         for key in keys:
             ev = sc.evidence(now, key)
             if ev and not any(
@@ -18724,6 +18896,7 @@ def par_items(ctx, items):
             )
         )
         return items
+    ctx.candidate = (parents, tree)
     selected = getattr(ctx, "assess", None)
     items += par_review_claim_items(ctx, items)
     landing = getattr(ctx, "landing", None)
@@ -19076,7 +19249,14 @@ def par_validate(it, given, ctx, reasons, core):
 def par_receipt_trailers(items, ctx=None):
     """The binding trailer, a landing record's declarations, and the answered
     items' records, for the receipt."""
-    parents, tree = par_staged_basis()
+    try:
+        parents, tree = par_staged_basis()
+    except ParallelError as exc:
+        remove_state("receipt.json")
+        raise RuntimeError(f"cannot confirm the candidate: {exc}") from exc
+    if getattr(ctx, "candidate", (parents, tree)) != (parents, tree):
+        remove_state("receipt.json")
+        raise RuntimeError("the candidate changed during reconcile; rerun reconcile")
     out = [f"Reconciled: candidate {','.join(parents) or '-'} {tree}"]
     out += list(getattr(ctx, "landing_trailers", None) or [])
     for it in items:

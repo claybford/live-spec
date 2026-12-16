@@ -1334,6 +1334,19 @@ class CitedStructure(unittest.TestCase):
         ),
     }
 
+    def test_indexed_link_spans_include_children_but_exclude_siblings(self):
+        spec = lspec.Spec(
+            "main.html",
+            '<a href="#before">before</a><section id="outer">'
+            '<a href="#first">first</a><p id="child"><a href="#inner">inner</a></p>'
+            '<a href="#last">last</a></section><a href="#after">after</a>',
+        )
+        for parsed in (spec, lspec.Spec.from_fields(spec.path, spec.fields())):
+            self.assertEqual(parsed.links_in("outer"), parsed.links[1:4])
+            self.assertEqual(parsed.links_in("child"), parsed.links[2:3])
+            self.assertEqual(len(parsed.struct("outer")), 3)
+            self.assertEqual(len(parsed.struct("outer", own=True)), 2)
+
     def test_substantive_structure_changes_are_changes(self):
         for name, (old, new) in self.SUBSTANTIVE.items():
             with self.subTest(name):
@@ -2338,10 +2351,7 @@ class N(unittest.TestCase):
         with self.in_repo(d):
             self.assertEqual(lspec.review_baseline(*args), (sha2, how2))
 
-    def test_tick_rebuilds_checklist_without_regathering(self):
-        """A tick's second evaluation reuses the gathered context: the
-        candidate is read once per invocation, and the rebuilt checklist —
-        items, evidence, notes — is the one a fresh gather would produce."""
+    def test_tick_builds_one_checklist_matching_a_fresh_evaluation(self):
         d = self._two_claims()
         edit(d, "motor.html", "105 kW", "100 kW")
         sh("git", "add", "-A", cwd=d)
@@ -2358,11 +2368,13 @@ class N(unittest.TestCase):
             spec = col.specs[lspec.canon("main.html")]
             order = [i for i, _ in sorted(spec.elems.items(), key=lambda kv: kv[1][0])]
             follows = order[order.index(probe) + 1]
-            gathers = []
-            real = lspec.gather
             with mock.patch.object(
-                lspec, "gather", side_effect=lambda *a: gathers.append(1) or real(*a)
-            ):
+                lspec, "mechanical_items", wraps=lspec.mechanical_items
+            ) as mechanical, mock.patch.object(
+                lspec, "judgment_items", wraps=lspec.judgment_items
+            ) as judgment, mock.patch.object(
+                lspec, "issue_or_clear", wraps=lspec.issue_or_clear
+            ) as issue:
                 rc, out = cli(
                     d,
                     "reconcile",
@@ -2374,9 +2386,13 @@ class N(unittest.TestCase):
                     follows,
                 )
             self.assertIn("answered [read]", out)
-            self.assertEqual(len(gathers), 1)
+            mechanical.assert_called_once()
+            judgment.assert_called_once()
+            _, tick_ctx, tick_items, _ = issue.call_args.args
             lspec.forget_history()
             fresh_ctx, fresh, _ = lspec.evaluate(col)
+            self.assertEqual(tick_items, fresh)
+            self.assertEqual(tick_ctx.notes, fresh_ctx.notes)
             again_ctx, again, _ = lspec.evaluate(col, ctx=fresh_ctx)
             strip = lambda items: [{k: v for k, v in it.items()} for it in items]
             self.assertEqual(strip(again), strip(fresh))
@@ -3182,6 +3198,33 @@ class DiscoveryMemo(unittest.TestCase):
                 one = lspec._repo_env_tag()
                 os.environ[name] = "two"
                 self.assertNotEqual(one, lspec._repo_env_tag(), name)
+
+    def test_env_tag_reads_only_declared_git_inputs(self):
+        class NoWalk(dict):
+            def __iter__(self):
+                raise AssertionError("walked the environment")
+
+            items = __iter__
+
+        env = NoWalk(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="lspec.claimremote")
+        with mock.patch.object(os, "environ", env):
+            one = lspec._repo_env_tag()
+            env["GIT_CONFIG_VALUE_1"] = "none"
+            self.assertNotEqual(one, lspec._repo_env_tag())
+            del env["GIT_CONFIG_COUNT"]
+            lspec._repo_env_tag()
+
+    def test_repo_relative_path_tracks_worktree_change_in_same_cwd(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sub = Path(d, "sub")
+        sub.mkdir()
+        with self.in_repo(d), mock.patch.dict(os.environ, GIT_DIR=str(Path(d, ".git"))):
+            path = str(sub / "main.html")
+            os.environ["GIT_WORK_TREE"] = d
+            self.assertEqual(lspec.repo_rel(path), "sub/main.html")
+            os.environ["GIT_WORK_TREE"] = str(sub)
+            self.assertEqual(lspec.repo_rel(path), "main.html")
 
     def test_linked_worktree_head_follows_an_in_process_commit(self):
         d = repo()
@@ -9483,6 +9526,51 @@ class TickShowsNext(unittest.TestCase):
     --next would, so an agent needs no --next between answers; once nothing
     is open it prints the checklist and the receipt instead."""
 
+    def test_last_tick_discharges_dependent_and_matches_replayed_receipt(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "-A", cwd=d)
+        rc, out = settle(d, "docs: derate")
+        self.assertEqual(rc, 0, out)
+        receipt = state_file(d, "receipt.json")
+        expected = json.loads(receipt.read_text())
+        receipt.unlink()
+        path = state_file(d, "reconcile.json")
+        state = json.loads(path.read_text())
+        del state["ticks"]["neighbor:main.html#claim"]
+        path.write_text(json.dumps(state))
+        shown = cli(d, "reconcile", "--next")[1]
+        token = re.search(r"token: (\w+)", shown).group(1)
+        rc, out = cli(d, "reconcile", "--tick", token, "--answer", "holds")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("reviewed by this commit (holds)"), 1)
+        got = json.loads(receipt.read_text())
+        self.assertIn("Reconciled: reviewed main.html#claim", got["trailers"])
+        got.pop("issued_at")
+        expected.pop("issued_at")
+        self.assertEqual(got, expected)
+
+    def test_candidate_move_during_reconcile_cannot_earn_a_receipt(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "note").write_text("first")
+        sh("git", "add", "note", cwd=d)
+        rc, out = settle(d, "docs: note")
+        self.assertEqual(rc, 0, out)
+        real = lspec.issue_or_clear
+
+        def restage(*args):
+            Path(d, "note").write_text("second")
+            sh("git", "add", "note", cwd=d)
+            return real(*args)
+
+        with mock.patch.object(lspec, "issue_or_clear", side_effect=restage):
+            rc, out = cli(d, "reconcile")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("candidate changed", out)
+        self.assertFalse(state_file(d, "receipt.json").exists())
+
     def test_each_tick_prints_the_next_item_until_the_checklist(self):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -12101,6 +12189,29 @@ class Find(unittest.TestCase):
             )
 
     @needs_numpy
+    def test_linked_worktree_borrows_only_matching_find_vectors(self):
+        d = self.git_collection()
+        commit(d, "docs: base")
+        linked = Path(d, "linked")
+        sh("git", "worktree", "add", "--detach", str(linked), cwd=d)
+
+        class Fake:
+            def embed(self, batch):
+                return numpy.array([[len(t)] * 384 for t in batch], numpy.float32)
+
+        with contextlib.chdir(d):
+            lspec.cached_vectors(numpy, Fake, ["shared", "main only"])
+            source = Path(lspec.state_path("find-vectors.npz"))
+            original = source.read_bytes()
+        with contextlib.chdir(linked):
+            vectors, made = lspec.cached_vectors(numpy, Fake, ["shared", "new"])
+            self.assertEqual(made, 1)
+            self.assertEqual(vectors[:, 0].tolist(), [6, 3])
+            self.assertEqual(source.read_bytes(), original)
+            source.unlink()
+            self.assertEqual(lspec.cached_vectors(numpy, None, ["shared", "new"])[1], 0)
+
+    @needs_numpy
     def test_an_interrupted_warm_keeps_the_batches_it_finished(self):
         d = self.git_collection()
         cwd = os.getcwd()
@@ -12833,6 +12944,143 @@ class ParallelDispositionCache(unittest.TestCase):
             )
         self.assertEqual(trees, [])
         self.assertEqual(blobs, [])
+
+    def test_pair_lookup_preserves_direction_type_and_missing_endpoints(self):
+        with contextlib.chdir(self.d):
+            sc = lspec.MergeScanner("main.html")
+            snap = sc.snapshot(self.merge)
+            key = ("relationship", "main.html#claim", "motor.html#power")
+            expected = [
+                (key[1], key[2], "depends-on"),
+                (key[2], key[1], "link"),
+            ]
+            self.assertEqual(snap["edges"], expected)
+            # No scan over the full edge list, even when a key is absent.
+            snap = dict(snap, edges=None)
+            self.assertEqual(sc.keys(snap), {key})
+            for a, b in (key[1:], (key[2], key[1])):
+                ev = sc.evidence(snap, ("relationship", a, b))
+                self.assertEqual(ev["value"]["links"], expected)
+            missing = ("relationship", key[1], "motor.html#absent")
+            self.assertIsNone(sc.evidence(snap, missing))
+            removed = ("relationship", key[1], "main.html#directive")
+            self.assertEqual(sc.evidence(snap, removed)["value"]["links"], [])
+
+    def test_candidate_snapshots_reuse_only_unchanged_trees_across_processes(self):
+        self.reset()
+        with contextlib.chdir(self.d):
+            edit(self.d, "motor.html", "110 kW", "100 kW")
+            sh("git", "add", "motor.html", cwd=self.d)
+            parents, tree = lspec.par_staged_basis()
+            cold = lspec.MergeScanner("main.html")
+            expected = lspec.par_owed(cold, parents, tree)
+            lspec.forget_history()
+            warm = lspec.MergeScanner("main.html")
+            with mock.patch.object(lspec, "Collection", side_effect=AssertionError):
+                self.assertEqual(lspec.par_owed(warm, parents, tree), expected)
+            for rev in (parents[0], tree):
+                self.assertEqual(warm.snapshot(rev), cold.snapshot(rev))
+            edit(self.d, "motor.html", "100 kW", "90 kW")
+            sh("git", "add", "motor.html", cwd=self.d)
+            lspec.forget_history()
+            parents, changed = lspec.par_staged_basis()
+            with mock.patch.object(lspec, "Collection", wraps=lspec.Collection) as build:
+                result = lspec.par_owed(lspec.MergeScanner("main.html"), parents, changed)
+                build.assert_called_once()
+                self.assertEqual(build.call_args.kwargs["basis"], changed)
+            self.assertNotEqual(result, expected)
+
+    def test_snapshot_corruption_is_a_miss_and_callers_get_private_copies(self):
+        self.reset()
+        with contextlib.chdir(self.d):
+            def load():
+                return lspec.MergeScanner("main.html").candidate_snapshot(self.tree)
+
+            expected = load()
+            load()["claims"].clear()
+            self.assertEqual(load(), expected)
+            lspec.forget_history()
+            memo = json.loads(self.cache_path().read_text())
+            next(iter(memo["snapshots"].values()))["data"]["edges"].clear()
+            self.cache_path().write_text(json.dumps(memo))
+            self.assertEqual(load(), expected)
+
+    def test_restage_shares_parent_walk_but_recomputes_evidence(self):
+        self.reset()
+        with contextlib.chdir(self.d):
+            edit(self.d, "motor.html", "110 kW", "100 kW")
+            sh("git", "add", "motor.html", cwd=self.d)
+            parents, tree = lspec.par_staged_basis()
+            sc = lspec.MergeScanner("main.html")
+            with mock.patch.object(sc, "_history", wraps=sc._history) as walk:
+                [changed], _ = lspec.par_owed(sc, parents, tree)
+                [prior] = lspec.par_prior_questions(sc, parents)
+                self.assertEqual(walk.call_count, 1)
+            self.assertNotEqual(changed["evidence"], prior["evidence"])
+            lspec.forget_history()
+            edit(self.d, "motor.html", "100 kW", "90 kW")
+            sh("git", "add", "motor.html", cwd=self.d)
+            parents, tree = lspec.par_staged_basis()
+            sc = lspec.MergeScanner("main.html")
+            with mock.patch.object(sc, "_history", side_effect=AssertionError):
+                [again], _ = lspec.par_owed(sc, parents, tree)
+            self.assertNotEqual(again["evidence"], changed["evidence"])
+            self.reset()
+            fresh, _ = lspec.par_owed(lspec.MergeScanner("main.html"), parents, tree)
+            self.assertEqual(fresh, [again])
+
+    def test_merge_events_survive_new_head_and_reject_corruption(self):
+        self.reset()
+        with contextlib.chdir(self.d):
+            cold = lspec.MergeScanner("main.html").scan("HEAD")
+            [question] = cold["additional_questions"]
+            lspec.forget_history()
+            commit(self.d, "docs: advance")
+            sc = lspec.MergeScanner("main.html")
+            with mock.patch.object(sc, "new_at_merge", side_effect=AssertionError):
+                self.assertEqual(sc.scan("HEAD")["additional_questions"], [question])
+            lspec.forget_history()
+            memo = json.loads(self.cache_path().read_text())
+            next(iter(memo["merges"].values()))["data"]["events"].clear()
+            self.cache_path().write_text(json.dumps(memo))
+            commit(self.d, "docs: another change")
+            sc = lspec.MergeScanner("main.html")
+            with mock.patch.object(sc, "new_at_merge", wraps=sc.new_at_merge) as derive:
+                self.assertEqual(sc.scan("HEAD")["additional_questions"], [question])
+                derive.assert_called_once_with(self.merge, self.parents)
+
+    def test_archive_change_does_not_reuse_unarchived_history(self):
+        with contextlib.chdir(self.d):
+            sc = lspec.MergeScanner("main.html")
+            self.assertEqual(sc.scan("HEAD")["rejected_reviews"], [])
+            message = (
+                "docs: record\n\nReconciled: landing-event-v1 "
+                + "0" * 40 + " " + "0" * 64 + " []"
+            )
+            record = sh(
+                *self.G, "commit-tree", self.tree, "-p", self.merge, "-m", message,
+                cwd=self.d,
+            ).strip()
+            with mock.patch.object(
+                lspec, "par_archived_records", return_value=[(record, self.merge)]
+            ):
+                staged = sc.scan(None, parents=[self.merge], tree=self.tree)
+            self.assertEqual(staged["rejected_reviews"][0]["commit"], record)
+
+    def test_restaging_a_restored_drop_clears_the_inherited_question(self):
+        dropped = self.dropped_tree()
+        merge = sh(
+            *self.G, "commit-tree", dropped, "-p", self.left, "-p", self.right,
+            "-m", "docs: dropped motor change", cwd=self.d,
+        ).strip()
+        with contextlib.chdir(self.d):
+            pending = lspec.MergeScanner("main.html").scan(merge)["additional_questions"]
+            self.assertEqual([q["kind"] for q in pending], ["disposition"])
+            lspec.forget_history()
+            sc = lspec.MergeScanner("main.html")
+            with mock.patch.object(sc, "_history", side_effect=AssertionError):
+                staged = sc.scan(None, parents=[merge], tree=self.tree)
+            self.assertEqual(staged["additional_questions"], [])
 
     def test_identity_names_base_order_tree_tool_and_environment(self):
         base, left, right, tree = "a" * 40, "b" * 40, "c" * 40, "d" * 40

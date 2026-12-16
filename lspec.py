@@ -6975,6 +6975,472 @@ def session_show(_args):
     return 0
 
 
+@contextlib.contextmanager
+def _session_cwd(path):
+    cwd = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(cwd)
+
+
+def _session_git_read(path, *args):
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return r.returncode, r.stdout, r.stderr
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def _session_repo_state(path):
+    """Live read-only git state for one participating repository: branch,
+    head, upstream tracking and ahead/behind counts, and status entries."""
+    state = {
+        "path": path,
+        "root": None,
+        "branch": None,
+        "head": None,
+        "detached": False,
+        "upstream": None,
+        "ahead": None,
+        "behind": None,
+        "dirty": False,
+        "entries": [],
+        "error": None,
+    }
+    if not os.path.isdir(path):
+        state["error"] = "missing"
+        return state
+    rc, out, _ = _session_git_read(path, "rev-parse", "--show-toplevel")
+    if rc != 0 or not out.strip():
+        state["error"] = "unreadable"
+        return state
+    root = canon(out.strip())
+    state["root"] = root
+    rc, out, _ = _session_git_read(root, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = out.strip() if rc == 0 else ""
+    rc_h, out_h, _ = _session_git_read(root, "rev-parse", "--verify", "HEAD")
+    head = out_h.strip() if rc_h == 0 else None
+    state["head"] = head
+    if branch == "HEAD" or not branch:
+        if head:
+            branch = short(head)
+            state["detached"] = True
+        else:
+            branch = branch or "(unborn)"
+    state["branch"] = branch
+    rc_u, out_u, _ = _session_git_read(
+        root,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{u}",
+    )
+    upstream = out_u.strip() if rc_u == 0 else ""
+    if upstream:
+        state["upstream"] = upstream
+        rc_c, out_c, _ = _session_git_read(
+            root, "rev-list", "--left-right", "--count", f"HEAD...{upstream}"
+        )
+        parts = out_c.split() if rc_c == 0 else []
+        if len(parts) == 2:
+            try:
+                state["ahead"], state["behind"] = int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+    rc_s, out_s, _ = _session_git_read(
+        root, "status", "--porcelain=v1", "-z", "--untracked-files=all"
+    )
+    if rc_s == 0:
+        entries, tokens, i = [], out_s.split("\0"), 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if not entry:
+                continue
+            code = entry[:2]
+            paths = [entry[3:]] if len(entry) > 3 else []
+            if ("R" in code or "C" in code) and i < len(tokens):
+                old = tokens[i]
+                i += 1
+                if old:
+                    paths.append(old)
+            for p in paths:
+                entries.append({"code": code, "path": p})
+        state["entries"] = entries
+        state["dirty"] = bool(entries)
+    return state
+
+
+def _session_repo_main(root, record, data):
+    """The collection main of ROOT: record/brief main, then existing
+    discovery (request/live-spec, AGENTS.md, a sole main-shaped file)."""
+    for hint in (record.get("main"),):
+        if isinstance(hint, str) and hint.strip():
+            cand = hint if os.path.isabs(hint) else os.path.join(root, hint)
+            if os.path.isfile(cand):
+                return canon(cand)
+    home = data.get("home") or {}
+    if os.path.abspath(home.get("path") or "") == os.path.abspath(root):
+        hint = home.get("main")
+        if isinstance(hint, str) and hint.strip():
+            cand = hint if os.path.isabs(hint) else os.path.join(root, hint)
+            if os.path.isfile(cand):
+                return canon(cand)
+    try:
+        with _session_cwd(root):
+            main = default_main()
+            if main and os.path.isfile(main):
+                return canon(main)
+            main = agents_main(".")
+            if main and os.path.isfile(main):
+                return canon(os.path.join(root, main))
+            mains = []
+            for fp in html_files(root):
+                if under_imports(fp, root):
+                    continue
+                try:
+                    if is_main(Spec(fp)):
+                        mains.append(fp)
+                except OSError:
+                    pass
+            if len(mains) == 1:
+                return canon(mains[0])
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _session_tracking_notices(col):
+    """tracking_notices over COL while preserving lspec/tracking.json:
+    session sync is a report, not a check that updates transaction state."""
+    path = state_path("tracking.json")
+    state_dir = os.path.dirname(path)
+    dir_existed = os.path.isdir(state_dir)
+    existed = os.path.isfile(path)
+    prior = None
+    if existed:
+        try:
+            with open(path, "rb") as f:
+                prior = f.read()
+        except OSError:
+            prior = None
+    try:
+        return tracking_notices(col)
+    finally:
+        try:
+            if existed and prior is not None:
+                os.makedirs(state_dir, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix=".tracking.json", dir=state_dir)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(prior)
+                os.replace(tmp, path)
+            elif not existed and os.path.exists(path):
+                os.unlink(path)
+            if not dir_existed and os.path.isdir(state_dir):
+                try:
+                    os.rmdir(state_dir)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def _session_norm_remote(value):
+    """Compare source/remote URLs without trailing '.git' or '/'."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    while True:
+        if text.endswith("/"):
+            text = text[:-1]
+        elif text.endswith(".git"):
+            text = text[:-4]
+        else:
+            break
+    return text
+
+
+def _session_is_remote(source):
+    return bool(re.match(r"^[A-Za-z][\w+.-]*://|^[\w.-]+@[\w.-]+:", source))
+
+
+def _session_repo_matches_source(path, source, root):
+    if not os.path.isdir(path):
+        return False
+    if not _session_is_remote(source):
+        try:
+            src = local_source(source, root=root)
+        except (OSError, RuntimeError):
+            src = source
+        try:
+            return canon(os.path.abspath(path)) == canon(src)
+        except OSError:
+            return False
+    target = _session_norm_remote(source)
+    if not target:
+        return False
+    rc, out, _ = _session_git_read(path, "remote")
+    remotes = out.split() if rc == 0 else []
+    for remote in remotes:
+        rc_u, out_u, _ = _session_git_read(path, "remote", "get-url", remote)
+        if rc_u == 0 and _session_norm_remote(out_u.strip()) == target:
+            return True
+    return False
+
+
+def _session_source_repo(source, root, records):
+    if not isinstance(source, str) or not source.strip():
+        return None
+    source = source.strip()
+    for rec in records:
+        path = rec.get("path") if isinstance(rec, dict) else None
+        if path and _session_repo_matches_source(path, source, root):
+            return path
+    return None
+
+
+def _session_branch_hint(source, rev, root, recorded=None, repo=None):
+    """Best-effort followed branch from a brief record or the local source's
+    own branches; never a network fetch."""
+    if isinstance(recorded, str) and recorded.strip():
+        return recorded.strip()
+    if not rev:
+        return None
+    if repo:
+        src = repo
+    else:
+        try:
+            src = local_source(source, root=root)
+        except (OSError, RuntimeError):
+            return None
+    if not src or not os.path.isdir(src):
+        return None
+    rc, out, _ = _session_git_read(
+        src,
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "--points-at",
+        rev,
+        "refs/heads",
+    )
+    exact = [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
+    rc_c, out_c, _ = _session_git_read(
+        src, "symbolic-ref", "--quiet", "--short", "HEAD"
+    )
+    current = out_c.strip() if rc_c == 0 else None
+    if exact:
+        return current if current in exact else exact[0]
+    rc, out, _ = _session_git_read(
+        src,
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "--contains",
+        rev,
+        "refs/heads",
+    )
+    contains = [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
+    if current and current in contains:
+        return current
+    if len(contains) == 1:
+        return contains[0]
+    return contains[0] if contains else None
+
+
+def _session_write_rule(rec):
+    return (
+        "mirrored \u2014 never edit locally"
+        if rec["edits"] == "mirrored"
+        else "melded \u2014 owned here"
+    )
+
+
+def _session_import_lines(rec, note, root, brief_rec, out, attention, source_repo=None):
+    name, rev, edits, version = (
+        rec["name"],
+        rec["rev"],
+        rec["edits"],
+        rec["version"],
+    )
+    if version == "tracking":
+        state = note["state"] if note else "unknown"
+    else:
+        state = "current"
+    extra = " (pinned; not tracked)" if version != "tracking" else ""
+    out.append(
+        f"  import {name}: {edits}, {version} @ {rev} \u2014 source {rec['source']}; "
+        f"state={state}{extra}; write rule: {_session_write_rule(rec)}"
+    )
+    if version != "tracking":
+        return
+    recorded = None
+    if isinstance(brief_rec, dict):
+        for key in ("branch", "ref"):
+            value = brief_rec.get(key)
+            if isinstance(value, str) and value.strip():
+                recorded = value.strip()
+                break
+    branch = _session_branch_hint(rec["source"], rev, root, recorded, repo=source_repo)
+    if state == "behind":
+        on = f" on branch {branch}" if branch else ""
+        detail = f" ({note['line']})" if note and note.get("line") else ""
+        out.append(f"    update available: behind{on}{detail}")
+        out.append(f"    hint: python3 lspec.py import --update {name}")
+        attention.append(f"{name}: update available (behind{on})")
+    elif state in ("ahead", "unrelated"):
+        at = branch or "BRANCH"
+        out.append(
+            f"    wrong-line warning (default-branch mismatch): pass --at {at} when updating"
+        )
+        out.append(f"    hint: python3 lspec.py import --update {name} --at {at}")
+        attention.append(f"{name}: wrong-line ({state}) — pass --at {at}")
+    elif state in ("unreachable", "unknown"):
+        line = note["line"] if note and note.get("line") else state
+        out.append(f"    note: {line}")
+
+
+def session_sync(_args):
+    """Read-only report over the adopted brief's repositories and imports:
+    repo branch/head/upstream/dirty state, import tracking state and write
+    rules, and obligations/mismatches. Never writes the brief or repository,
+    fetches or pushes a participating repo, updates imports, or blocks."""
+    path, data, _origin, problem = session_load()
+    if problem:
+        print(f"SESSION \u2014 {problem}")
+        return 1
+    if data is None:
+        print(
+            "SESSION \u2014 none (opt-in: python3 lspec.py session open --intent TEXT --done TEXT)"
+        )
+        return 0
+    if not session_adopted(data):
+        print(
+            f"SESSION \u2014 another session's brief exists at {path} "
+            "(task state, not spec; opt-in)"
+        )
+        print("  read it explicitly: python3 lspec.py session show --adopt")
+        return 0
+    records, seen = [], set()
+    for rec in [data.get("home") or {}] + list(data.get("repos") or []):
+        if not isinstance(rec, dict) or not rec.get("path"):
+            continue
+        rp = os.path.abspath(rec["path"])
+        if rp in seen:
+            continue
+        seen.add(rp)
+        records.append({**rec, "path": rp})
+    brief_imports = {}
+    for rec in data.get("imports") or []:
+        if isinstance(rec, dict) and rec.get("name"):
+            rp = rec.get("repo")
+            brief_imports[(os.path.abspath(rp) if rp else None, rec["name"])] = rec
+    out = [f"SYNC \u2014 brief at {path} (read-only; task state, not spec)"]
+    attention = []
+    for record in records:
+        rp = record["path"]
+        role = record.get("role") or "participant"
+        out.append(f"REPO {rp} [{role}]")
+        state = _session_repo_state(rp)
+        if state["error"]:
+            out.append(f"  {state['error']} repository path: {rp}")
+            attention.append(f"{rp}: {state['error']} repository path")
+            continue
+        root = state["root"]
+        branch = state["branch"]
+        branch_text = branch + (" (detached HEAD)" if state["detached"] else "")
+        head = state["head"] or "(no commits)"
+        out.append(f"  branch: {branch_text}  head: {head}")
+        if state["upstream"]:
+            ahead = state["ahead"]
+            behind = state["behind"]
+            counts = (
+                f" (ahead {ahead}, behind {behind})"
+                if ahead is not None and behind is not None
+                else " (counts unknown)"
+            )
+            out.append(f"  upstream: {state['upstream']}{counts}")
+            if ahead:
+                out.append(
+                    f"  push pending: {ahead} commit(s) ahead of {state['upstream']}"
+                )
+                attention.append(f"{rp}: push pending ({ahead} ahead)")
+        else:
+            out.append("  upstream: none")
+        dirty_count = len(state["entries"])
+        out.append(
+            f"  working tree: {'dirty (' + str(dirty_count) + ' path(s))' if state['dirty'] else 'clean'}"
+        )
+        main = _session_repo_main(root, record, data)
+        col = None
+        notices = {}
+        if main:
+            try:
+                with _session_cwd(root):
+                    col = Collection(main)
+            except (OSError, RuntimeError) as e:
+                out.append(f"  note: collection unreadable ({e})")
+                col = None
+            if col is not None:
+                try:
+                    with _session_cwd(root):
+                        notices = {n["name"]: n for n in _session_tracking_notices(col)}
+                except (OSError, RuntimeError) as e:
+                    out.append(f"  note: tracking check failed ({e})")
+                    notices = {}
+        if col is not None:
+            for rec in sorted(
+                (r for r in col.imports.values() if not r["nested"]),
+                key=lambda r: r["name"],
+            ):
+                brief_rec = brief_imports.get((rp, rec["name"])) or brief_imports.get(
+                    (root, rec["name"])
+                )
+                source_repo = _session_source_repo(rec["source"], root, records)
+                _session_import_lines(
+                    rec,
+                    notices.get(rec["name"]),
+                    root,
+                    brief_rec,
+                    out,
+                    attention,
+                    source_repo,
+                )
+            for entry in state["entries"]:
+                ap = canon(os.path.join(root, entry["path"]))
+                if not col.mirrored(ap):
+                    continue
+                chain = col.import_chain(ap)
+                mrec = next((r for r in chain if r["edits"] == "mirrored"), chain[-1])
+                code = entry["code"]
+                staged = code[:1] not in (" ", "?")
+                dirty = code[1:2] not in (" ", "?")
+                kind = "staged" if staged and not dirty else "dirty"
+                if staged and dirty:
+                    kind = "staged+dirty"
+                out.append(
+                    f"  wrong-side edit [{kind}, {code.strip() or '??'}]: "
+                    f"{posix(entry['path'])} \u2014 write rule: {_session_write_rule(mrec)}"
+                )
+                attention.append(
+                    f"{mrec['name']}: wrong-side edit {posix(entry['path'])}"
+                )
+    if attention:
+        out.append(
+            f"SUMMARY \u2014 {len(attention)} obligation(s)/mismatch(es) need attention"
+        )
+    else:
+        out.append("SUMMARY \u2014 nothing needs attention")
+    for line in out:
+        print(line)
+    return 1 if attention else 0
+
+
 def session_open(args):
     root = repo_root()
     if root is None:
@@ -7256,7 +7722,11 @@ def cmd_session(args):
         return session_clear(args)
     if action == "link":
         return session_link(args)
-    print("lspec session: choose open, show, note, clear or link", file=sys.stderr)
+    if action == "sync":
+        return session_sync(args)
+    print(
+        "lspec session: choose open, show, note, clear, link or sync", file=sys.stderr
+    )
     return 2
 
 
@@ -10853,6 +11323,18 @@ def git_net(*args, cwd, batch=False, timeout=None):
     return r.stdout
 
 
+def ancestry_status(ancestor, descendant, cwd):
+    """0 when ANCESTOR is an ancestor of DESCENDANT, 1 when not, another git
+    failure code when the question cannot be answered; check disabled."""
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).returncode
+
+
 def fetch_upstream(source, rev=None, batch=False, timeout=None):
     """-> (scratch repository holding SOURCE at REV, full sha). REV defaults to
     upstream's HEAD; a sha, tag or branch is fetched directly, or the whole
@@ -11375,6 +11857,90 @@ def rewrite_import_decl(main_path, rid, sha, edits=None, version=None, source=No
         fh.write(text[:a] + new_row + text[b:])
 
 
+def branches_containing(tmp, source, rev):
+    """Upstream branch names whose tip contains REV, in the scratch repo TMP.
+    The source's branch heads are fetched so each tip can answer ancestry;
+    refs/heads/ is stripped from the names."""
+    src = local_source(source)
+    try:
+        listed = git_net("ls-remote", "--heads", src, cwd=tmp)
+    except RuntimeError as e:
+        raise ImportRefused(f"cannot list upstream branches of {source}: {e}") from e
+    heads = []
+    for row in listed.splitlines():
+        parts = row.split()
+        if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+            heads.append((parts[0], parts[1][len("refs/heads/") :]))
+    if not heads:
+        return []
+    try:
+        git_net(
+            "fetch",
+            "-q",
+            src,
+            "+refs/heads/*:refs/remotes/up/*",
+            cwd=tmp,
+        )
+    except RuntimeError:
+        for tip, _ in heads:
+            try:
+                git_net("fetch", "-q", src, tip, cwd=tmp)
+            except RuntimeError:
+                pass
+    return sorted(name for tip, name in heads if ancestry_status(rev, tip, tmp) == 0)
+
+
+def ensure_implicit_update_descends(tmp, rec, sha):
+    """A plain import --update resolves upstream HEAD; refuse it when that
+    target does not descend from the mirror revision, naming the branch or
+    branches that do, so an update cannot move the mirror onto another line
+    or backwards. Explicit --at is the operator's assertion and bypasses this."""
+    name, rev, source = rec["name"], rec["rev"], rec["source"]
+    src = local_source(source)
+    present = (
+        subprocess.run(
+            ["git", "cat-file", "-e", rev + "^{commit}"],
+            cwd=tmp,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if not present:
+        try:
+            git_net("fetch", "-q", src, rev, cwd=tmp)
+        except RuntimeError as e:
+            raise ImportRefused(
+                f"{name}: cannot fetch the mirror revision {rev[:12]} from "
+                f"{source}: {e}"
+            ) from e
+    rc = ancestry_status(rev, sha, tmp)
+    if rc == 0:
+        return
+    if rc != 1:
+        raise ImportRefused(
+            f"{name}: cannot verify whether upstream HEAD {sha[:12]} descends "
+            f"from the mirror revision {rev[:12]} (git merge-base exited {rc})"
+        )
+    branches = branches_containing(tmp, source, rev)
+    if not branches:
+        raise ImportRefused(
+            f"{name}: upstream HEAD {sha[:12]} does not descend from the mirror "
+            f"revision {rev[:12]}; no current branch contains the mirror; pass --at REV"
+        )
+    if len(branches) == 1:
+        raise ImportRefused(
+            f"{name}: upstream HEAD {sha[:12]} does not descend from the mirror "
+            f"revision {rev[:12]}; branch {branches[0]} contains the mirror; "
+            f"pass --at BRANCH (here --at {branches[0]})"
+        )
+    raise ImportRefused(
+        f"{name}: upstream HEAD {sha[:12]} does not descend from the mirror "
+        f"revision {rev[:12]}; branches {', '.join(branches)} contain the mirror; "
+        "pass --at BRANCH to choose one"
+    )
+
+
 def import_update(col, args):
     name = args.update
     rec = next(
@@ -11399,6 +11965,8 @@ def import_update(col, args):
         return import_merge(col, rec, args)
     tmp, sha = fetch_upstream(rec["source"], args.at)
     try:
+        if rec["edits"] == "mirrored" and args.at is None:
+            ensure_implicit_update_descends(tmp, rec, sha)
         entry = posix(os.path.relpath(rec["entry"], rec["dir"]))
         specs, linked, notes, files = select_unit(tmp, sha, entry)
         print_selection(sha, specs, linked, notes)
@@ -12609,12 +13177,13 @@ TRACK_TIMEOUT = 30  # seconds per network step of a tracking check at start
 
 
 def tracking_notices(col):
-    """One record per tracking import: behind by N commits, up to date, or
-    unreachable; never a block, never a write to the collection
-    (portability.html dl-tracking). Each check is kept in lspec/tracking.json,
-    transaction state, so serve can say when upstream was last looked at.
-    -> [{"name", "state", "line"}], state one of behind | current |
-    unreachable | unknown."""
+    """One record per tracking import: behind by N commits, ahead of upstream
+    HEAD, unrelated, up to date, or unreachable; never a block, never a write
+    to the collection (portability.html dl-tracking). Each check is kept in
+    lspec/tracking.json, transaction state, so serve can say when upstream
+    was last looked at.
+    -> [{"name", "state", "line"}], state one of behind | ahead | unrelated |
+    current | unreachable | unknown."""
     out, seen = [], read_state("tracking.json") or {}
     for key, rec in sorted(col.imports.items()):
         if rec["nested"] or rec["version"] != "tracking":
@@ -12624,6 +13193,7 @@ def tracking_notices(col):
             "rev": rec["rev"],
             "upstream": None,
             "behind": None,
+            "state": None,
             "error": None,
         }
         seen[rec["name"]] = note
@@ -12631,6 +13201,7 @@ def tracking_notices(col):
             tmp, sha = fetch_upstream(rec["source"], batch=True, timeout=TRACK_TIMEOUT)
         except ImportRefused as e:
             note["error"] = str(e)
+            note["state"] = "unreachable"
             out.append(
                 {
                     "name": rec["name"],
@@ -12643,6 +13214,7 @@ def tracking_notices(col):
         try:
             if sha == rec["rev"]:
                 note["behind"] = 0
+                note["state"] = "current"
                 out.append(
                     {
                         "name": rec["name"],
@@ -12661,17 +13233,57 @@ def tracking_notices(col):
                     batch=True,
                     timeout=TRACK_TIMEOUT,
                 )
-                n = git("rev-list", "--count", f"{rec['rev']}..{sha}", cwd=tmp).strip()
-                note["behind"] = int(n)
-                out.append(
-                    {
-                        "name": rec["name"],
-                        "state": "behind",
-                        "line": f"{rec['name']}: upstream has {n} new commit(s) since "
-                        f"{rec['rev'][:12]}",
-                    }
-                )
+                rec_to_head = ancestry_status(rec["rev"], sha, tmp)
+                head_to_rec = ancestry_status(sha, rec["rev"], tmp)
+                if rec_to_head == 0:
+                    n = int(
+                        git(
+                            "rev-list", "--count", f"{rec['rev']}..{sha}", cwd=tmp
+                        ).strip()
+                    )
+                    note["behind"] = n
+                    note["state"] = "behind"
+                    out.append(
+                        {
+                            "name": rec["name"],
+                            "state": "behind",
+                            "line": f"{rec['name']}: upstream has {n} new commit(s) since "
+                            f"{rec['rev'][:12]}",
+                        }
+                    )
+                elif head_to_rec == 0:
+                    n = int(
+                        git(
+                            "rev-list", "--count", f"{sha}..{rec['rev']}", cwd=tmp
+                        ).strip()
+                    )
+                    note["state"] = "ahead"
+                    out.append(
+                        {
+                            "name": rec["name"],
+                            "state": "ahead",
+                            "line": f"{rec['name']}: upstream HEAD is behind the mirror; "
+                            f"the mirror is {n} commit(s) newer ({sha[:12]} -> "
+                            f"{rec['rev'][:12]})",
+                        }
+                    )
+                elif rec_to_head == 1 and head_to_rec == 1:
+                    note["state"] = "unrelated"
+                    out.append(
+                        {
+                            "name": rec["name"],
+                            "state": "unrelated",
+                            "line": f"{rec['name']}: the mirror and upstream HEAD are "
+                            f"different lines ({rec['rev'][:12]} vs {sha[:12]})",
+                        }
+                    )
+                else:
+                    raise RuntimeError(
+                        f"git merge-base --is-ancestor could not classify "
+                        f"{rec['rev'][:12]} and {sha[:12]}"
+                    )
             except RuntimeError:
+                note["state"] = "unknown"
                 out.append(
                     {
                         "name": rec["name"],
@@ -13206,6 +13818,10 @@ the brief exists. `show --adopt` reads that other brief explicitly, read-only.
          --refresh re-derives bases and import settings
   link   write a one-hop pointer into another repository and record it
   clear  delete the home brief and the pointers it recorded (home only)
+  sync   read-only report of the brief's repositories and imports: branch,
+         head, upstream ahead/behind, dirty tree, import tracking state and
+         write rules, obligations and mismatches; exits 1 when any needs
+         attention, never mutates, fetches, pushes or updates
 
 `start` prints an existing brief in full only where it was opened, and marks
 moved bases or import settings stale; elsewhere it says another session's brief
@@ -13252,7 +13868,10 @@ changes the slot's text asks the answer's review. start lists every slot.
 --update NAME [--at REV]: refetches a mirrored import at REV (default HEAD),
 replaces its files and the row's revision, and stages the change for the gate,
 which asks every review the changed claims trigger (the dependents' neighbor
-items) and acknowledges the update (updated). A melded update three-way merges
+items) and acknowledges the update (updated). Without --at, a mirrored update
+is refused when the resolved target does not descend from the recorded
+revision; the error names the upstream branches that contain the mirror, to
+pass as --at. Explicit --at applies the chosen target. A melded update three-way merges
 the recorded base, the new revision and the local copy file by file (git
 merge-file), the demotion applied to both upstream sides first so an upstream
 edit to a removed operating part is dropped, not merged; conflicts stay in the
@@ -13518,13 +14137,16 @@ function node(n){var a=el("a","n"+(n.role==="import"?" imp":"")+(n.url===D.curre
   a.appendChild(el("span","f",base(n.path)));a.appendChild(el("span","tag"+(n.role==="import"?" imp":n.role==="supporting"?" sup":""),n.role));
   if(n.row)a.appendChild(el("span","via","via "+n.row));
   var det=null;
-  if(n.import){var t=n.import.track,behind=t&&!t.error&&t.behind?t.behind:0;
-    var sum=n.import.edits+" \u00b7 "+n.import.version+(n.import.version==="tracking"?(!t?" \u00b7 not checked":t.error?" \u00b7 unreachable":behind?" \u00b7 "+behind+" behind":" \u00b7 up to date"):"");
-    a.appendChild(el("span","via"+(behind?" behind":""),sum));
+  if(n.import){var t=n.import.track,behind=t&&!t.error&&t.behind?t.behind:0,
+    ts=t&&!t.error?(t.state||(behind?"behind":"current")):(t&&t.error?"unreachable":null);
+    var sum=n.import.edits+" \u00b7 "+n.import.version+(n.import.version==="tracking"?(!t?" \u00b7 not checked":t.error?" \u00b7 unreachable":ts==="ahead"?" \u00b7 mirror ahead":ts==="unrelated"?" \u00b7 different lines":behind?" \u00b7 "+behind+" behind":" \u00b7 up to date"):"");
+    a.appendChild(el("span","via"+(behind||ts==="ahead"||ts==="unrelated"?" behind":""),sum));
     det=el("div","det");var line=function(txt,cls){det.appendChild(el("span","cnt"+(cls?" "+cls:""),txt));};
     line("from "+n.import.source);line("at "+n.import.rev+(n.import.version==="pinned"?", pinned: never checked upstream":""));
     if(n.import.version==="tracking")line(!t?"upstream not checked since this revision; start checks it":
-      t.error?"upstream unreachable "+ago(t.ago)+" ago":"upstream checked "+ago(t.ago)+" ago: "+(behind?behind+" commit"+(behind===1?"":"s")+" behind":"up to date"),behind?"behind":"");
+      t.error?"upstream unreachable "+ago(t.ago)+" ago":ts==="ahead"?"upstream checked "+ago(t.ago)+" ago: upstream HEAD is behind the mirror":
+      ts==="unrelated"?"upstream checked "+ago(t.ago)+" ago: mirror and upstream HEAD are different lines":
+      "upstream checked "+ago(t.ago)+" ago: "+(behind?behind+" commit"+(behind===1?"":"s")+" behind":"up to date"),behind||ts==="ahead"||ts==="unrelated"?"behind":"");
     var r=n.relation,mine=D.version==="source"?"this live-spec":"this instance's live-spec";
     if(r)line(r.rel==="same"?"same live-spec as "+mine:r.rel==="older"?"live-spec "+r.n+" commit"+(r.n===1?"":"s")+" older than "+mine:
       r.rel==="newer"?"live-spec "+r.n+" commit"+(r.n===1?"":"s")+" newer than "+mine:r.rel==="diverged"?"live-spec diverged from "+mine:
@@ -13973,7 +14595,7 @@ def version_relation(carried, mine):
 
 def serve_tracking(rec):
     """The last upstream check start made for a tracking import, if it was of
-    the revision the import holds now: {ago, behind, error} or None."""
+    the revision the import holds now: {ago, behind, error, state} or None."""
     note = (
         (read_state("tracking.json") or {}).get(rec["name"])
         if repo_root() is not None
@@ -13985,6 +14607,7 @@ def serve_tracking(rec):
         "ago": max(0, int(time.time()) - int(note.get("checked", 0))),
         "behind": note.get("behind"),
         "error": note.get("error"),
+        "state": note.get("state"),
     }
 
 
@@ -20278,11 +20901,11 @@ def main(argv):
     add_main(bd)
     se = sub.add_parser(
         "session",
-        help="opt-in session brief: open | show | note | clear | link",
+        help="opt-in session brief: open | show | note | clear | link | sync",
         formatter_class=raw,
         epilog=HELP["session"],
     )
-    se.add_argument("action", choices=["open", "show", "note", "clear", "link"])
+    se.add_argument("action", choices=["open", "show", "note", "clear", "link", "sync"])
     se.add_argument("path", nargs="?", help="for link: the participating repository")
     se.add_argument("--intent", metavar="TEXT", help="open: what this work is for")
     se.add_argument(

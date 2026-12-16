@@ -6968,6 +6968,158 @@ class Imports(unittest.TestCase):
         out = reconcile_out(d, "docs: import electrical")
         self.assertIn("[mirror] imports/electrical/imports/cells/battery.html", out)
 
+    def _master_branch(self, u):
+        cur = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=u).strip()
+        if cur != "master":
+            sh("git", "branch", "-m", "master", cwd=u)
+
+    def _notices(self, d):
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            col = lspec.Collection("main.html")
+            return {n["name"]: n for n in lspec.tracking_notices(col)}
+        finally:
+            os.chdir(cwd)
+
+    def _import_and_commit(
+        self, d, u, edits="mirrored", version="pinned", at="parallel"
+    ):
+        rc, out = do_import(d, u, edits, version, "electrical", "--at", at)
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(d, "docs: import electrical")
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(d)
+
+    def test_tracking_notices_classifies_ancestry(self):
+        """A mirror ahead of upstream HEAD is ahead, not '0 new commits'; a
+        mirror behind it counts commits; equal is current; diverged lines are
+        unrelated."""
+        u, d_parallel = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel 1")
+        edit(u, "electrical.html", "24 V", "48 V")
+        commit(u, "docs: parallel 2")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self._import_and_commit(d_parallel, u, version="tracking", at="parallel")
+        ahead = self._notices(d_parallel)["electrical"]
+        self.assertEqual(ahead["state"], "ahead")
+        self.assertIn("upstream HEAD is behind the mirror", ahead["line"])
+        self.assertNotIn("0 new commit", ahead["line"])
+        d_master = importer()
+        self._import_and_commit(d_master, u, version="tracking", at="master")
+        sh("git", "checkout", "-q", "parallel", cwd=u)
+        behind = self._notices(d_master)["electrical"]
+        self.assertEqual(behind["state"], "behind")
+        self.assertIn("upstream has 2 new commit(s) since", behind["line"])
+        current = self._notices(d_parallel)["electrical"]
+        self.assertEqual(current["state"], "current")
+        self.assertIn("up to date at", current["line"])
+        sh("git", "checkout", "-q", "-b", "other", "master", cwd=u)
+        edit(u, "notes.md", "measured", "measured elsewhere")
+        commit(u, "docs: other line")
+        unrelated = self._notices(d_parallel)["electrical"]
+        self.assertEqual(unrelated["state"], "unrelated")
+        self.assertIn("different lines", unrelated["line"])
+
+    def test_import_update_without_at_refuses_non_descendant(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self._import_and_commit(d, u, at="parallel")
+        manifest_before = state_file(d, "imports.json").read_text()
+        main_before = Path(d, "main.html").read_text()
+        files_before = {
+            p: Path(d, "imports", "electrical", p).read_bytes()
+            for p in ("electrical.html", "battery.html", "sizing.html", "notes.md")
+        }
+        rc, out = cli(d, "import", "--update", "electrical")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("branch parallel contains the mirror", out)
+        self.assertIn("--at parallel", out)
+        self.assertEqual(state_file(d, "imports.json").read_text(), manifest_before)
+        self.assertEqual(Path(d, "main.html").read_text(), main_before)
+        for p, data in files_before.items():
+            self.assertEqual(Path(d, "imports", "electrical", p).read_bytes(), data)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=d).strip(), "")
+
+    def test_import_update_with_explicit_at_succeeds(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel 1")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self._import_and_commit(d, u, at="parallel")
+        sh("git", "checkout", "-q", "parallel", cwd=u)
+        edit(u, "electrical.html", "24 V", "48 V")
+        commit(u, "docs: parallel 2")
+        newer = sh("git", "rev-parse", "HEAD", cwd=u).strip()
+        sh("git", "checkout", "-q", "master", cwd=u)
+        rc, out = cli(d, "import", "--update", "electrical", "--at", "parallel")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("file(s) replaced", out)
+        manifest = json.loads(state_file(d, "imports.json").read_text())
+        self.assertEqual(manifest["electrical"]["rev"], newer)
+        self.assertIn(f"@ {newer} mirrored pinned", Path(d, "main.html").read_text())
+        self.assertIn(
+            "48 V", Path(d, "imports", "electrical", "electrical.html").read_text()
+        )
+
+    def test_import_update_refuses_multiple_containing_branches(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel")
+        sh("git", "branch", "twin", "parallel", cwd=u)
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self._import_and_commit(d, u, at="parallel")
+        rc, out = cli(d, "import", "--update", "electrical")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("parallel", out)
+        self.assertIn("twin", out)
+        self.assertIn("--at BRANCH", out)
+
+    def test_import_update_refuses_when_no_branch_contains_mirror(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "temp", cwd=u)
+        edit(u, "electrical.html", "12 V", "13 V")
+        commit(u, "docs: temp")
+        orphan = sh("git", "rev-parse", "HEAD", cwd=u).strip()
+        sh("git", "tag", "keep", orphan, cwd=u)
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self._import_and_commit(d, u, at=orphan)
+        sh("git", "branch", "-D", "temp", cwd=u)
+        rc, out = cli(d, "import", "--update", "electrical")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no current branch contains the mirror", out)
+        self.assertIn("--at", out)
+
+    def test_melded_update_is_not_guarded(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        rc, out = do_import(d, u, "melded", "pinned", "electrical", "--at", "parallel")
+        self.assertEqual(rc, 0, out)
+        edit(u, "notes.md", "measured", "measured again")
+        commit(u, "docs: master moves")
+        master_sha = sh("git", "rev-parse", "HEAD", cwd=u).strip()
+        rc, out = cli(d, "import", "--update", "electrical")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("merged into the local copy", out)
+        manifest = json.loads(state_file(d, "imports.json").read_text())
+        self.assertEqual(manifest["electrical"]["rev"], master_sha)
+
     def test_tracking_import_is_noticed_at_start(self):
         """dl-tracking: start reports a tracking import that is behind and
         writes nothing; a pinned one is not checked."""
@@ -12984,8 +13136,12 @@ class ParallelDispositionCache(unittest.TestCase):
             sh("git", "add", "motor.html", cwd=self.d)
             lspec.forget_history()
             parents, changed = lspec.par_staged_basis()
-            with mock.patch.object(lspec, "Collection", wraps=lspec.Collection) as build:
-                result = lspec.par_owed(lspec.MergeScanner("main.html"), parents, changed)
+            with mock.patch.object(
+                lspec, "Collection", wraps=lspec.Collection
+            ) as build:
+                result = lspec.par_owed(
+                    lspec.MergeScanner("main.html"), parents, changed
+                )
                 build.assert_called_once()
                 self.assertEqual(build.call_args.kwargs["basis"], changed)
             self.assertNotEqual(result, expected)
@@ -12993,6 +13149,7 @@ class ParallelDispositionCache(unittest.TestCase):
     def test_snapshot_corruption_is_a_miss_and_callers_get_private_copies(self):
         self.reset()
         with contextlib.chdir(self.d):
+
             def load():
                 return lspec.MergeScanner("main.html").candidate_snapshot(self.tree)
 
@@ -13055,10 +13212,19 @@ class ParallelDispositionCache(unittest.TestCase):
             self.assertEqual(sc.scan("HEAD")["rejected_reviews"], [])
             message = (
                 "docs: record\n\nReconciled: landing-event-v1 "
-                + "0" * 40 + " " + "0" * 64 + " []"
+                + "0" * 40
+                + " "
+                + "0" * 64
+                + " []"
             )
             record = sh(
-                *self.G, "commit-tree", self.tree, "-p", self.merge, "-m", message,
+                *self.G,
+                "commit-tree",
+                self.tree,
+                "-p",
+                self.merge,
+                "-m",
+                message,
                 cwd=self.d,
             ).strip()
             with mock.patch.object(
@@ -13070,11 +13236,21 @@ class ParallelDispositionCache(unittest.TestCase):
     def test_restaging_a_restored_drop_clears_the_inherited_question(self):
         dropped = self.dropped_tree()
         merge = sh(
-            *self.G, "commit-tree", dropped, "-p", self.left, "-p", self.right,
-            "-m", "docs: dropped motor change", cwd=self.d,
+            *self.G,
+            "commit-tree",
+            dropped,
+            "-p",
+            self.left,
+            "-p",
+            self.right,
+            "-m",
+            "docs: dropped motor change",
+            cwd=self.d,
         ).strip()
         with contextlib.chdir(self.d):
-            pending = lspec.MergeScanner("main.html").scan(merge)["additional_questions"]
+            pending = lspec.MergeScanner("main.html").scan(merge)[
+                "additional_questions"
+            ]
             self.assertEqual([q["kind"] for q in pending], ["disposition"])
             lspec.forget_history()
             sc = lspec.MergeScanner("main.html")
@@ -16538,6 +16714,195 @@ class SessionContinuity(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             rc, out = cli(d, "start")
             self.assertEqual(rc, 0, out)
+
+
+class SessionSync(unittest.TestCase):
+    """session sync: a read-only report over the adopted brief's repositories
+    and imports; exits 1 only when an obligation or mismatch needs attention."""
+
+    def _master_branch(self, u):
+        cur = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=u).strip()
+        if cur != "master":
+            sh("git", "branch", "-m", "master", cwd=u)
+
+    def open_brief(self, d, intent="sync test"):
+        rc, out = cli(d, "session", "open", "--intent", intent, "--done", "reported")
+        self.assertEqual(rc, 0, out)
+
+    def import_and_commit(self, d, u, version="tracking", at="master"):
+        rc, out = do_import(d, u, "mirrored", version, "electrical", "--at", at)
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(d, "docs: import electrical")
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(d)
+
+    def test_clean_current_repo_and_import_exit_zero(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        self.import_and_commit(d, u, "tracking", "master")
+        self.open_brief(d)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 0, out)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        self.assertIn(f"branch: {branch}", out)
+        self.assertIn(head, out)
+        self.assertIn("import electrical: mirrored, tracking", out)
+        self.assertIn("state=current", out)
+        self.assertIn("write rule: mirrored", out)
+        self.assertIn("never edit locally", out)
+        self.assertIn("SUMMARY — nothing needs attention", out)
+
+    def test_repo_ahead_of_upstream_reports_push_pending(self):
+        origin = repo()
+        self.addCleanup(shutil.rmtree, origin, ignore_errors=True)
+        clone = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, clone, ignore_errors=True)
+        os.rmdir(clone)
+        sh("git", "clone", "-q", origin, clone, cwd=origin)
+        edit(clone, "motor.html", "120 kW", "105 kW")
+        commit(clone, "docs: local work")
+        self.open_brief(clone)
+        rc, out = cli(clone, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(clone, out)
+        self.assertIn("push pending", out)
+        self.assertIn("ahead 1", out)
+
+    def test_import_behind_on_followed_branch_reports_update(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel 1")
+        self.import_and_commit(d, u, "tracking", "parallel")
+        sh("git", "checkout", "-q", "parallel", cwd=u)
+        edit(u, "electrical.html", "24 V", "48 V")
+        commit(u, "docs: parallel 2")
+        self.open_brief(d)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("import electrical", out)
+        self.assertIn("state=behind", out)
+        self.assertIn("update available", out)
+        self.assertIn("parallel", out)
+
+    def test_unreachable_upstream_is_a_notice_not_a_crash(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        self.import_and_commit(d, u, "tracking", "master")
+        self.open_brief(d)
+        shutil.rmtree(u, ignore_errors=True)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("electrical", out)
+        self.assertIn("state=unreachable", out)
+        self.assertIn("upstream unreachable", out)
+
+    def test_import_unrelated_or_ahead_warns_wrong_line_and_at(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self.import_and_commit(d, u, "tracking", "parallel")
+        self.open_brief(d)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("state=ahead", out)
+        self.assertIn("wrong-line warning", out)
+        self.assertIn("default-branch mismatch", out)
+        self.assertIn("--at parallel", out)
+        edit(u, "notes.md", "measured", "measured on master")
+        commit(u, "docs: master line")
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("state=unrelated", out)
+        self.assertIn("wrong-line warning", out)
+        self.assertIn("--at parallel", out)
+
+    def test_import_url_source_uses_recorded_repo_branch(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        sh("git", "checkout", "-q", "-b", "parallel", cwd=u)
+        edit(u, "electrical.html", "12 V", "24 V")
+        commit(u, "docs: parallel")
+        sh("git", "checkout", "-q", "master", cwd=u)
+        self.import_and_commit(d, u, "tracking", "parallel")
+        url = "file://" + lspec.posix(lspec.canon(u))
+        sh("git", "remote", "add", "origin", url + ".git", cwd=u)
+        src = lspec.posix(lspec.canon(u))
+        edit(
+            d,
+            "main.html",
+            f"<code data-import>{src} @",
+            f"<code data-import>{url} @",
+        )
+        commit(d, "docs: record remote source")
+        rc, out = cli(
+            d,
+            "session",
+            "open",
+            "--intent",
+            "url source",
+            "--done",
+            "reported",
+            "--repo",
+            f"{u}=upstream",
+        )
+        self.assertEqual(rc, 0, out)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("state=ahead", out)
+        self.assertIn("--at parallel", out)
+        self.assertNotIn("--at BRANCH", out)
+
+    def test_dirty_or_staged_file_under_mirrored_import_is_wrong_side(self):
+        u, d = upstream(), importer()
+        self._master_branch(u)
+        self.import_and_commit(d, u, "pinned", "master")
+        self.open_brief(d)
+        staged = "imports/electrical/battery.html"
+        dirty = "imports/electrical/extra.md"
+        edit(d, staged, "100 Ah", "200 Ah")
+        sh("git", "add", staged, cwd=d)
+        Path(d, dirty).write_text("local note\n")
+        before = sh("git", "status", "--porcelain", cwd=d)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(staged, out)
+        self.assertIn(dirty, out)
+        self.assertIn("wrong-side edit", out)
+        self.assertIn("mirrored", out)
+        self.assertIn("never edit locally", out)
+        self.assertEqual(before, sh("git", "status", "--porcelain", cwd=d))
+
+    def test_another_worktrees_brief_is_not_adopted_and_changes_nothing(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.open_brief(d, intent="secret-intent")
+        brief = state_file(d, "session.json")
+        before = brief.read_text()
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", wt, "HEAD", cwd=d)
+        rc, out = cli(wt, "session", "sync")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("another session's brief exists", out)
+        self.assertNotIn("secret-intent", out)
+        self.assertEqual(brief.read_text(), before)
+        self.assertFalse(state_file(d, "tracking.json").exists())
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=d).strip(), "")
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=wt).strip(), "")
+
+    def test_no_brief_reports_none_and_exits_zero(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        rc, out = cli(d, "session", "sync")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SESSION — none", out)
 
 
 class FanInInspector(unittest.TestCase):

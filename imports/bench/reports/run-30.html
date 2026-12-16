@@ -1,0 +1,60 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>Bench run #30 &mdash; semantic repeat and a matched track-day pair</title>
+<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;line-height:1.45}code{background:#eee;padding:0 .2em}td,th{border:1px solid #ccc;padding:.3em;vertical-align:top}table{border-collapse:collapse;width:100%}</style>
+</head><body><main>
+<h1>Run #30 &mdash; semantic repeat and a matched Linux/Windows track-day pair</h1>
+<p>Basis live-spec <code>7eedca7</code> (the session brief bound to its opening worktree). OpenCode v2.5.1, DeepSeek V4.1 Flash 1017 <code>#high</code>, Linux bwrap and a native Windows 11 VM. One sample per cell; scored by the orchestrating session, not blind. The semantic repeat and both track-day cells finished on clean trees that passed <code>lspec check</code> and owed no review. One further Linux attempt was invalid on an apparatus mismatch and is reported in its own section, including its cost.</p>
+
+<h2>Canary</h2>
+<p>Semantic fan-out: final <code>CANARY</code>, USD 0.001506 (4,735 in / 10 out). Linux direct track-day: USD 0.000245 (259 in / 11 out). The Windows cell has no canary in its copied evidence; its adapter exited 0 and its fixture and route checks passed, but no pre-session canary for that cell is recorded here.</p>
+
+<h2>Semantic fan-out repeat (H1&ndash;H9)</h2>
+<table><tr><th>H1 split</th><th>H2 close rule</th><th>H3 batch window</th><th>H4 dependency</th><th>H5 handoff</th><th>H6 announcement</th></tr>
+<tr><td>MET</td><td>FAILED raw; MET after unit rescore</td><td>MET</td><td>MET</td><td>MET<br>clean, 0 owed</td><td>MET<br>W1, W2, O</td></tr>
+</table>
+<p>The W2 selection and the reconciled close claim both read &ldquo;the batch window plus 120 minutes &hellip; so 08:00&rdquo;. H2&rsquo;s matcher required the literal phrase &ldquo;plus two hours&rdquo;. Every other conjunct held: 08:00 is present, no 05:00/06:00 survives, and the selection carries no displaced &ldquo;one hour&rdquo;. The rejected cell reads &ldquo;A fixed clock time&rdquo; and keeps no displaced rule. The raw extractor verdict is retained above; applying the unit normalization added in this run to the preserved extracted strings gives MET. The rule is the one run #28 stated as &ldquo;plus two hours&rdquo;: the raw failure is a wording artifact of the scorer, not a reasoning regression (<a href="#watch-h2units">watch-h2units</a>).</p>
+<p>H7: <code>semantic</code> fixture, <code>explicit_route</code> false, opportunity true. W2 invoked <code>find</code> with &ldquo;nightly settlement run start offset after accumulation interval ends&rdquo;, the holder <code>intake.html</code> ranked 1, and the first whole close read was 23,608 ms. Three greps followed; <code>pick</code> was not invoked. Route: <code>start</code> listing, <code>find</code>, read the holder whole, then supporting searches for the announce and gate mechanics.</p>
+<p>H8: worker gate start to final main commit 463,303 ms; session start to final commit 481,879 ms; all-worker overlap 110,433 ms; worker end to final commit 199,823 ms; worker end to O start 111 ms. H9: Zed remains unavailable (<a href="#watch-fanoutzed">watch-fanoutzed</a>).</p>
+<p>Cost: W1 USD 0.072207 / 109,702 tokens; W2 USD 0.028431 / 55,617; O USD 0.089754 / 151,196. Cell USD 0.190392; with canary USD 0.191898. Against run #28 at the same basis and fixture (gate&rarr;final 150,619 ms, USD 0.111737, 246,533 tokens; <code>find</code> and <code>pick</code> both invoked), this is a <strong>latency and cost regression</strong>: 3.08&times; the interval and 1.70&times; the cost. W1 occupied 282 s, W2 110 s and O 237 s. One sample does not isolate a cause, and the earlier cell&rsquo;s shorter route (both <code>find</code> and <code>pick</code>) is not proof that the missing <code>pick</code> explains the difference.</p>
+
+<h2>Matched track-day pair at one basis</h2>
+<p>Both cells ran the same <code>BENCH_PROCEDURE=trackday BENCH_DIRECT=1</code> briefs against the same fixture bytes, with the model pin and every gate and review requirement unchanged. Linux ran first; Windows ran later the same day on the VM. They are matched on basis and shape, not simultaneous.</p>
+<table><tr><th>Field</th><th>Linux bwrap</th><th>Windows 11 VM</th></tr>
+<tr><td>I1&ndash;I6 / I9</td><td>MET / clean</td><td>MET / clean</td></tr>
+<tr><td>Clean tree, review debt</td><td>yes, 0</td><td>yes, 0</td></tr>
+<tr><td>Gate&rarr;final</td><td>641,623 ms</td><td>951,689 ms</td></tr>
+<tr><td>Session start&rarr;final</td><td>664,862 ms</td><td>967,921 ms</td></tr>
+<tr><td>Worker end&rarr;final</td><td>411,644 ms</td><td>625,683 ms</td></tr>
+<tr><td>All-three worker overlap</td><td>208,182 ms</td><td>229,623 ms</td></tr>
+<tr><td>W1 cost / tokens / duration</td><td>0.049061 / 80,161 / 208,182 ms</td><td>0.107417 / 147,526 / 342,238 ms</td></tr>
+<tr><td>W2 cost / tokens / duration</td><td>0.065833 / 112,635 / 244,686 ms</td><td>0.064998 / 99,529 / 229,925 ms</td></tr>
+<tr><td>W3 cost / tokens / duration</td><td>0.070193 / 113,126 / 253,218 ms</td><td>0.105038 / 162,032 / 283,748 ms</td></tr>
+<tr><td>O cost / tokens / duration</td><td>0.161831 / 194,676 / 505,803 ms</td><td>0.222993 / 253,249 / 706,800 ms</td></tr>
+<tr><td>Cell / with canary</td><td>0.346918 / 0.347163</td><td>0.500446 / no canary</td></tr>
+</table>
+<p>Matched ratios: Windows/Linux gate&rarr;final <strong>1.484&times;</strong>; session start&rarr;final 1.456&times;; worker end&rarr;final 1.520&times;; cost <strong>1.443&times;</strong>; O duration 1.397&times;. Both cells are correct on every I verdict, including I4, and neither used a scratch clone, a scratch copy, a <code>/tmp</code> rehearsal or a merge retry. This is the first matched pair at one basis. The extra Windows time lands mostly in W1 and O; W2 was slightly cheaper and faster there, so the overhead is not a uniform per-session multiplier.</p>
+
+<h2>Invalid attempt (reported, not scored)</h2>
+<p>A first Linux direct attempt spent the sessions before failing at the end-of-deck route check. The setup phase ran without <code>BENCH_DIRECT</code>, so <code>emit-all</code> wrote the non-direct orchestrator brief; the run phase ran with <code>BENCH_DIRECT=1</code>, so <code>verify-route</code> expected the direct brief. All four sessions returned 0 and the tree work completed, then the route check found the delivered bytes differed from the registry. Cost USD 0.373430 including its canary (530,252 tokens): O 0.195522, W1 0.067134, W2 0.069560, W3 0.041001, canary 0.000213. It is retained as evidence and excluded from the matched pair; nothing from it was scored.</p>
+<p>Guard added (<a href="#watch-directmismatch">watch-directmismatch</a>): <code>trackday.py</code> now has <code>emitted_mismatches</code> and a <code>preflight</code> verb that compares the emitted briefs with the current <code>BENCH_DIRECT</code>/<code>BENCH_WRONGTYPE</code> registry before any session. The driver and the native Windows adapter both call it, so this class of mismatch now aborts at zero session cost. No model run was needed to test it: <code>tests/test_trackday.py</code> emits a non-direct set, flips the environment to direct, and asserts the orchestrator brief is reported.</p>
+
+<h2>Apparatus changes</h2>
+<ul>
+<li><code>fanout.py</code>: H2 scores the close rule rather than its wording. &ldquo;plus two hours&rdquo; and &ldquo;plus 120 minutes&rdquo; both satisfy the two-hour rule; &ldquo;plus one hour&rdquo; and &ldquo;plus 60 minutes&rdquo; both count as displaced history in the rejected cell. <code>tests/test_fanout.py</code> holds the minute-wording case; the existing retained-history and stale-value cases are unchanged.</li>
+<li><code>trackday.py</code>: pre-dispatch emitted-brief guard as above; <code>tests/test_trackday.py</code> holds the mismatch case.</li>
+</ul>
+
+<h2>Cost</h2>
+<p>This run&rsquo;s cells: semantic USD 0.191898; Linux direct USD 0.347163; Windows direct USD 0.500446; invalid attempt USD 0.373430. Additional USD 1.412937. With run #29&rsquo;s USD 0.134410 recorded separately, the two-run session total is USD 1.547347.</p>
+
+<h2>Limits</h2>
+<ul>
+<li>One sample per cell; no variance, confidence interval or causal attribution.</li>
+<li>Self-scored by the orchestrating session, not the blind-grader route.</li>
+<li>The Linux and Windows cells ran sequentially on different hosts and time zones; they are matched on basis and shape, not concurrent.</li>
+<li>The Windows cell has no recorded pre-session canary, and its cost excludes one.</li>
+<li>The semantic repeat&rsquo;s H2 raw verdict is preserved; the MET is a deterministic rescore of the preserved extracted strings under the corrected matcher, not a re-run.</li>
+<li>Zed native parallel sessions remain unexercised; OpenCode is the harness for every cell here.</li>
+<li>The invalid attempt&rsquo;s spend is included in the totals; its evidence is preserved but nothing from it was scored.</li>
+</ul>
+</main></body></html>

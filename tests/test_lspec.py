@@ -6054,6 +6054,9 @@ class HookMessagePath(unittest.TestCase):
             "with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
             "    json.dump(sys.argv[1:], f)\n"
         )
+        # The hooks load the staged checker blob, so the recording stub must
+        # exist in the index, not only on disk.
+        sh("git", "add", "lspec.py", cwd=d)
         return d
 
     def message_path(self, d, hook, path, *extra):

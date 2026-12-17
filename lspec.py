@@ -830,6 +830,7 @@ _CONFIG_GEN = 0
 _BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
 _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
+_OBJECT_RESOLUTIONS = {}  # (cwd, env, immutable peel expression) -> oid (hits only)
 
 
 def _git_path_raw(name, cwd=None):
@@ -1009,6 +1010,103 @@ def _objects_exist(names):
     for name in direct:
         result[name] = _object_exists(name)
     return result
+
+
+_FULL_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_IMMUTABLE_PEEL_RE = re.compile(
+    r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\^\{commit\}|\^\{tree\})"
+)
+
+
+def _batch_resolve_objects(names, cwd=None):
+    """{name: oid or None} for NAMES through one `git cat-file --batch-check`
+    pass, strictly parsing `<oid> <type> <size>` and `<name> missing`. Returns
+    None when the batch fails or is unreadable, so callers keep their prior
+    single-object behavior. Hits for full immutable object-id commit/tree peels
+    are reused for the process and recorded as object presence; misses are
+    never cached, so a later fetch becomes visible."""
+    order = list(dict.fromkeys(names))
+    if not order:
+        return {}
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    env = _repo_env_tag()
+    result, todo = {}, []
+    for name in order:
+        key = (target, env, name)
+        if _IMMUTABLE_PEEL_RE.fullmatch(name) and key in _OBJECT_RESOLUTIONS:
+            result[name] = _OBJECT_RESOLUTIONS[key]
+        else:
+            todo.append(name)
+    if not todo:
+        return result
+    if any(not name or "\n" in name for name in todo):
+        return None
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch-check"],
+            cwd=cwd,
+            input=("\n".join(todo) + "\n").encode("utf-8", "surrogateescape"),
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if r.returncode:
+        return None
+    lines = r.stdout.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    if len(lines) != len(todo):
+        return None
+    parsed = {}
+    for name, line in zip(todo, lines):
+        encoded = name.encode("utf-8", "surrogateescape")
+        if line == encoded + b" missing":
+            parsed[name] = None
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            return None
+        oid, kind, size = parts
+        if not (
+            len(oid) in (40, 64)
+            and all(c in b"0123456789abcdef" for c in oid)
+            and kind in (b"commit", b"tree", b"blob", b"tag")
+            and size.isdigit()
+        ):
+            return None
+        if name.endswith("^{commit}") and kind != b"commit":
+            return None
+        if name.endswith("^{tree}") and kind != b"tree":
+            return None
+        parsed[name] = oid.decode("ascii")
+    result.update(parsed)
+    for name, oid in parsed.items():
+        if oid is not None and _IMMUTABLE_PEEL_RE.fullmatch(name):
+            key = (target, env, name)
+            _OBJECT_RESOLUTIONS[key] = oid
+            _OBJECT_EXISTS[key] = True
+    return result
+
+
+def _must_resolve_objects(names, cwd=None):
+    """Resolved ids for NAMES, or None when any name cannot be resolved in
+    the batch; callers then keep their prior exact git fallback."""
+    got = _batch_resolve_objects(names, cwd=cwd)
+    if got is None:
+        return None
+    values = [got.get(name) for name in names]
+    return values if all(value is not None for value in values) else None
+
+
+def _prefetch_commit_trees(refs, cwd=None):
+    """Warm immutable commit/tree peels for full object ids in one batch so
+    later loop iterations and helpers reuse them without another process."""
+    exprs = []
+    for ref in dict.fromkeys(refs):
+        if _FULL_OID_RE.fullmatch(ref):
+            exprs.extend((ref + "^{commit}", ref + "^{tree}"))
+    if exprs:
+        _batch_resolve_objects(exprs, cwd=cwd)
 
 
 def _git_geometry(target):
@@ -1310,6 +1408,7 @@ def forget_discovery():
         _HEAD_TREES,
         _SHORT_HEADS,
         _OBJECT_EXISTS,
+        _OBJECT_RESOLUTIONS,
         _WRITE_TREES,
     ):
         memo.clear()
@@ -9266,9 +9365,17 @@ def cmd_fan_in(args):
         print(f"lspec fan-in: {e}", file=sys.stderr)
         return 2
 
+    refs = [args.base, *args.workers]
+    batch = _batch_resolve_objects(
+        [ref + "^{commit}" for ref in refs], cwd=str(scanner.repo)
+    )
+
     def resolve(ref):
+        expr = ref + "^{commit}"
+        if batch is not None:
+            return batch.get(expr)
         try:
-            return scanner.git("rev-parse", "--verify", "--quiet", ref + "^{commit}")
+            return scanner.git("rev-parse", "--verify", "--quiet", expr)
         except (ParallelError, RuntimeError):
             return None
 
@@ -15732,12 +15839,23 @@ class MergeScanner:
         scan of the same parent within this command reuses the same object."""
         if not parents:
             return []
-        trees = self.git("rev-parse", *(p + "^{tree}" for p in parents)).splitlines()
+        exprs = [p + "^{tree}" for p in parents]
+        trees = _must_resolve_objects(exprs, cwd=str(self.repo))
+        if trees is None:
+            trees = self.git("rev-parse", *exprs).splitlines()
         if len(trees) != len(parents):
             raise ParallelError("cannot resolve all parent trees")
         for parent, tree in zip(parents, trees):
             self.cache[parent] = self.candidate_snapshot(tree)
         return [self.cache[parent] for parent in parents]
+
+    def resolve_commit(self, ref):
+        expr = ref + "^{commit}"
+        if _IMMUTABLE_PEEL_RE.fullmatch(expr):
+            resolved = _must_resolve_objects([expr], cwd=str(self.repo))
+            if resolved is not None:
+                return resolved[0]
+        return self.git("rev-parse", expr)
 
     def snapshot(self, sha):
         if sha in self.cache:
@@ -15890,8 +16008,15 @@ class MergeScanner:
     def ancestor(self, old, new):
         return self.git("merge-base", "--is-ancestor", old, new, check=False) == 0
 
-    def scan(self, ref, *, parents=None, tree=None):
-        head = tree if parents is not None else self.git("rev-parse", ref + "^{commit}")
+    def scan(self, ref, *, parents=None, tree=None, resolved=None, use_batch=True):
+        if parents is not None:
+            head = tree
+        elif resolved is not None:
+            head = resolved
+        elif use_batch:
+            head = self.resolve_commit(ref)
+        else:
+            head = self.git("rev-parse", ref + "^{commit}")
         roots = parents if parents is not None else [head]
         main = os.path.relpath(self.main, self.repo)
         memo_key = merge_key(main, head, roots)
@@ -15928,13 +16053,32 @@ class MergeScanner:
         # which made a merge tick linear in the repository's whole history
         # (diag-gatecost). Topology and parent order still come from rev-list.
         bodies = par_commit_bodies([line.split()[0] for line in rows], cwd=self.repo)
-        # Batch-check every two-parent merge's parent objects once for the
-        # whole scan, before the per-merge disposition checks consult them.
+        # Batch-check every two-parent merge's parent objects, assessment
+        # commit trees and merge trees once for the whole scan, before the
+        # per-merge disposition checks consult them.
         parent_names = []
         for line in rows:
             _, *ps = line.split()
             if len(ps) == 2:
                 parent_names.extend(p + "^{commit}" for p in ps)
+        assessment_rows = {}
+        tree_exprs = []
+        for line in rows:
+            sha, *ps = line.split()
+            matches = _PAR_ASSESSMENT_RE.findall(bodies[sha])
+            if matches:
+                assessment_rows[sha] = matches
+                if any(
+                    ([] if bound == "-" else bound.split(",")) == ps
+                    for bound, _, _, _ in matches
+                ):
+                    tree_exprs.append(sha + "^{tree}")
+            if len(ps) > 1:
+                tree_exprs.append(sha + "^{tree}")
+        grouped = list(dict.fromkeys((*parent_names, *tree_exprs)))
+        tree_oids = (
+            _batch_resolve_objects(grouped, cwd=str(self.repo)) if grouped else {}
+        )
         _objects_exist(parent_names)
         events, reviews, rejected = [], [], []
         drops, answered = [], set()
@@ -15979,15 +16123,20 @@ class MergeScanner:
                 if self.ancestor(origin, sha) and origin != sha:
                     answered.add((origin, qid))
             by_digest = None
-            for bound, tree_id, evidence, origins in re.findall(
-                r"^Reconciled: assessment-v1 (-|[0-9a-f]{40}(?:,[0-9a-f]{40})*) "
-                r"([0-9a-f]{40}) ([0-9a-f]{64}) "
-                r"(-|(?:self|[0-9a-f]{40})(?:,(?:self|[0-9a-f]{40}))*) — .+$",
-                body,
-                re.M,
-            ):
+            for bound, tree_id, evidence, origins in assessment_rows.get(sha, []):
                 expected = [] if bound == "-" else bound.split(",")
-                if ps != expected or tree_id != self.git("rev-parse", sha + "^{tree}"):
+                if ps != expected:
+                    rejected.append(
+                        dict(commit=sha, reason="assessment parents or tree mismatch")
+                    )
+                    continue
+                tree_expr = sha + "^{tree}"
+                actual_tree = (
+                    tree_oids.get(tree_expr) if tree_oids is not None else None
+                )
+                if actual_tree is None:
+                    actual_tree = self.git("rev-parse", tree_expr)
+                if tree_id != actual_tree:
                     rejected.append(
                         dict(commit=sha, reason="assessment parents or tree mismatch")
                     )
@@ -16125,7 +16274,15 @@ def par_staged_basis():
                 "use separate two-parent merges, preserving any needed conflict "
                 "resolution and clearing owed reviews before each subsequent merge"
             )
-        parents.append(_pgit("rev-parse", "--verify", other[0] + "^{commit}"))
+        expr = other[0] + "^{commit}"
+        exprs = [expr]
+        if head and _FULL_OID_RE.fullmatch(head) and _FULL_OID_RE.fullmatch(other[0]):
+            exprs += [head + "^{commit}", head + "^{tree}", other[0] + "^{tree}"]
+        batch = _batch_resolve_objects(exprs, cwd=os.getcwd())
+        sha = batch.get(expr) if batch is not None else None
+        if sha is None:
+            sha = _pgit("rev-parse", "--verify", expr)
+        parents.append(sha)
     return parents, write_tree_cached(None, lambda: _pgit("write-tree"))
 
 
@@ -16134,6 +16291,7 @@ def par_owed(sc, parents, tree):
     every relationship or status view whose evidence is new against all of its
     parents, at a merge; and inherited obligations whose evidence it changes
     against any parent. An unchanged inherited question can carry forward."""
+    _prefetch_commit_trees(parents, cwd=str(sc.repo))
     before = sc.parent_snapshots(parents)
     now = sc.candidate_snapshot(tree)
     novel = set()
@@ -17770,8 +17928,16 @@ def par_prior_questions(sc, parents):
     if len(parents) == 1:
         return sc.scan(parents[0])["additional_questions"]
     repairs = {}
-    for parent in sorted(parents):
-        for q in sc.scan(parent)["additional_questions"]:
+    ordered = sorted(parents)
+    exprs = [parent + "^{commit}" for parent in ordered]
+    batch = _batch_resolve_objects(exprs, cwd=str(sc.repo))
+    for parent, expr in zip(ordered, exprs):
+        resolved = batch.get(expr) if batch is not None else None
+        if resolved is not None:
+            questions = sc.scan(parent, resolved=resolved)["additional_questions"]
+        else:
+            questions = sc.scan(parent, use_batch=False)["additional_questions"]
+        for q in questions:
             tid, _ = par_repair_identity(q)
             prior = repairs.setdefault(tid, dict(q, bases={}))
             prior["bases"][parent] = q["evidence"]
@@ -19562,7 +19728,24 @@ def par_wait(col, timeout, interval):
 
 
 def _par_tree(rev):
-    return _pgit("rev-parse", rev + "^{tree}")
+    expr = rev + "^{tree}"
+    resolved = _must_resolve_objects([expr], cwd=os.getcwd())
+    if resolved is not None:
+        return resolved[0]
+    return _pgit("rev-parse", expr)
+
+
+def _prefetch_par_trees(revs):
+    exprs = [rev + "^{tree}" for rev in dict.fromkeys(revs) if rev]
+    if exprs:
+        _batch_resolve_objects(exprs, cwd=os.getcwd())
+
+
+def _par_trees_equal(a, b):
+    trees = _must_resolve_objects([a + "^{tree}", b + "^{tree}"], cwd=os.getcwd())
+    if trees is not None:
+        return trees[0] == trees[1]
+    return _par_tree(a) == _par_tree(b)
 
 
 def par_gated(sha):
@@ -19711,7 +19894,7 @@ def par_detect_landing(sha, target):
         if par_gated(m):
             review = "reviewed at the merge (its receipt names its parents and tree)"
         elif (
-            _par_tree(m) == _par_tree(sha)
+            _par_trees_equal(m, sha)
             and not _pgit(
                 "merge-base", "--is-ancestor", pre, sha, check=False
             ).returncode
@@ -19812,6 +19995,7 @@ def par_landing_items(ctx, items, landing, parents, tree):
         )
         return items
     try:
+        _prefetch_par_trees([C, P, S])
         sc = MergeScanner(ctx.staged.main)
         at, pre, sub = (
             sc.snapshot(_par_tree(C)),
@@ -20672,6 +20856,12 @@ def par_receipt_trailers(items, ctx=None):
 _PAR_CANDIDATE_RE = re.compile(
     r"^Reconciled: candidate (-|[0-9a-f]{40}(?:,[0-9a-f]{40})?) ([0-9a-f]{40})$", re.M
 )
+_PAR_ASSESSMENT_RE = re.compile(
+    r"^Reconciled: assessment-v1 (-|[0-9a-f]{40}(?:,[0-9a-f]{40})*) "
+    r"([0-9a-f]{40}) ([0-9a-f]{64}) "
+    r"(-|(?:self|[0-9a-f]{40})(?:,(?:self|[0-9a-f]{40}))*) — .+$",
+    re.M,
+)
 _PAR_DISPOSITION_RE = re.compile(
     "^Reconciled: disposition-v1 ([0-9a-f]{16}) ([0-9a-f,]+) ([0-9a-f]{40}) ([0-9a-f]{64}) (\\S+) — (.+)$",
     re.M,
@@ -20821,6 +21011,8 @@ def par_verify_landing(main, sha, parents, tree, body, landing):
     if len(landing) != 1:
         return ["more than one landing record in one commit"]
     S, C, P, method = landing[0]
+    if len(parents) == 1:
+        _prefetch_par_trees([parents[0], P, C, S])
     if len(parents) != 1 or tree != _par_tree(parents[0]):
         out.append("a landing record is an empty commit on one parent")
     if C == sha or _pgit("merge-base", "--is-ancestor", C, sha, check=False).returncode:
@@ -20830,6 +21022,7 @@ def par_verify_landing(main, sha, parents, tree, body, landing):
         return out
     details = re.findall(r"^Reconciled: landing-source-v1 (.+)$", body, re.M)
     if details:
+        _prefetch_par_trees([P, C, S])
         try:
             info = json.loads(details[0])
             if (
@@ -20919,10 +21112,14 @@ def cmd_verify_integration(args):
         if par_is_shallow() == "true":
             raise ParallelError("integration verification requires a complete history")
         before = par_fetch_target(args.target)
-        sha, candidate = [
-            _pgit("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
-            for ref in (args.submission, args.candidate)
-        ]
+        exprs = [ref + "^{commit}" for ref in (args.submission, args.candidate)]
+        resolved = _must_resolve_objects(exprs)
+        if resolved is None:
+            resolved = [
+                _pgit("rev-parse", "--verify", "--end-of-options", expr)
+                for expr in exprs
+            ]
+        sha, candidate = resolved
         if before == candidate:
             raise ParallelError("the target already points to this candidate")
         if _pgit("merge-base", "--is-ancestor", before, sha, check=False).returncode:
@@ -21301,8 +21498,13 @@ def par_prepare_record(col, args):
     if not target:
         raise ParallelError("supply --target from the PR")
     tip = par_fetch_target(target)
-    at = _pgit("rev-parse", "--verify", "--end-of-options", args.at + "^{commit}")
-    pre = _pgit("rev-parse", "--verify", "--end-of-options", args.before + "^{commit}")
+    exprs = [args.at + "^{commit}", args.before + "^{commit}"]
+    resolved = _must_resolve_objects(exprs)
+    if resolved is None:
+        resolved = [
+            _pgit("rev-parse", "--verify", "--end-of-options", expr) for expr in exprs
+        ]
+    at, pre = resolved
     par_rewrite_range(pre, at, tip, args.method)
     if not _pgit("merge-base", "--is-ancestor", sha, pre, check=False).returncode:
         raise ParallelError(

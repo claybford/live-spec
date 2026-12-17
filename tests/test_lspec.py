@@ -12,6 +12,7 @@ Tiers (LSPEC_TIER, default all; `tests/run.py` shards them across processes):
 import argparse
 import ast
 import contextlib
+import hashlib
 import html
 import io
 import json
@@ -3139,15 +3140,54 @@ class DiscoveryMemo(unittest.TestCase):
         with self.in_repo(d):
             calls, name = self.git_calls(lspec._par_branch)
         self.assertEqual(name, branch)
-        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 1)
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
         with self.in_repo(d):
             calls, _ = self.git_calls(lspec._par_branch)
-        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
+        self.assertEqual(calls, [])
         sh("git", "checkout", "-q", "-b", "other", cwd=d)
         with self.in_repo(d):
             calls, name = self.git_calls(lspec._par_branch)
         self.assertEqual(name, "other")
-        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 1)
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
+
+    def test_branch_reads_packed_refs_and_detached_head_without_git(self):
+        d = repo()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        sh("git", "pack-refs", "--all", cwd=d)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, name = self.git_calls(lspec._par_branch)
+        self.assertEqual(name, branch)
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "--detach", head, cwd=d)
+        with self.in_repo(d):
+            calls, name = self.git_calls(lspec._par_branch)
+        self.assertEqual(name, "HEAD")
+        self.assertEqual(self.count(calls, "rev-parse", "--abbrev-ref", "HEAD"), 0)
+
+    def test_linked_worktrees_are_detected_without_worktree_list(self):
+        d = repo()
+        wt = tempfile.mkdtemp()
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        with self.in_repo(d):
+            lspec.forget_history()
+            calls, view = self.git_calls(
+                lambda: lspec.par_board_view(None, fetch=False, pending=[])
+            )
+        self.assertTrue(view["shared"])
+        self.assertEqual(self.count(calls, "worktree", "list", "--porcelain"), 0)
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        with self.in_repo(d2):
+            lspec.forget_history()
+            calls, view = self.git_calls(
+                lambda: lspec.par_board_view(None, fetch=False, pending=[])
+            )
+        self.assertFalse(view["shared"])
+        self.assertEqual(self.count(calls, "worktree", "list", "--porcelain"), 0)
 
     def test_push_remote_follows_config_and_branch_without_a_stale_memo(self):
         d = repo()
@@ -3689,9 +3729,8 @@ class DiscoveryMemo(unittest.TestCase):
             "--git-common-dir",
             "--is-shallow-repository",
             "--show-object-format",
-            "--verify",
-            "--quiet",
             "HEAD^{commit}",
+            "HEAD^{tree}",
         ):
             self.assertIn(flag, bundle)
         return bundle
@@ -18521,6 +18560,128 @@ class FanInInspector(unittest.TestCase):
         rc, out = cli(d, "fan-in", base, "w1", "missing-worker")
         self.assertEqual(rc, 2)
         self.assertIn("cannot resolve worker", out)
+
+
+class ProcessQueryReuse(unittest.TestCase):
+    """Cheap per-process reuse of immutable or filesystem-resident facts."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def call_spy(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def git_calls(self, fn):
+        with self.call_spy() as calls:
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def test_head_tree_reuses_the_bundle_and_follows_a_commit(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        with contextlib.chdir(d):
+            calls, tree = self.git_calls(lambda: lspec.head_tree(d))
+        self.assertEqual(tree, expected)
+        self.assertEqual(self.count(calls, "rev-parse", "HEAD^{tree}"), 0)
+        self.assertEqual(len([c for c in calls if c[:1] == ["rev-parse"]]), 1, calls)
+        with contextlib.chdir(d):
+            calls, tree = self.git_calls(lambda: lspec.head_tree(d))
+        self.assertEqual((tree, calls), (expected, []))
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: derate")
+        moved = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        with contextlib.chdir(d):
+            calls, tree = self.git_calls(lambda: lspec.head_tree(d))
+        self.assertEqual(tree, moved)
+        self.assertNotEqual(tree, expected)
+        self.assertEqual(self.count(calls, "rev-parse", "HEAD^{tree}"), 1)
+        with contextlib.chdir(d):
+            lspec.forget_discovery()
+            calls, empty = self.git_calls(lambda: lspec.candidate_is_empty(d))
+        self.assertTrue(empty)
+        self.assertEqual(self.count(calls, "rev-parse", "HEAD^{tree}"), 0)
+
+    def test_index_listing_and_digest_share_one_read(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = hashlib.sha256(
+            subprocess.run(
+                ["git", "ls-files", "--stage", "-z"],
+                capture_output=True,
+                cwd=d,
+                check=True,
+            ).stdout
+        ).hexdigest()
+        with contextlib.chdir(d):
+            calls, digest = self.git_calls(lspec.index_sha256)
+        self.assertEqual(digest, expected)
+        self.assertEqual(self.count(calls, "ls-files"), 1)
+        with contextlib.chdir(d):
+            calls, listing = self.git_calls(lambda: lspec.index_listing(d))
+        self.assertEqual(self.count(calls, "ls-files"), 0)
+        self.assertEqual(
+            listing["motor.html"],
+            sh("git", "rev-parse", "HEAD:motor.html", cwd=d).strip(),
+        )
+        with contextlib.chdir(d):
+            calls, digest2 = self.git_calls(lspec.index_sha256)
+        self.assertEqual((digest2, self.count(calls, "ls-files")), (expected, 0))
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with contextlib.chdir(d):
+            calls, digest3 = self.git_calls(lspec.index_sha256)
+        self.assertNotEqual(digest3, expected)
+        self.assertEqual(self.count(calls, "ls-files"), 1)
+
+    def test_commit_bodies_reuse_immutable_messages_per_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        first = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: derate")
+        second = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        calls, bodies = self.git_calls(
+            lambda: lspec.par_commit_bodies([first, second], cwd=d)
+        )
+        self.assertEqual(set(bodies), {first, second})
+        self.assertEqual(bodies[second], "docs: derate")
+        self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+        calls, again = self.git_calls(
+            lambda: lspec.par_commit_bodies([first, second], cwd=d)
+        )
+        self.assertEqual(again, bodies)
+        self.assertEqual(self.count(calls, "cat-file", "--batch"), 0)
+        edit(d, "motor.html", "105 kW", "90 kW")
+        commit(d, "docs: second derate")
+        third = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        calls, mixed = self.git_calls(
+            lambda: lspec.par_commit_bodies([first, third], cwd=d)
+        )
+        self.assertEqual(mixed[third], "docs: second derate")
+        self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+        with self.call_spy() as calls:
+            with self.assertRaises(lspec.ParallelError):
+                lspec.par_commit_bodies(["0" * 40], cwd=d)
+        self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+        with self.call_spy() as calls:
+            with self.assertRaises(lspec.ParallelError):
+                lspec.par_commit_bodies(["0" * 40], cwd=d)
+        self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
 
 
 from types import SimpleNamespace as SimpleNamespaceMod

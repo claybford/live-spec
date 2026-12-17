@@ -1013,11 +1013,11 @@ def _objects_exist(names):
 
 def _git_geometry(target):
     """One rev-parse query for TARGET's worktree top level, absolute git dir
-    and common dir, shallow state, object format and HEAD's commit when
-    available. An ordinary checkout answers every fact in one process; a bare
-    repository has no top level and an unborn HEAD fails --verify, so the
-    combined query fails and callers fall back to the single-purpose answers
-    they need."""
+    and common dir, shallow state, object format and, when HEAD resolves,
+    HEAD's commit and tree. An ordinary checkout answers every fact in one
+    process; a bare repository has no top level and an unborn HEAD cannot
+    resolve, so the combined query fails and callers fall back to the
+    single-purpose answers they need."""
     return git(
         "rev-parse",
         "--is-shallow-repository",
@@ -1026,9 +1026,8 @@ def _git_geometry(target):
         "--absolute-git-dir",
         "--git-common-dir",
         "--show-object-format",
-        "--verify",
-        "--quiet",
         "HEAD^{commit}",
+        "HEAD^{tree}",
         cwd=target,
     )
 
@@ -1040,14 +1039,14 @@ def _geometry_facts(out):
     """Parsed bundled facts, or None unless the query printed every expected
     line with a usable value. Partial output is never accepted as success."""
     lines = out.splitlines()
-    if len(lines) != 6:
+    if len(lines) != 7:
         return None
-    shallow, root, gitdir, common, objfmt, head = (line.strip() for line in lines)
+    shallow, root, gitdir, common, objfmt, head, tree = (line.strip() for line in lines)
     if shallow not in ("true", "false"):
         return None
     if not all((root, gitdir, common, objfmt)):
         return None
-    if not _FACTS_HEAD_RE.fullmatch(head):
+    if not (_FACTS_HEAD_RE.fullmatch(head) and _FACTS_HEAD_RE.fullmatch(tree)):
         return None
     return {
         "root": root,
@@ -1057,6 +1056,7 @@ def _geometry_facts(out):
         "shallow": shallow,
         "object_format": objfmt,
         "head": head,
+        "head_tree": tree,
     }
 
 
@@ -1307,6 +1307,8 @@ def forget_discovery():
         _SHALLOW_PROBES,
         _SHALLOW,
         _HEADS,
+        _HEAD_TREES,
+        _SHORT_HEADS,
         _OBJECT_EXISTS,
         _WRITE_TREES,
     ):
@@ -1576,9 +1578,12 @@ def forget_history():
         _PAR_BLOBS,
         _SHALLOW,
         _HEADS,
+        _HEAD_TREES,
         _TREES,
         _INDEX,
+        _INDEX_RAW,
         _DIFFS,
+        _COMMIT_BODIES,
         _CANON,
         _RELS,
         _REPO_RELS,
@@ -1711,6 +1716,7 @@ def parsed_blob(root, oid, path, keep=False):
 
 
 _HEADS = {}  # (root, repository env) -> (ref-file fingerprint, sha)
+_HEAD_TREES = {}  # (root, repository env) -> (ref-file fingerprint, tree)
 
 
 def _common_dir_for_git_dir(gitdir):
@@ -1776,6 +1782,30 @@ def head_commit(root):
     return sha
 
 
+def head_tree(root):
+    """HEAD's tree id, reused from the bundled repository facts while the
+    files git rewrites on every ref update are unchanged; otherwise resolved by
+    git once per process, as `git rev-parse HEAD^{tree}` always was."""
+    env = _repo_env_tag()
+    key = (root if root is not None else os.getcwd(), env)
+    try:
+        fp = _head_fingerprint(git_dir_for(root))
+    except (OSError, RuntimeError):
+        return git("rev-parse", "HEAD^{tree}", cwd=root).strip()
+    cached = _HEAD_TREES.get(key)
+    if cached and cached[0] == fp:
+        return cached[1]
+    target = os.path.abspath(root) if root else os.getcwd()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is not None and facts.get("head_fp") == fp and facts.get("head_tree"):
+        tree = facts["head_tree"]
+        _HEAD_TREES[key] = (fp, tree)
+        return tree
+    tree = git("rev-parse", "HEAD^{tree}", cwd=root).strip()
+    _HEAD_TREES[key] = (fp, tree)
+    return tree
+
+
 def commit_sha(commit, root, _resolve=False):
     """COMMIT resolved to its full sha, or None when it does not name one.
     A full 40-character hexadecimal object name is immutable and returned as
@@ -1811,6 +1841,8 @@ def _basis_read_ref(basis, root):
 
 _TREES = {}  # (root, sha) -> {repo path: (kind, oid)}: one ls-tree per tree
 _INDEX = {}  # root -> (index fingerprint, {repo path: oid}): one ls-files per index
+_INDEX_RAW = {}  # (root, index fingerprint) -> raw `ls-files -s -z` bytes
+_COMMIT_BODIES = {}  # (absolute cwd, sha) -> commit message body
 _WRITE_TREES = {}  # (target, env, index path, index fingerprint) -> tree id
 
 
@@ -1875,9 +1907,10 @@ def write_tree_cached(target, run):
     return tree
 
 
-def index_listing(root):
-    """Stage-0 entries of the index, from one `git ls-files -s`, re-read when
-    the index file changes (git rewrites it on every add)."""
+def index_bytes(root):
+    """The index stage entries as `git ls-files -s -z --full-name` prints
+    them, read once per index file (identity from its stat) and shared by the
+    parsed listing and the receipt digest. Returns (raw bytes, fingerprint)."""
     gitdir = git_dir_for(root)
     index = os.path.join(gitdir, "index")
     try:
@@ -1885,11 +1918,34 @@ def index_listing(root):
         fingerprint = (st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         fingerprint = None
+    if fingerprint is not None:
+        cached = _INDEX_RAW.get((root, fingerprint))
+        if cached is not None:
+            return cached, fingerprint
+    r = subprocess.run(
+        ["git", "ls-files", "-s", "-z", "--full-name"],
+        capture_output=True,
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+        cwd=root,
+    )
+    if r.returncode:
+        raise RuntimeError(
+            r.stderr.decode(errors="replace").strip() or "cannot read the index"
+        )
+    if fingerprint is not None:
+        _INDEX_RAW[(root, fingerprint)] = r.stdout
+    return r.stdout, fingerprint
+
+
+def index_listing(root):
+    """Stage-0 entries of the index, from one `git ls-files -s`, re-read when
+    the index file changes (git rewrites it on every add)."""
+    raw, fingerprint = index_bytes(root)
     cached = _INDEX.get(root)
     if cached and cached[0] == fingerprint and fingerprint is not None:
         return cached[1]
     listing = {}
-    for entry in git("ls-files", "-s", "-z", "--full-name", cwd=root).split("\0"):
+    for entry in io.TextIOWrapper(io.BytesIO(raw)).read().split("\0"):
         if not entry:
             continue
         meta, _, name = entry.partition("\t")
@@ -2083,11 +2139,33 @@ def exists_at(path, basis):
     return entry is not None and entry[0] == "blob"
 
 
+_SHORT_HEADS = {}  # (root/cwd, repository env, HEAD fingerprint) -> short sha
+
+
+def short_head(root=None):
+    """HEAD abbreviated as `git rev-parse --short HEAD` names it, memoized per
+    process under HEAD's fingerprint. A failed read is not cached."""
+    env = _repo_env_tag()
+    base = root if root is not None else os.getcwd()
+    try:
+        fp = _head_fingerprint(git_dir_for(root))
+    except (OSError, RuntimeError):
+        fp = None
+    key = (base, env, fp)
+    if fp is not None and key in _SHORT_HEADS:
+        return _SHORT_HEADS[key]
+    head = git("rev-parse", "--short", "HEAD", cwd=root).strip()
+    if fp is not None:
+        _SHORT_HEADS[key] = head
+    return head
+
+
 def stamp(staged=False):
-    if repo_root() is None:
+    root = repo_root()
+    if root is None:
         return "basis: not a git checkout", False
     try:
-        head = git("rev-parse", "--short", "HEAD").strip()
+        head = short_head(root)
     except (RuntimeError, OSError):
         return "basis: no commits yet", False
     try:
@@ -4877,10 +4955,9 @@ def request_items(ctx):
 def candidate_is_empty(root):
     """True when the index tree equals HEAD's: a commit would change no file."""
     try:
-        return (
-            write_tree_cached(root, lambda: git("write-tree", cwd=root))
-            == git("rev-parse", "HEAD^{tree}", cwd=root).strip()
-        )
+        return write_tree_cached(
+            root, lambda: git("write-tree", cwd=root)
+        ) == head_tree(root)
     except RuntimeError:
         return False
 
@@ -8137,17 +8214,8 @@ def checker_sha256():
 def index_sha256():
     """The staged candidate: paths, modes, object ids and conflict stages of
     Git's selected index (stat-cache data excluded)."""
-    r = subprocess.run(
-        ["git", "ls-files", "--stage", "-z"],
-        capture_output=True,
-        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
-        cwd=repo_root(),
-    )
-    if r.returncode:
-        raise RuntimeError(
-            r.stderr.decode(errors="replace").strip() or "cannot read the index"
-        )
-    return hashlib.sha256(r.stdout).hexdigest()
+    raw, _ = index_bytes(repo_root() or os.getcwd())
+    return hashlib.sha256(raw).hexdigest()
 
 
 # ---- answers
@@ -15543,14 +15611,26 @@ def par_commit_bodies(shas, cwd=None):
     separators or text that looks like a commit header without affecting the
     next record; the message is the raw commit body after its header. A
     missing or non-commit object is an unreadable history, never an empty
-    message (dl-par-assess keeps unknown evidence explicit)."""
+    message (dl-par-assess keeps unknown evidence explicit). Messages already
+    read in this process for this cwd are reused; a commit object is
+    immutable."""
     order = list(dict.fromkeys(shas))
     if not order:
         return {}
+    base = os.path.abspath(cwd) if cwd else os.getcwd()
+    out, missing = {}, []
+    for sha in order:
+        key = (base, sha)
+        if key in _COMMIT_BODIES:
+            out[sha] = _COMMIT_BODIES[key]
+        else:
+            missing.append(sha)
+    if not missing:
+        return out
     r = subprocess.run(
         ["git", "cat-file", "--batch"],
         cwd=cwd,
-        input=("\n".join(order) + "\n").encode(),
+        input=("\n".join(missing) + "\n").encode(),
         capture_output=True,
     )
     if r.returncode:
@@ -15558,8 +15638,8 @@ def par_commit_bodies(shas, cwd=None):
             r.stderr.decode("utf-8", errors="replace").strip()
             or "git cat-file --batch failed"
         )
-    out, at = {}, 0
-    for sha in order:
+    parsed, at = {}, 0
+    for sha in missing:
         end = r.stdout.find(b"\n", at)
         if end < 0:
             raise ParallelError(f"history object {sha} is missing from cat-file output")
@@ -15574,8 +15654,13 @@ def par_commit_bodies(shas, cwd=None):
         raw = r.stdout[start : start + size]
         if len(raw) != size:
             raise ParallelError(f"history object {sha} is truncated")
-        out[sha] = raw.partition(b"\n\n")[2].decode("utf-8", errors="replace").strip()
+        parsed[sha] = (
+            raw.partition(b"\n\n")[2].decode("utf-8", errors="replace").strip()
+        )
         at = start + size + 1
+    for sha, message in parsed.items():
+        _COMMIT_BODIES[(base, sha)] = message
+    out.update(parsed)
     return out
 
 
@@ -17948,6 +18033,32 @@ def par_owners(questions, view=None):
     }
 
 
+def _par_linked_worktrees():
+    """True when another worktree shares this repository. Git keeps one
+    directory per linked worktree under the common dir's worktrees/; reading
+    that avoids a `git worktree list` process and falls back to git when the
+    metadata cannot be read."""
+    try:
+        common = _par_common_dir()
+    except (OSError, RuntimeError, ParallelError):
+        common = None
+    if common:
+        try:
+            with os.scandir(os.path.join(common, "worktrees")) as entries:
+                return any(entry.is_dir() for entry in entries)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+    return (
+        sum(
+            line.startswith("worktree ")
+            for line in _pgit("worktree", "list", "--porcelain").splitlines()
+        )
+        > 1
+    )
+
+
 def par_board_view(col, fetch=True, pending=Ellipsis):
     try:
         tasks, events = par_load()
@@ -17961,14 +18072,7 @@ def par_board_view(col, fetch=True, pending=Ellipsis):
     )
     rc, unknown = par_all_claims(sources) if fetch else ({}, [])
     unknown.extend(policy_errors)
-    linked = (
-        not sources
-        and sum(
-            line.startswith("worktree ")
-            for line in _pgit("worktree", "list", "--porcelain").splitlines()
-        )
-        > 1
-    )
+    linked = not sources and _par_linked_worktrees()
     if pending is Ellipsis:
         pending = par_pending(col)
     return dict(
@@ -18259,19 +18363,64 @@ def par_report(col, view=None, rules=None, handoff=False):
         print(f"    {i}. {text}")
 
 
+def _branch_ref_exists(gitdir, ref):
+    """True when REF names an existing branch in the shared ref store: a loose
+    ref file or a packed-refs entry. Used only to keep the HEAD-file fast path
+    from reporting an unborn branch."""
+    common = _common_dir_for_git_dir(gitdir)
+    if os.path.isfile(os.path.join(common, ref)):
+        return True
+    try:
+        with open(
+            os.path.join(common, "packed-refs"), encoding="utf-8", errors="replace"
+        ) as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line or line.startswith(("#", "^")):
+                    continue
+                _, sep, name = line.partition(" ")
+                if sep and name.strip() == ref:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _par_branch():
     """The current branch name, memoized under HEAD's fingerprint: a checkout
-    or detached-HEAD move changes that fingerprint. A failed read is not cached."""
+    or detached-HEAD move changes that fingerprint. An ordinary branch is read
+    from HEAD's own ref file; a detached HEAD answers HEAD; anything else or a
+    failed read falls back to git's `--abbrev-ref`. A failed read is not
+    cached."""
     root = repo_root()
     fp = None
+    gitdir = None
     if root is not None:
         try:
-            fp = _head_fingerprint(git_dir_for(root))
+            gitdir = git_dir_for(root)
+            fp = _head_fingerprint(gitdir)
         except (OSError, RuntimeError):
             fp = None
     key = (root if root is not None else os.getcwd(), _repo_env_tag(), fp)
     if fp is not None and key in _BRANCHES:
         return _BRANCHES[key]
+    value = None
+    if gitdir is not None:
+        try:
+            with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as f:
+                text = f.read().strip()
+        except (OSError, UnicodeError):
+            text = ""
+        if text.startswith("ref: refs/heads/"):
+            ref = text[len("ref: ") :]
+            if _branch_ref_exists(gitdir, ref):
+                value = ref[len("refs/heads/") :]
+        elif _FACTS_HEAD_RE.fullmatch(text):
+            value = "HEAD"
+    if value is not None:
+        if fp is not None:
+            _BRANCHES[key] = value
+        return value
     b = _pgit("rev-parse", "--abbrev-ref", "HEAD", check=False)
     value = b.stdout.strip() if b.returncode == 0 else "(unborn)"
     if fp is not None and b.returncode == 0:
@@ -18280,8 +18429,10 @@ def _par_branch():
 
 
 def _par_basis():
-    b = _pgit("rev-parse", "--short", "HEAD", check=False)
-    return b.stdout.strip() if b.returncode == 0 else "none"
+    try:
+        return short_head()
+    except (RuntimeError, OSError):
+        return "none"
 
 
 def _par_now():

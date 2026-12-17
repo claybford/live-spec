@@ -1568,11 +1568,24 @@ def tree_listing(root, commit):
 
 def _write_tree_key(target):
     """Memo key and index fingerprint for a `git write-tree` run at TARGET,
-    naming the actual index path (GIT_INDEX_FILE and linked worktrees included)."""
-    rc, out, _ = _git_path_raw("index", cwd=target)
-    index = out.strip() if rc == 0 and out.strip() else None
-    fingerprint = _stat_fp(index) if index else None
-    return (target, _repo_env_tag(), index, fingerprint), fingerprint
+    naming the actual index path (GIT_INDEX_FILE and linked worktrees included).
+    GIT_INDEX_FILE is used directly, relative to TARGET, and otherwise the
+    memoized git_dir_for() names the index without another `--git-path index`
+    or config discovery; an unresolvable path yields fingerprint None, so the
+    caller runs git without caching."""
+    env = _repo_env_tag()
+    value = os.environ.get("GIT_INDEX_FILE")
+    try:
+        if value is not None:
+            if not value:
+                return (target, env, None, None), None
+            index = os.path.abspath(os.path.join(target, value))
+        else:
+            index = os.path.abspath(os.path.join(git_dir_for(target), "index"))
+    except (OSError, RuntimeError):
+        return (target, env, None, None), None
+    fingerprint = _stat_fp(index)
+    return (target, env, index, fingerprint), fingerprint
 
 
 def write_tree_cached(target, run):

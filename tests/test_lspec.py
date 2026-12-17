@@ -3527,6 +3527,62 @@ class WriteTreeMemo(unittest.TestCase):
                 self.assertTrue(lspec.candidate_is_empty(d))
             self.assertEqual(self.count(calls, "write-tree"), 0)
 
+    def test_key_uses_memoized_git_dir_without_discovery_commands(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        lspec.forget_discovery()
+        gitdir = lspec.git_dir_for(d)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_INDEX_FILE", None)
+            with self.git_calls() as calls:
+                key, fingerprint = lspec._write_tree_key(d)
+            index = os.path.abspath(os.path.join(gitdir, "index"))
+            self.assertEqual(calls, [])
+            self.assertEqual(key, (d, lspec._repo_env_tag(), index, fingerprint))
+            self.assertEqual(fingerprint, lspec._stat_fp(index))
+            self.assertIsNotNone(fingerprint)
+
+    def test_key_uses_git_index_file_relative_to_target_without_discovery(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        alternate = Path(d, ".git", "alternate-index")
+        alternate.write_bytes(Path(d, ".git", "index").read_bytes())
+        lspec.forget_discovery()
+        expected = os.path.abspath(os.path.join(d, ".git", "alternate-index"))
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": ".git/alternate-index"}):
+            with self.git_calls() as calls:
+                key, fingerprint = lspec._write_tree_key(d)
+            self.assertEqual(calls, [])
+            self.assertEqual(key, (d, lspec._repo_env_tag(), expected, fingerprint))
+            self.assertEqual(fingerprint, lspec._stat_fp(str(alternate)))
+            self.assertIsNotNone(fingerprint)
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(alternate)}):
+            with self.git_calls() as calls:
+                absolute_key, absolute_fingerprint = lspec._write_tree_key(d)
+            self.assertEqual(calls, [])
+            self.assertEqual(absolute_key[2], expected)
+            self.assertEqual(absolute_fingerprint, fingerprint)
+
+    def test_key_resolution_failure_leaves_write_tree_uncached(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        target = os.path.abspath(d)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_INDEX_FILE", None)
+            with mock.patch.object(
+                lspec, "git_dir_for", side_effect=RuntimeError("no git dir")
+            ):
+                key, fingerprint = lspec._write_tree_key(target)
+                self.assertEqual(fingerprint, None)
+                self.assertEqual(key, (target, lspec._repo_env_tag(), None, None))
+                self.assertEqual(
+                    lspec.write_tree_cached(target, lambda: "tree-a\n"), "tree-a"
+                )
+                self.assertEqual(
+                    lspec.write_tree_cached(target, lambda: "tree-b\n"), "tree-b"
+                )
+                self.assertEqual(lspec._WRITE_TREES, {})
+
     def test_index_rewrite_invalidates_and_returns_new_tree(self):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)

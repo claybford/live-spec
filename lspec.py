@@ -947,6 +947,70 @@ def _object_exists(name):
     return False
 
 
+def _objects_exist(names):
+    """{name: bool} for a known set of object names through one `git cat-file
+    --batch-check` pass, parsing `<oid> <type> <size>` as present and `<name>
+    missing` as absent. True hits reuse/populate _OBJECT_EXISTS; misses are not
+    cached, so a fetch that makes one appear is seen. A failed or unreadable
+    batch falls back to the prior per-name checks, preserving results/errors."""
+    order = list(dict.fromkeys(names))
+    if not order:
+        return {}
+    cwd, env = os.getcwd(), _repo_env_tag()
+    result, unresolved = {}, []
+    for name in order:
+        if _OBJECT_EXISTS.get((cwd, env, name)):
+            result[name] = True
+        else:
+            unresolved.append(name)
+    if not unresolved:
+        return result
+    batchable = [name for name in unresolved if name and "\n" not in name]
+    direct = [name for name in unresolved if not (name and "\n" not in name)]
+    if batchable:
+        try:
+            r = subprocess.run(
+                ["git", "cat-file", "--batch-check"],
+                input=("\n".join(batchable) + "\n").encode("utf-8", "surrogateescape"),
+                capture_output=True,
+            )
+        except OSError:
+            r = None
+        found = None
+        if r is not None and r.returncode == 0:
+            lines = r.stdout.splitlines()
+            if len(lines) == len(batchable):
+                found = {}
+                for name, line in zip(batchable, lines):
+                    if line.endswith(b" missing"):
+                        found[name] = False
+                        continue
+                    parts = line.split()
+                    if (
+                        len(parts) == 3
+                        and len(parts[0]) in (40, 64)
+                        and all(c in b"0123456789abcdef" for c in parts[0])
+                        and parts[1]
+                        and parts[2].isdigit()
+                    ):
+                        found[name] = True
+                    else:
+                        found = None
+                        break
+        if found is None:
+            for name in batchable:
+                result[name] = _object_exists(name)
+        else:
+            for name in batchable:
+                hit = found[name]
+                result[name] = hit
+                if hit:
+                    _OBJECT_EXISTS[(cwd, env, name)] = True
+    for name in direct:
+        result[name] = _object_exists(name)
+    return result
+
+
 def _git_geometry(target):
     """One rev-parse query for TARGET's worktree top level, absolute git dir
     and common dir, shallow state, object format and HEAD's commit when
@@ -15779,6 +15843,14 @@ class MergeScanner:
         # which made a merge tick linear in the repository's whole history
         # (diag-gatecost). Topology and parent order still come from rev-list.
         bodies = par_commit_bodies([line.split()[0] for line in rows], cwd=self.repo)
+        # Batch-check every two-parent merge's parent objects once for the
+        # whole scan, before the per-merge disposition checks consult them.
+        parent_names = []
+        for line in rows:
+            _, *ps = line.split()
+            if len(ps) == 2:
+                parent_names.extend(p + "^{commit}" for p in ps)
+        _objects_exist(parent_names)
         events, reviews, rejected = [], [], []
         drops, answered = [], set()
         for line in rows:
@@ -16606,8 +16678,10 @@ def par_dispositions(parents, tree):
     order asks the same question."""
     if len(parents) != 2:
         return []
-    for p in parents:
-        if not _object_exists(p + "^{commit}"):
+    names = [p + "^{commit}" for p in parents]
+    present = _objects_exist(names)
+    for p, name in zip(parents, names):
+        if not present[name]:
             raise ParallelIncomplete(f"parent {p[:12]} is not in this repository")
     if par_is_shallow() != "false":
         raise ParallelIncomplete(
@@ -17098,7 +17172,7 @@ def par_project_tip(project):
             raise ParallelError(
                 "set the project repository's default branch to locate its repair policy"
             )
-    if _pgit("cat-file", "-e", tip + "^{commit}", check=False).returncode:
+    if not _objects_exist([tip + "^{commit}"])[tip + "^{commit}"]:
         if not _par_fetch_refs(project, f"+{tip}:refs/lspec/project-heads/{project}"):
             raise ParallelError(
                 "cannot fetch the project revision containing the repair policy"
@@ -20636,9 +20710,8 @@ def par_verify_landing(main, sha, parents, tree, body, landing):
         f"landing record leaves {q['id']} ({' <-> '.join(q['key'][1:])}) unassessed"
         for q in left
     ]
-    if subprocess.run(
-        ["git", "cat-file", "-e", S + "^{commit}"], capture_output=True
-    ).returncode:
+    present = _objects_exist([S + "^{commit}", P + "^{commit}"])
+    if not present[S + "^{commit}"]:
         return out  # the submission is not here: its dispositions stand as the reviewer's attestations
     declared = {
         (tuple(json.loads(key)), digest)

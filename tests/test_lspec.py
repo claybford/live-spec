@@ -4280,6 +4280,185 @@ class ParallelRefReadMemo(unittest.TestCase):
         self.assertNotEqual(first["work-4"]["sha"], second["work-4"]["sha"])
 
 
+class ParallelObjectExistenceBatch(unittest.TestCase):
+    """Object-existence checks batch through one `cat-file --batch-check` per
+    operation, keeping immutable true hits, re-reading misses, and falling back
+    to per-name checks on a failed or unreadable batch."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "core.hooksPath=/dev/null",
+    )
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count_calls(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def test_batch_check_matches_types_and_caches_only_hits(self):
+        d = repo()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        blob = sh("git", "rev-parse", "HEAD:motor.html", cwd=d).strip()
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        missing = "0" * 40
+        names = [head + "^{commit}", blob, tree, missing, blob + "^{commit}"]
+        with self.in_repo(d):
+            calls, got = self.git_calls(lambda: lspec._objects_exist(names))
+            self.assertEqual(
+                got,
+                {
+                    names[0]: True,
+                    names[1]: True,
+                    names[2]: True,
+                    names[3]: False,
+                    names[4]: False,
+                },
+            )
+            self.assertEqual(self.count_calls(calls, "cat-file", "--batch-check"), 1)
+            self.assertEqual(self.count_calls(calls, "cat-file", "-e"), 0)
+            calls, again = self.git_calls(
+                lambda: (
+                    lspec._objects_exist([names[0], names[1]]),
+                    lspec._object_exists(names[0]),
+                    lspec._objects_exist([names[3]]),
+                )
+            )
+            self.assertEqual(again[0], {names[0]: True, names[1]: True})
+            self.assertTrue(again[1])
+            self.assertEqual(again[2], {names[3]: False})
+            self.assertEqual(self.count_calls(calls, "cat-file", "--batch-check"), 1)
+            self.assertEqual(self.count_calls(calls, "cat-file", "-e"), 0)
+            calls, got = self.git_calls(
+                lambda: lspec._objects_exist([names[3], names[3]])
+            )
+            self.assertEqual(got, {names[3]: False})
+            self.assertEqual(self.count_calls(calls, "cat-file", "--batch-check"), 1)
+
+    def test_batch_failure_or_malformed_output_falls_back_to_single_checks(self):
+        d = repo()
+        calls = []
+
+        def failed(argv, *a, **k):
+            calls.append(list(argv))
+            if argv[:1] == ["git"] and argv[1:3] == ["cat-file", "--batch-check"]:
+                return subprocess.CompletedProcess(argv, 1, b"", b"batch failed")
+            if argv[:1] == ["git"] and argv[1:3] == ["cat-file", "-e"]:
+                return subprocess.CompletedProcess(
+                    argv, 0 if argv[3] in ("present", "present2") else 1, b"", b""
+                )
+            raise AssertionError(argv)
+
+        names = ["present", "absent", "present2"]
+        lspec.forget_history()
+        with self.in_repo(d):
+            with mock.patch.object(lspec.subprocess, "run", side_effect=failed):
+                got = lspec._objects_exist(names)
+        self.assertEqual(got, {"present": True, "absent": False, "present2": True})
+        self.assertEqual(
+            sum(1 for c in calls if c[1:3] == ["cat-file", "--batch-check"]), 1
+        )
+        self.assertEqual([c[3] for c in calls if c[1:3] == ["cat-file", "-e"]], names)
+        calls.clear()
+        lspec.forget_history()
+
+        def malformed(argv, *a, **k):
+            calls.append(list(argv))
+            if argv[:1] == ["git"] and argv[1:3] == ["cat-file", "--batch-check"]:
+                return subprocess.CompletedProcess(argv, 0, b"not a record\n", b"")
+            if argv[:1] == ["git"] and argv[1:3] == ["cat-file", "-e"]:
+                return subprocess.CompletedProcess(
+                    argv, 0 if argv[3] == "one" else 1, b"", b""
+                )
+            raise AssertionError(argv)
+
+        with self.in_repo(d):
+            with mock.patch.object(lspec.subprocess, "run", side_effect=malformed):
+                got = lspec._objects_exist(["one", "two"])
+        self.assertEqual(got, {"one": True, "two": False})
+        self.assertEqual(
+            [c[3] for c in calls if c[1:3] == ["cat-file", "-e"]], ["one", "two"]
+        )
+
+    def test_par_dispositions_batches_parent_checks(self):
+        d = repo()
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "x", cwd=d)
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: x")
+        left = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "y", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: y")
+        right = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "x", cwd=d)
+        sh(*self.G, "merge", "-q", "--no-ff", "-m", "docs: merge y", "y", cwd=d)
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        lspec.forget_history()
+        with self.in_repo(d):
+            calls, _ = self.git_calls(
+                lambda: lspec.par_dispositions([left, right], tree)
+            )
+        self.assertEqual(self.count_calls(calls, "cat-file", "--batch-check"), 1)
+        self.assertEqual(self.count_calls(calls, "cat-file", "-e"), 0)
+
+    def test_history_scan_batches_parent_checks_across_merges(self):
+        d = repo()
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "a", cwd=d)
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: a")
+        sh(*self.G, "checkout", "-q", "-b", "b", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: b")
+        sh(*self.G, "checkout", "-q", "a", cwd=d)
+        sh(*self.G, "merge", "-q", "--no-ff", "-m", "docs: merge b", "b", cwd=d)
+        m1 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "c", cwd=d)
+        edit(d, "main.html", "This design requires", "This design mandates")
+        commit(d, "docs: c")
+        sh(*self.G, "checkout", "-q", "-b", "d", m1, cwd=d)
+        edit(d, "motor.html", "110 kW", "100 kW")
+        commit(d, "docs: d")
+        sh(*self.G, "checkout", "-q", "c", cwd=d)
+        sh(*self.G, "merge", "-q", "--no-ff", "-m", "docs: merge d", "d", cwd=d)
+        lspec.forget_history()
+        with self.in_repo(d):
+            calls, _ = self.git_calls(
+                lambda: lspec.MergeScanner("main.html").scan("HEAD")
+            )
+        self.assertEqual(self.count_calls(calls, "cat-file", "--batch-check"), 1, calls)
+        self.assertEqual(self.count_calls(calls, "cat-file", "-e"), 0, calls)
+
+
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per
     Collection snapshot and once per owed_reviews call; reads reuse that sha

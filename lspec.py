@@ -1247,6 +1247,7 @@ def forget_discovery():
         _WRITE_TREES,
     ):
         memo.clear()
+    _PAR_REFS_CACHE.clear()
 
 
 def repo_root():
@@ -16377,6 +16378,128 @@ _PAR_DISPOSITION_SCHEMA = "dispositions-v1"
 _PAR_DISPOSITION_LIMIT = 128
 
 _PAR_OBJECT_ENV = None
+_PAR_REFS_CACHE = {}  # (common dir, env, ref fingerprint) -> (rc, stdout, stderr)
+
+
+def _par_common_dir_fast():
+    """Best-effort common git dir for ref fingerprinting without a subprocess:
+    a cached bundled fact, GIT_COMMON_DIR/GIT_DIR, or the .git pointer walk."""
+    if os.environ.get("GIT_COMMON_DIR"):
+        return os.path.abspath(os.environ["GIT_COMMON_DIR"])
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((os.getcwd(), env))
+    if facts is not None and facts.get("common"):
+        return facts["common"]
+    if os.environ.get("GIT_DIR"):
+        d = os.path.abspath(os.environ["GIT_DIR"])
+    else:
+        cur = os.path.abspath(os.getcwd())
+        d = None
+        while True:
+            candidate = os.path.join(cur, ".git")
+            if os.path.isdir(candidate):
+                d = candidate
+                break
+            if os.path.isfile(candidate):
+                try:
+                    with open(candidate, encoding="utf-8") as f:
+                        line = f.read().strip()
+                except OSError:
+                    return None
+                if not line.startswith("gitdir:"):
+                    return None
+                target = line[len("gitdir:") :].strip()
+                d = os.path.abspath(os.path.join(cur, target))
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+    marker = os.path.join(d, "commondir")
+    if os.path.isfile(marker):
+        try:
+            with open(marker, encoding="utf-8") as f:
+                target = f.read().strip()
+        except OSError:
+            return None
+        if target:
+            return os.path.abspath(os.path.join(d, target))
+    return d
+
+
+def _par_ref_fingerprint(common):
+    """Files Git rewrites when refs in the two namespaces we read move: loose
+    ref files under their namespaces (or their disappearance) and packed-refs."""
+    parts = [_stat_fp(os.path.join(common, "packed-refs"))]
+    for namespace in ("refs/replace", PAR_SEEN):
+        base = os.path.join(common, *namespace.split("/"))
+        entries = []
+        try:
+            for root, dirs, files in os.walk(base):
+                dirs.sort()
+                files.sort()
+                for name in files:
+                    path = os.path.join(root, name)
+                    entries.append((os.path.relpath(path, base), _stat_fp(path)))
+        except OSError:
+            pass
+        parts.append((namespace, tuple(entries)))
+    return tuple(parts)
+
+
+def _par_ref_reads():
+    """One read of refs/replace and refs/lspec/remote-claims per process while
+    the ref state is unchanged. Cache identity includes the repository's loose
+    ref files and packed-refs, so a fetch or raw ref rewrite invalidates it;
+    fetch/mutation paths also clear it explicitly. Returns (rc, stdout, stderr)."""
+    common = _par_common_dir_fast()
+    key = None
+    if common is not None:
+        key = (common, _repo_env_tag(), _par_ref_fingerprint(common))
+        cached = _PAR_REFS_CACHE.get(key)
+        if cached is not None:
+            return cached
+    r = subprocess.run(
+        [
+            "git",
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/replace",
+            PAR_SEEN,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    cached = (r.returncode, r.stdout, r.stderr)
+    if key is not None and r.returncode == 0:
+        _PAR_REFS_CACHE[key] = cached
+    return cached
+
+
+def _invalidate_par_refs():
+    """Drop cached ref reads after a fetch or ref-mutating command."""
+    global _PAR_OBJECT_ENV
+    _PAR_REFS_CACHE.clear()
+    _PAR_OBJECT_ENV = None
+
+
+def _par_ref_entries():
+    """[(sha, refname)] from the shared ref read; raises like _pgit did."""
+    rc, out, err = _par_ref_reads()
+    if rc:
+        raise ParallelError(
+            err.strip()
+            or "git for-each-ref --format=%(objectname) %(refname) refs/replace "
+            + PAR_SEEN
+            + " failed"
+        )
+    entries = []
+    for line in out.splitlines():
+        if not line:
+            continue
+        sha, ref = line.split(" ", 1)
+        entries.append((sha, ref))
+    return entries
 
 
 def par_object_environment_tag():
@@ -16384,31 +16507,36 @@ def par_object_environment_tag():
     refs may change what an otherwise identical object id means; the object
     format and GIT_NO_REPLACE_OBJECTS choose which reads apply. The object
     format comes from the bundled repository facts when available; refs/replace
-    stays its own call. Once per process; forget_history clears it."""
+    shares one per-process ref read with the claim refs, revalidated by ref
+    fingerprint; forget_history clears it."""
     global _PAR_OBJECT_ENV
-    if _PAR_OBJECT_ENV is None:
-        try:
-            facts = _repo_facts(os.getcwd())
-        except OSError:
-            facts = None
-        if facts is not None:
-            fmt = facts["object_format"]
-        else:
-            r = _pgit("rev-parse", "--show-object-format", check=False)
-            fmt = r.stdout.strip() if not r.returncode else ""
-        replace = _pgit(
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            "refs/replace",
-            check=False,
+    try:
+        facts = _repo_facts(os.getcwd())
+    except OSError:
+        facts = None
+    if facts is not None:
+        fmt = facts["object_format"]
+    else:
+        r = _pgit("rev-parse", "--show-object-format", check=False)
+        fmt = r.stdout.strip() if not r.returncode else ""
+    rc, out, _ = _par_ref_reads()
+    replace = ""
+    if not rc:
+        lines = []
+        for line in out.splitlines():
+            if not line:
+                continue
+            sha, ref = line.split(" ", 1)
+            if ref == "refs/replace" or ref.startswith("refs/replace/"):
+                lines.append(f"{sha} {ref}")
+        replace = "\n".join(lines)
+    _PAR_OBJECT_ENV = _pdigest(
+        dict(
+            format=fmt,
+            replace=replace,
+            no_replace=os.environ.get("GIT_NO_REPLACE_OBJECTS", ""),
         )
-        _PAR_OBJECT_ENV = _pdigest(
-            dict(
-                format=fmt,
-                replace=replace.stdout.strip() if not replace.returncode else "",
-                no_replace=os.environ.get("GIT_NO_REPLACE_OBJECTS", ""),
-            )
-        )
+    )
     return _PAR_OBJECT_ENV
 
 
@@ -17285,27 +17413,30 @@ class ParLock:
 
 def _par_fetch_refs(remote, *refspecs):
     try:
-        r = subprocess.run(
-            [
-                "git",
-                "fetch",
-                "-q",
-                "--no-write-fetch-head",
-                "--no-auto-maintenance",
-                "--no-recurse-submodules",
-                "--prune",
-                "--no-tags",
-                remote,
-                *refspecs,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
-            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        try:
+            r = subprocess.run(
+                [
+                    "git",
+                    "fetch",
+                    "-q",
+                    "--no-write-fetch-head",
+                    "--no-auto-maintenance",
+                    "--no-recurse-submodules",
+                    "--prune",
+                    "--no-tags",
+                    remote,
+                    *refspecs,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+            )
+            return r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    finally:
+        _invalidate_par_refs()
 
 
 def par_remote_claims(remote):
@@ -17318,10 +17449,9 @@ def par_remote_claims(remote):
 def par_read_claim_refs(remote):
     seen = f"{PAR_SEEN}/{remote}"
     out = {}
-    for line in _pgit(
-        "for-each-ref", "--format=%(objectname) %(refname)", seen
-    ).splitlines():
-        sha, ref = line.split(" ", 1)
+    for sha, ref in _par_ref_entries():
+        if not ref.startswith(seen + "/"):
+            continue
         tid = ref[len(seen) + 1 :]
         try:
             record = json.loads(_pgit("cat-file", "blob", sha))
@@ -17365,7 +17495,11 @@ def _par_order(c):
 
 
 def par_cached_sources():
-    refs = _pgit("for-each-ref", "--format=%(refname)", PAR_SEEN).splitlines()
+    refs = [
+        ref
+        for _, ref in _par_ref_entries()
+        if ref == PAR_SEEN or ref.startswith(PAR_SEEN + "/")
+    ]
     return sorted({ref[len(PAR_SEEN) + 1 :].rsplit("/", 1)[0] for ref in refs})
 
 
@@ -17432,21 +17566,21 @@ def par_push_claim(remote, tid, payload, lease):
         f"{blob}:{PAR_CLAIMS}/{tid}",
         check=False,
     )
+    _invalidate_par_refs()
     return (blob if r.returncode == 0 else None), (r.stdout + r.stderr).strip()
 
 
 def par_delete_claim(remote, tid, lease):
-    return (
-        _pgit(
-            "push",
-            "-q",
-            f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}",
-            remote,
-            f":{PAR_CLAIMS}/{tid}",
-            check=False,
-        ).returncode
-        == 0
+    r = _pgit(
+        "push",
+        "-q",
+        f"--force-with-lease={PAR_CLAIMS}/{tid}:{lease}",
+        remote,
+        f":{PAR_CLAIMS}/{tid}",
+        check=False,
     )
+    _invalidate_par_refs()
+    return r.returncode == 0
 
 
 def par_repair_identity(q):
@@ -18131,6 +18265,7 @@ def par_confirm_won(remote, tid, blob, prior):
         f"{prior}:{ref}",
         check=False,
     )
+    _invalidate_par_refs()
     if rollback.returncode:
         raise ParallelError(
             "ownership changed during claim confirmation; reread the board before editing"
@@ -18551,24 +18686,29 @@ def par_fetch_target(target):
     is_remote = bool(branch and remote in _par_remotes())
     if is_remote:
         try:
-            f = subprocess.run(
-                [
-                    "git",
-                    "fetch",
-                    "-q",
-                    "--no-write-fetch-head",
-                    "--no-auto-maintenance",
-                    "--no-tags",
-                    remote,
-                    f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
-                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            raise ParallelError(f"cannot read {target}: target state unknown") from exc
+            try:
+                f = subprocess.run(
+                    [
+                        "git",
+                        "fetch",
+                        "-q",
+                        "--no-write-fetch-head",
+                        "--no-auto-maintenance",
+                        "--no-tags",
+                        remote,
+                        f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=int(os.environ.get("LSPEC_CLAIM_TIMEOUT", "20")),
+                    env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise ParallelError(
+                    f"cannot read {target}: target state unknown"
+                ) from exc
+        finally:
+            _invalidate_par_refs()
         if f.returncode:
             first = (f.stderr.strip().splitlines() or ["fetch failed"])[0]
             raise ParallelError(
@@ -20834,6 +20974,7 @@ def cmd_submit(args):
                 )
         else:
             out = _pgit("push", "-q", remote, f"HEAD:refs/heads/{branch}", check=False)
+            _invalidate_par_refs()
             if out.returncode:
                 raise ParallelError(
                     f"push to {remote}/{branch} refused: {(out.stderr or out.stdout).strip()}. Not submitted."

@@ -4082,6 +4082,204 @@ class DiscoveryMemo(unittest.TestCase):
         self.assert_one_bundle(calls)
 
 
+class ParallelRefReadMemo(unittest.TestCase):
+    """refs/replace and refs/lspec/remote-claims share one per-process read,
+    revalidated after fetch or raw ref changes and never cached across missing
+    refs or cross-repository changes."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def refs_calls(self, calls):
+        return [c for c in calls if c[:1] == ["for-each-ref"]]
+
+    def claim_blob(self, d, tid, intent="work", gen=1):
+        payload = {
+            "task": tid,
+            "session": "session",
+            "branch": "branch",
+            "basis": "base",
+            "covers": "scope: x",
+            "intent": intent,
+            "done": "done",
+            "gen": gen,
+            "kind": "work",
+            "state": "active",
+            "moves": [],
+        }
+        r = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=d,
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            check=True,
+        )
+        return r.stdout.decode().strip()
+
+    def add_claim_ref(self, d, remote, tid, blob):
+        sh(
+            "git",
+            "update-ref",
+            f"refs/lspec/remote-claims/{remote}/{tid}",
+            blob,
+            cwd=d,
+        )
+
+    def test_both_namespaces_share_one_read(self):
+        d = repo()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: replace target")
+        newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "update-ref", f"refs/replace/{head}", newer, cwd=d)
+        blob = self.claim_blob(d, "work-1")
+        self.add_claim_ref(d, "origin", "work-1", blob)
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.par_object_environment_tag(),
+                    lspec.par_cached_sources(),
+                    lspec.par_read_claim_refs("origin"),
+                )
+            )
+        self.assertTrue(got[0])
+        self.assertEqual(got[1], ["origin"])
+        self.assertEqual(got[2]["work-1"]["intent"], "work")
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.par_cached_sources(),
+                    lspec.par_read_claim_refs("origin"),
+                )
+            )
+        self.assertEqual(got[0], ["origin"])
+        self.assertEqual(len(self.refs_calls(calls)), 0, calls)
+
+    def test_one_namespace_needs_one_read(self):
+        d = repo()
+        with self.in_repo(d):
+            calls, tag = self.git_calls(lspec.par_object_environment_tag)
+            self.assertTrue(tag)
+            self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+            calls, _ = self.git_calls(lspec.par_object_environment_tag)
+            self.assertEqual(len(self.refs_calls(calls)), 0, calls)
+        d2 = repo()
+        blob = self.claim_blob(d2, "work-2")
+        self.add_claim_ref(d2, "origin", "work-2", blob)
+        with self.in_repo(d2):
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.par_cached_sources(),
+                    lspec.par_read_claim_refs("origin"),
+                )
+            )
+        self.assertEqual(got[0], ["origin"])
+        self.assertIn("work-2", got[1])
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+
+    def test_missing_refs_read_as_empty(self):
+        d = repo()
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.par_cached_sources(),
+                    lspec.par_read_claim_refs("absent"),
+                    lspec.par_object_environment_tag(),
+                )
+            )
+        self.assertEqual(got[0], [])
+        self.assertEqual(got[1], {})
+        self.assertTrue(got[2])
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+
+    def test_raw_ref_changes_are_fresh(self):
+        d = repo()
+        with self.in_repo(d):
+            self.assertEqual(lspec.par_cached_sources(), [])
+            self.assertEqual(lspec.par_read_claim_refs("origin"), {})
+            old_tag = lspec.par_object_environment_tag()
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: second")
+        newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "update-ref", f"refs/replace/{head}", newer, cwd=d)
+        blob = self.claim_blob(d, "work-3", intent="first")
+        self.add_claim_ref(d, "fork", "work-3", blob)
+        with self.in_repo(d):
+            self.assertNotEqual(lspec.par_object_environment_tag(), old_tag)
+            self.assertEqual(lspec.par_cached_sources(), ["fork"])
+            self.assertEqual(
+                lspec.par_read_claim_refs("fork")["work-3"]["intent"], "first"
+            )
+        blob2 = self.claim_blob(d, "work-3", intent="second", gen=2)
+        sh("git", "update-ref", "refs/lspec/remote-claims/fork/work-3", blob2, cwd=d)
+        with self.in_repo(d):
+            self.assertEqual(
+                lspec.par_read_claim_refs("fork")["work-3"]["intent"], "second"
+            )
+
+    def test_fetch_invalidates_cached_seen_refs(self):
+        d = repo()
+        srv = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, srv, ignore_errors=True)
+        remote = os.path.join(srv, "remote.git")
+        sh("git", "init", "-q", "--bare", remote, cwd=srv)
+        sh("git", "remote", "add", "origin", remote, cwd=d)
+        blob = self.claim_blob(d, "work-4", intent="one")
+        sh(
+            "git",
+            "push",
+            "-q",
+            "origin",
+            f"{blob}:refs/lspec/claims/work-4",
+            cwd=d,
+        )
+        with self.in_repo(d):
+            first = lspec.par_remote_claims("origin")
+            self.assertEqual(first["work-4"]["intent"], "one")
+            self.assertEqual(
+                lspec.par_read_claim_refs("origin")["work-4"]["intent"], "one"
+            )
+        blob2 = self.claim_blob(d, "work-4", intent="two", gen=2)
+        sh(
+            "git",
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            f"{blob2}:refs/lspec/claims/work-4",
+            cwd=d,
+        )
+        with self.in_repo(d):
+            second = lspec.par_remote_claims("origin")
+            third = lspec.par_read_claim_refs("origin")
+        self.assertEqual(second["work-4"]["intent"], "two")
+        self.assertEqual(third["work-4"]["intent"], "two")
+        self.assertNotEqual(first["work-4"]["sha"], second["work-4"]["sha"])
+
+
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per
     Collection snapshot and once per owed_reviews call; reads reuse that sha

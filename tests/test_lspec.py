@@ -3483,6 +3483,203 @@ class DiscoveryMemo(unittest.TestCase):
             out,
         )
 
+    def geometry_calls(self, calls):
+        return [
+            c
+            for c in calls
+            if c[:1] == ["rev-parse"]
+            and ("--show-toplevel" in c or "--absolute-git-dir" in c)
+        ]
+
+    def test_root_and_git_dir_share_one_combined_discovery(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        for first in ("root", "dir"):
+            lspec.forget_discovery()
+            with self.in_repo(d):
+                if first == "root":
+                    calls, got = self.git_calls(
+                        lambda: (lspec.repo_root(), lspec.git_dir_for())
+                    )
+                else:
+                    calls, got = self.git_calls(
+                        lambda: (lspec.git_dir_for(), lspec.repo_root())
+                    )
+                    got = (got[1], got[0])
+            self.assertEqual(got, (root, gitdir))
+            geo = self.geometry_calls(calls)
+            self.assertEqual(len(geo), 1, calls)
+            self.assertIn("--show-toplevel", geo[0])
+            self.assertIn("--absolute-git-dir", geo[0])
+            with self.in_repo(d):
+                calls, _ = self.git_calls(
+                    lambda: (lspec.repo_root(), lspec.git_dir_for())
+                )
+            self.assertEqual(self.geometry_calls(calls), [])
+        lspec.forget_discovery()
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lambda: (lspec.repo_root(), lspec.git_dir_for()))
+        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        with self.assertRaises(OSError):
+            lspec.git_dir_for(os.path.join(d, "missing-directory"))
+        with self.in_repo(d), mock.patch.dict(
+            os.environ, {"GIT_DIR": str(Path(d, ".git"))}
+        ):
+            os.environ["GIT_WORK_TREE"] = d
+            self.assertEqual(lspec.repo_root(), root)
+            sub = Path(d, "sub")
+            sub.mkdir()
+            os.environ["GIT_WORK_TREE"] = str(sub)
+            self.assertEqual(lspec.repo_root(), str(sub))
+            self.assertEqual(lspec.git_dir_for(), gitdir)
+
+    def test_combined_discovery_subdir_linked_and_bare_correctness(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        sub = Path(d, "sub")
+        sub.mkdir()
+        lspec.forget_discovery()
+        with self.in_repo(str(sub)):
+            calls, got = self.git_calls(
+                lambda: (lspec.git_dir_for(), lspec.repo_root())
+            )
+        self.assertEqual((got[1], got[0]), (root, gitdir))
+        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        wt_root = sh("git", "rev-parse", "--show-toplevel", cwd=wt).strip()
+        wt_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=wt).strip()
+        self.assertNotEqual(wt_gitdir, gitdir)
+        lspec.forget_discovery()
+        with self.in_repo(wt):
+            calls, got = self.git_calls(
+                lambda: (lspec.repo_root(), lspec.git_dir_for())
+            )
+        self.assertEqual(got, (wt_root, wt_gitdir))
+        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (lspec.repo_root(), lspec.git_dir_for())
+            )
+        self.assertEqual(got, (root, gitdir))
+        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        bare = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        sh("git", "init", "-q", "--bare", cwd=bare)
+        bare_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=bare).strip()
+        lspec.forget_discovery()
+        with self.in_repo(bare):
+            self.assertIsNone(lspec.repo_root())
+            self.assertEqual(lspec.git_dir_for(), bare_gitdir)
+            self.assertIsNone(lspec.repo_root())
+        non = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, non, ignore_errors=True)
+        with self.in_repo(non):
+            self.assertIsNone(lspec.repo_root())
+            with self.assertRaises(RuntimeError) as raised:
+                lspec.git_dir_for()
+            self.assertIn("not a git repository", str(raised.exception))
+        sh("git", "init", "-q", cwd=non)
+        new_root = sh("git", "rev-parse", "--show-toplevel", cwd=non).strip()
+        new_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=non).strip()
+        with self.in_repo(non):
+            self.assertEqual(lspec.repo_root(), new_root)
+            self.assertEqual(lspec.git_dir_for(), new_gitdir)
+
+    def test_config_scoped_git_path_still_tracks_config_changes(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        lspec.forget_discovery()
+        with self.in_repo(d):
+            first = lspec._git_path_raw("index")
+            calls, again = self.git_calls(lambda: lspec._git_path_raw("index"))
+        self.assertEqual(first, again)
+        self.assertEqual(
+            self.count(
+                calls, "rev-parse", "--path-format=absolute", "--git-path", "index"
+            ),
+            0,
+        )
+        sh("git", "config", "lspec.cachebust", "one", cwd=d)
+        with self.in_repo(d):
+            calls, _ = self.git_calls(lambda: lspec._git_path_raw("index"))
+        self.assertEqual(
+            self.count(
+                calls, "rev-parse", "--path-format=absolute", "--git-path", "index"
+            ),
+            1,
+        )
+
+
+class BasisResolutionMemo(unittest.TestCase):
+    """A short or non-HEAD commit basis resolves to its full sha once per
+    Collection snapshot and once per owed_reviews call; reads reuse that sha
+    while notes keep the caller's basis label."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def basis_verifies(self, calls, ref):
+        wanted = f"{ref}^{{commit}}"
+        return sum(
+            1 for c in calls if c[:4] == ["rev-parse", "--verify", "--quiet", wanted]
+        )
+
+    def test_short_non_head_basis_resolves_once_per_collection_and_owed_reviews(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        main = os.path.join(d, "main.html")
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: derate motor")
+        content = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", 'id="power"', 'id="other"')
+        commit(d, "docs: rename power id")
+        removed = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: advance head")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.assertNotEqual(content, head)
+        self.assertNotEqual(removed, head)
+        with contextlib.chdir(d):
+            for full, kind in ((content, "content"), (removed, "removed")):
+                ref = full[:8]
+                lspec.forget_history()
+                calls, col = self.git_calls(lambda: lspec.Collection(main, basis=ref))
+                self.assertEqual(self.basis_verifies(calls, ref), 1)
+                calls, owed = self.git_calls(lambda: lspec.owed_reviews(col, basis=ref))
+                self.assertEqual(self.basis_verifies(calls, ref), 1)
+                self.assertEqual([r["kind"] for r in owed], [kind])
+                expected = lspec.owed_reviews(col, basis=full)
+                self.assertEqual([r["kind"] for r in expected], [kind])
+                if kind == "content":
+                    self.assertEqual(owed, expected)
+                else:
+                    self.assertIn(ref, owed[0]["note"])
+                    self.assertNotIn(full, owed[0]["note"])
+                    self.assertEqual(
+                        {k: v for k, v in owed[0].items() if k != "note"},
+                        {k: v for k, v in expected[0].items() if k != "note"},
+                    )
+
 
 class WriteTreeMemo(unittest.TestCase):
     """A successful `git write-tree` result is reused per process while the

@@ -823,6 +823,7 @@ def _stat_fp(path):
 _GIT_PATHS = {}  # (cwd, env, name) -> (returncode, stdout, stderr)
 _GIT_COMMON_DIRS = {}  # (cwd, env) -> absolute common dir
 _GITDIRS = {}  # (absolute target, env) -> absolute git dir
+_ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
 _CONFIG_SNAP = None  # {cwd, env, gen, files, values}
 _CONFIG_GEN = 0
 _REMOTES = {}  # (cwd, env, config generation) -> [remote name]
@@ -930,16 +931,54 @@ def _object_exists(name):
     return False
 
 
+def _git_geometry(target):
+    """One rev-parse query for TARGET's worktree top level and absolute git
+    dir. An ordinary checkout answers both in one process; a bare repository
+    has no top level, so the combined query fails and callers fall back to the
+    single answer they need."""
+    return git("rev-parse", "--show-toplevel", "--absolute-git-dir", cwd=target)
+
+
+def _geometry_pair(out):
+    """(root, gitdir) from a successful combined query's output, or None when
+    it did not print the expected two lines."""
+    lines = out.splitlines()
+    if len(lines) != 2:
+        return None
+    root, gitdir = lines[0].strip(), lines[1].strip()
+    return (root, gitdir) if root and gitdir else None
+
+
 def git_dir_for(path=None):
     """The absolute git dir for PATH (default: the current directory), memoized
     per absolute target and environment. Callers pass a repo root or a cwd, so
-    the two conventions share one entry when they name the same directory."""
+    the two conventions share one entry when they name the same directory. A
+    combined query also fills the root memo for that same target, since Git
+    resolved both answers from the one directory."""
     target = os.path.abspath(path) if path else os.getcwd()
-    key = (target, _repo_env_tag())
+    env = _repo_env_tag()
+    key = (target, env)
     gitdir = _GITDIRS.get(key)
-    if gitdir is None:
-        gitdir = git("rev-parse", "--absolute-git-dir", cwd=target).strip()
-        _GITDIRS[key] = gitdir
+    if gitdir is not None:
+        return gitdir
+    try:
+        out = _git_geometry(target)
+    except OSError:
+        raise
+    except RuntimeError:
+        out = None  # bare repository (no work tree) or outside a repository
+    if out is not None:
+        pair = _geometry_pair(out)
+        if pair is not None:
+            root, gitdir = pair
+            _GITDIRS[key] = gitdir
+            _ROOTS[(target, env)] = root
+            return gitdir
+    # A bare repository fails the combined query (there is no work tree); its
+    # git dir still resolves. A non-repository fails here exactly as the
+    # original single-command query did.
+    gitdir = git("rev-parse", "--absolute-git-dir", cwd=target).strip()
+    _GITDIRS[key] = gitdir
     return gitdir
 
 
@@ -1083,23 +1122,34 @@ def forget_discovery():
         memo.clear()
 
 
-_ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
-
-
 def repo_root():
     """The checkout's top level for the current directory, or None. Memoized
     per effective cwd and repository environment for found roots only (a later
     `git init` is still seen): nearly every git-reading helper asks, and one
-    command asked eighty times."""
+    command asked eighty times. A successful combined query also fills the
+    git-dir memo for the same target; a bare repository or non-repository
+    still returns None as before."""
     cwd = os.getcwd()
-    key = (cwd, _repo_env_tag())
+    env = _repo_env_tag()
+    key = (cwd, env)
     root = _ROOTS.get(key)
-    if root is None:
+    if root is not None:
+        return root
+    try:
+        out = _git_geometry(cwd)
+    except (RuntimeError, OSError):
+        return None
+    pair = _geometry_pair(out)
+    if pair is None:  # unexpected shape: keep the single-query answer
         try:
             root = git("rev-parse", "--show-toplevel").strip()
         except (RuntimeError, OSError):
             return None
         _ROOTS[key] = root
+        return root
+    root, gitdir = pair
+    _ROOTS[key] = root
+    _GITDIRS[(cwd, env)] = gitdir
     return root
 
 
@@ -1282,6 +1332,16 @@ class HistoryIncomplete(HistoryUnavailable):
     """History is truncated (a shallow clone): fetching completes it. Reported
     once, as a condition with its fetch command, never as per-edge
     obligations — rows a cold agent would "clear" with spurious reviews."""
+
+
+def _relabel_history_error(exc, commit, label):
+    """Keep the caller's basis label in a history error raised for COMMIT."""
+    if commit == label or not isinstance(exc, HistoryUnavailable):
+        return exc
+    msg = str(exc)
+    if commit not in msg:
+        return exc
+    return type(exc)(msg.replace(commit, label, 1))
 
 
 # ---- history memo
@@ -1540,6 +1600,17 @@ def commit_sha(commit, root, _resolve=False):
     return sha
 
 
+def _basis_read_ref(basis, root):
+    """The commit to read BASIS from within one call or snapshot. A commit ref
+    is resolved once to its full sha so later reads and baseline lookups do not
+    repeat `rev-parse`; 'worktree'/'staged' and an unresolved ref keep their
+    original value, and callers keep the original basis label in messages."""
+    if root is None or basis in ("worktree", "staged"):
+        return basis
+    resolved = commit_sha(basis, root)
+    return resolved if resolved is not None else basis
+
+
 _TREES = {}  # (root, sha) -> {repo path: (kind, oid)}: one ls-tree per tree
 _INDEX = {}  # root -> (index fingerprint, {repo path: oid}): one ls-files per index
 _WRITE_TREES = {}  # (target, env, index path, index fingerprint) -> tree id
@@ -1786,11 +1857,18 @@ def file_staged(path):
         raise HistoryUnavailable(f"cannot read staged {repo_rel(path)}: {e}") from e
 
 
-def spec_at_basis(path, basis):
-    """Spec at BASIS: a commit ref, or 'staged' for the index (hook basis)."""
+def spec_at_basis(path, basis, label=None):
+    """Spec at BASIS: a commit ref, or 'staged' for the index (hook basis).
+    LABEL, when given, keeps the caller's basis name in errors."""
     if basis == "staged":
         return file_staged(path)
-    return file_at(basis, path)
+    try:
+        return file_at(basis, path)
+    except HistoryUnavailable as e:
+        relabeled = _relabel_history_error(e, basis, basis if label is None else label)
+        if relabeled is e:
+            raise
+        raise relabeled from e
 
 
 def exists_at(path, basis):
@@ -2008,12 +2086,14 @@ def edge_introduction(root, a_path, src, href, floor, revision="HEAD"):
     raise HistoryUnavailable("committed link has no established introduction baseline")
 
 
-def review_baseline(a_path, src, href, revision="HEAD"):
+def review_baseline(a_path, src, href, revision="HEAD", label=None):
     """-> (commit, provenance) the edge SRC -> HREF in A_PATH is compared
     against: the newest review event naming the claim ("review" or
     "reviewed"), else the edge's introduction ("introduced"); (None,
     "uncommitted") for an edge HEAD does not carry. Raises HistoryUnavailable
-    (HistoryIncomplete for a shallow clone) when history cannot establish it."""
+    (HistoryIncomplete for a shallow clone) when history cannot establish it.
+    REVISION may be a resolved sha; LABEL keeps the caller's basis name in
+    errors."""
     root = repo_root()
     if root is None:
         raise HistoryUnavailable("not a git checkout")
@@ -2026,7 +2106,14 @@ def review_baseline(a_path, src, href, revision="HEAD"):
     key = f"{repo_rel(a_path)}\0{src}\0{href}"
     if store is not None and key in store:
         return tuple(store[key])
-    result = _review_baseline(root, a_path, src, href, boundaries, revision)
+    display = revision if label is None else label
+    try:
+        result = _review_baseline(root, a_path, src, href, boundaries, revision)
+    except HistoryUnavailable as e:
+        relabeled = _relabel_history_error(e, revision, display)
+        if relabeled is e:
+            raise
+        raise relabeled from e
     # Only an established baseline is kept: an unavailable one may be
     # transient, and stale failure under the same HEAD would be sticky.
     if store is not None:
@@ -2296,6 +2383,11 @@ class Collection:
     def __init__(self, main, basis="worktree"):
         self.main = canon(main)
         self.basis = basis  # 'worktree', 'staged', or a commit ref
+        self._read_basis = (
+            basis
+            if basis in ("worktree", "staged")
+            else _basis_read_ref(basis, repo_root())
+        )
         self.specs, self.parents, self.fails, self.orphans, self.disconnected = (
             {},
             {},
@@ -2377,14 +2469,14 @@ class Collection:
             except OSError as e:
                 return None, f"[collection] cannot read {rel(p)}: {e}"
         try:
-            return spec_at_basis(p, self.basis), None
+            return spec_at_basis(p, self._read_basis, label=self.basis), None
         except HistoryUnavailable as e:
             return None, f"[collection] cannot read {rel(p)} at {self.basis}: {e}"
 
     def _exists(self, p):
         if self.basis == "worktree":
             return os.path.exists(p)
-        return exists_at(p, self.basis)
+        return exists_at(p, self._read_basis)
 
     def _prefetch(self):
         """Read every HTML blob of this basis not yet parsed in one git call."""
@@ -2394,12 +2486,12 @@ class Collection:
         if root is None:
             return
         try:
-            if self.basis == "staged":
+            if self._read_basis == "staged":
                 listing = {n: oid for n, oid in index_listing(root).items()}
             else:
                 listing = {
                     n: oid
-                    for n, (kind, oid) in tree_listing(root, self.basis).items()
+                    for n, (kind, oid) in tree_listing(root, self._read_basis).items()
                     if kind == "blob"
                 }
             under = repo_rel(os.path.dirname(self.main))
@@ -2492,7 +2584,7 @@ class Collection:
         root = os.path.dirname(self.main)
         stray = [
             fp
-            for fp in html_files(root, self.basis)
+            for fp in html_files(root, self._read_basis)
             if fp not in self.specs and fp not in self.orphans
         ]
         # One operating main per repository (portability.html dl-onemain): a stray
@@ -3416,7 +3508,8 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
     `seed:` commit re-instantiates: its boundary discards their prior
     obligations, so edges from those files are not computed at all."""
     owed = []
-    if repo_root() is None:
+    root = repo_root()
+    if root is None:
         return [
             {
                 "dependent": (fp, l["src"]),
@@ -3441,6 +3534,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
             for fp, l, tp, fr in col.depends_on_edges()
             if l["src"] is not None
         ]
+    read_basis = _basis_read_ref(basis, root)
     cache, seen, dirty_cache = {}, {}, {}
     mirrored = getattr(col, "mirrored", lambda p: False)
     for fp, l, tp, fr in col.depends_on_edges():
@@ -3451,7 +3545,11 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
         pair = (fp, l["src"], tp, fr)
         try:
             base, how = review_baseline(
-                fp, l["src"], l["href"], "HEAD" if basis == "staged" else basis
+                fp,
+                l["src"],
+                l["href"],
+                "HEAD" if basis == "staged" else read_basis,
+                label="HEAD" if basis == "staged" else basis,
             )
             rec = {
                 "dependent": (fp, l["src"]),
@@ -3469,7 +3567,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                     cache[key] = file_at(base, tp)
                 bkey = (basis, tp)
                 if bkey not in cache:
-                    cache[bkey] = spec_at_basis(tp, basis)
+                    cache[bkey] = spec_at_basis(tp, read_basis, label=basis)
                 bspec, hspec = cache[key], cache[bkey]
                 if hspec is None or fr not in hspec.elems:
                     rec.update(kind="removed", note=f"{addr(tp, fr)} not at {basis}")

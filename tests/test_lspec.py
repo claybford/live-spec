@@ -3069,17 +3069,69 @@ class DiscoveryMemo(unittest.TestCase):
         with self.in_repo(d1):
             calls, names = self.git_calls(lspec._par_remotes)
         self.assertEqual(names, ["fork", "origin"])
-        self.assertEqual(self.count(calls, "remote"), 1)
+        self.assertEqual(self.count(calls, "remote"), 0)
+        self.assertEqual(self.count(calls, "config"), 1)
         with self.in_repo(d1):
             calls, _ = self.git_calls(lspec._par_remotes)
         self.assertEqual(self.count(calls, "remote"), 0)
+        self.assertEqual(self.count(calls, "config"), 0)
         sh("git", "remote", "add", "third", "https://example.com/w.git", cwd=d1)
         with self.in_repo(d1):
             calls, names = self.git_calls(lspec._par_remotes)
         self.assertIn("third", names)
-        self.assertEqual(self.count(calls, "remote"), 1)
+        self.assertEqual(names, sh("git", "remote", cwd=d1).split())
+        self.assertEqual(self.count(calls, "remote"), 0)
+        self.assertEqual(self.count(calls, "config"), 1)
         with self.in_repo(d2):
-            self.assertEqual(lspec._par_remotes(), ["other"])
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertEqual(names, ["other"])
+        self.assertEqual(self.count(calls, "remote"), 0)
+
+    def test_remote_names_match_git_for_unusual_sections_and_ordering(self):
+        d = repo()
+        self.append_config(
+            d,
+            '[remote "zeta"]\n\turl = https://example.com/z.git\n'
+            '[remote "Alpha"]\n\tfetch = +refs/heads/*:refs/remotes/Alpha/*\n'
+            '[remote "beta"]\n\tpushurl = https://example.com/b.git\n'
+            '[remote "nourl"]\n\turl =\n'
+            '[remote "with.dot"]\n\tfoo = bar\n',
+        )
+        expected = sh("git", "remote", cwd=d).splitlines()
+        with self.in_repo(d):
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertEqual(names, expected)
+        self.assertEqual(self.count(calls, "remote"), 0)
+        sh("git", "config", "remote.pushDefault", "beta", cwd=d)
+        with self.in_repo(d):
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertEqual(names, sh("git", "remote", cwd=d).splitlines())
+        self.assertEqual(self.count(calls, "remote"), 0)
+
+    def test_remote_names_fall_back_for_unusual_empty_remote_section(self):
+        d = repo()
+        self.append_config(d, '[remote ""]\n\turl = https://example.com/empty.git\n')
+        expected = sh("git", "remote", cwd=d).splitlines()
+        with self.in_repo(d):
+            calls, names = self.git_calls(lspec._par_remotes)
+        self.assertEqual(names, expected)
+        self.assertEqual(self.count(calls, "remote"), 1)
+
+    def test_remote_names_fall_back_when_config_has_include(self):
+        d = repo()
+        extra = os.path.join(d, "extra.gitconfig")
+        Path(extra).write_text(
+            '[remote "included"]\n\turl = https://example.com/i.git\n',
+            encoding="utf-8",
+        )
+        self.append_config(d, "[include]\n\tpath = " + Path(extra).as_posix() + "\n")
+        expected = sh("git", "remote", cwd=d).splitlines()
+        self.assertIn("included", expected)
+        with self.in_repo(d):
+            calls, names = self.git_calls(lspec._par_remotes)
+            self.assertEqual(names, expected)
+            self.assertEqual(self.count(calls, "remote"), 1)
+            self.assertIsNone(lspec._config_snapshot())
 
     def test_branch_is_memoized_until_head_moves(self):
         d = repo()

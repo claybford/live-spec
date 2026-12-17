@@ -825,9 +825,8 @@ _GIT_COMMON_DIRS = {}  # (cwd, env) -> absolute common dir
 _GITDIRS = {}  # (absolute target, env) -> absolute git dir
 _ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
 _REPO_FACTS = {}  # (absolute target, env) -> bundled repository facts
-_CONFIG_SNAP = None  # {cwd, env, gen, files, values}
+_CONFIG_SNAP = None  # {cwd, env, gen, files, values, remotes}
 _CONFIG_GEN = 0
-_REMOTES = {}  # (cwd, env, config generation) -> [remote name]
 _BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
 _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
@@ -1167,6 +1166,8 @@ def _config_snapshot():
         return None  # an unfamiliar shape: never memoize a guess
     values, origins = {}, set()
     includes = False
+    remotes = set()
+    remotes_ok = True
     for i in range(0, len(items) - 1, 2):
         origin, record = items[i], items[i + 1]
         if not origin.startswith(
@@ -1181,6 +1182,18 @@ def _config_snapshot():
         includes = includes or norm[0] in ("include", "includeif")
         if origin.startswith("file:") and origin[5:]:
             origins.add(os.path.abspath(origin[5:]))
+        # `git remote` lists every non-empty remote subsection that carries at
+        # least one variable (even a URL-less or unknown one). A section key
+        # such as remote.pushDefault has no subsection; an empty subsection is
+        # unusual enough that _par_remotes falls back to git itself.
+        if key.startswith("remote."):
+            rest = key[len("remote.") :]
+            if "." in rest:
+                name, _, variable = rest.rpartition(".")
+                if name and variable:
+                    remotes.add(name)
+                else:
+                    remotes_ok = False
     if includes:
         return None
     _CONFIG_GEN += 1
@@ -1190,6 +1203,7 @@ def _config_snapshot():
         gen=_CONFIG_GEN,
         files=[(p, _stat_fp(p)) for p in _config_watch_paths(origins)],
         values=values,
+        remotes=sorted(remotes) if remotes_ok else None,
     )
     return _CONFIG_SNAP
 
@@ -1225,7 +1239,6 @@ def forget_discovery():
         _GIT_COMMON_DIRS,
         _GITDIRS,
         _REPO_FACTS,
-        _REMOTES,
         _BRANCHES,
         _SHALLOW_PROBES,
         _SHALLOW,
@@ -16803,17 +16816,27 @@ def par_board_path():
 
 
 def _par_remotes():
-    """Configured remote names, memoized while the config snapshot is current.
-    A remote list is local config, not a network observation."""
+    """Configured remote names from the current config snapshot, without a
+    separate `git remote` subprocess. A remote list is local config, not a
+    network observation; the snapshot tracks config edits, cwd and repository
+    environment. Includes and unusual remote sections fall back to git itself."""
     snap = _config_snapshot()
     if snap is None:
         return _pgit("remote").split()
-    key = (os.getcwd(), snap["env"], snap["gen"])
-    names = _REMOTES.get(key)
-    if names is None:
-        names = _pgit("remote").split()
-        _REMOTES[key] = names
-    return list(names)
+    if "remotes" in snap:
+        names = snap["remotes"]
+        if names is None:
+            return _pgit("remote").split()
+        return list(names)
+    # A snapshot-shaped value without the precomputed names still yields the
+    # same answer from its parsed values.
+    return sorted(
+        {
+            subsection
+            for section, subsection, _ in snap.get("values", {})
+            if section == "remote" and subsection
+        }
+    )
 
 
 def par_check_solo():

@@ -829,18 +829,20 @@ _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
 
 
-def _git_path_raw(name):
+def _git_path_raw(name, cwd=None):
     """One resolved `--git-path NAME` as (returncode, stdout, stderr), memoized
     per cwd, environment and current config generation. A failed resolution or
     an unreadable config listing is never cached."""
     gen = _config_generation()
-    key = (os.getcwd(), _repo_env_tag(), name, gen)
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    key = (target, _repo_env_tag(), name, gen)
     cached = _GIT_PATHS.get(key)
     if cached is None or cached[0] != 0:
         r = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-path", name],
             capture_output=True,
             text=True,
+            cwd=cwd,
         )
         cached = (r.returncode, r.stdout, r.stderr)
         if r.returncode == 0 and gen is not None:
@@ -1074,6 +1076,7 @@ def forget_discovery():
         _BRANCHES,
         _SHALLOW_PROBES,
         _OBJECT_EXISTS,
+        _WRITE_TREES,
     ):
         memo.clear()
 
@@ -1537,6 +1540,7 @@ def commit_sha(commit, root, _resolve=False):
 
 _TREES = {}  # (root, sha) -> {repo path: (kind, oid)}: one ls-tree per tree
 _INDEX = {}  # root -> (index fingerprint, {repo path: oid}): one ls-files per index
+_WRITE_TREES = {}  # (target, env, index path, index fingerprint) -> tree id
 
 
 def tree_listing(root, commit):
@@ -1558,6 +1562,33 @@ def tree_listing(root, commit):
     if sha:
         _TREES[key] = listing
     return listing
+
+
+def _write_tree_key(target):
+    """Memo key and index fingerprint for a `git write-tree` run at TARGET,
+    naming the actual index path (GIT_INDEX_FILE and linked worktrees included)."""
+    rc, out, _ = _git_path_raw("index", cwd=target)
+    index = out.strip() if rc == 0 and out.strip() else None
+    fingerprint = _stat_fp(index) if index else None
+    return (target, _repo_env_tag(), index, fingerprint), fingerprint
+
+
+def write_tree_cached(target, run):
+    """A successful `git write-tree` result for TARGET, memoized per process
+    under the target, repository environment and actual index path and
+    fingerprint. RUN performs the git call with its caller's exception behavior;
+    a failure is never cached. `git write-tree` can refresh the index cache-tree
+    on a first call, changing the fingerprint; the entry keyed on the old
+    fingerprint then misses safely."""
+    target = os.path.abspath(target) if target else os.getcwd()
+    key, fingerprint = _write_tree_key(target)
+    cached = _WRITE_TREES.get(key)
+    if cached is not None and fingerprint is not None:
+        return cached
+    tree = run().strip()
+    if fingerprint is not None:
+        _WRITE_TREES[key] = tree
+    return tree
 
 
 def index_listing(root):
@@ -4530,7 +4561,7 @@ def candidate_is_empty(root):
     """True when the index tree equals HEAD's: a commit would change no file."""
     try:
         return (
-            git("write-tree", cwd=root).strip()
+            write_tree_cached(root, lambda: git("write-tree", cwd=root))
             == git("rev-parse", "HEAD^{tree}", cwd=root).strip()
         )
     except RuntimeError:
@@ -15642,7 +15673,7 @@ def par_staged_basis():
                 "resolution and clearing owed reviews before each subsequent merge"
             )
         parents.append(_pgit("rev-parse", "--verify", other[0] + "^{commit}"))
-    return parents, _pgit("write-tree")
+    return parents, write_tree_cached(None, lambda: _pgit("write-tree"))
 
 
 def par_owed(sc, parents, tree):

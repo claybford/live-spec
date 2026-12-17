@@ -3470,6 +3470,152 @@ class DiscoveryMemo(unittest.TestCase):
         )
 
 
+class WriteTreeMemo(unittest.TestCase):
+    """A successful `git write-tree` result is reused per process while the
+    staged index is unchanged, through both candidate_is_empty() and
+    par_staged_basis(), keyed by the actual index and repository environment."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def git_calls(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def test_unchanged_index_reuses_cached_tree_and_issues_one_write_tree(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            with self.git_calls() as calls:
+                first = lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.par_staged_basis(), first)
+            self.assertEqual(self.count(calls, "write-tree"), 0)
+            lspec.forget_discovery()
+            with self.git_calls() as calls:
+                self.assertTrue(lspec.candidate_is_empty(d))
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            with self.git_calls() as calls:
+                self.assertTrue(lspec.candidate_is_empty(d))
+            self.assertEqual(self.count(calls, "write-tree"), 0)
+
+    def test_index_rewrite_invalidates_and_returns_new_tree(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            _, first = lspec.par_staged_basis()
+            edit(d, "motor.html", "120 kW", "105 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            with self.git_calls() as calls:
+                _, second = lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            self.assertNotEqual(second, first)
+
+    def test_alternate_git_index_file_and_linked_worktree_stay_independent(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        alternate = Path(d, ".git", "alternate-index")
+        alternate.write_bytes(Path(d, ".git", "index").read_bytes())
+        env = dict(os.environ, GIT_INDEX_FILE=str(alternate))
+        edit(d, "motor.html", "120 kW", "105 kW")
+        subprocess.run(["git", "add", "motor.html"], cwd=d, env=env, check=True)
+        subprocess.run(
+            ["git", "write-tree"], cwd=d, env=env, check=True, capture_output=True
+        )
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        edit(wt, "motor.html", "120 kW", "125 kW")
+        sh("git", "add", "motor.html", cwd=wt)
+        subprocess.run(["git", "write-tree"], cwd=wt, check=True, capture_output=True)
+        with contextlib.chdir(d):
+            with self.git_calls() as calls:
+                _, default_tree = lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            with self.git_calls() as calls:
+                _, default_again = lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 0)
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(alternate)}):
+                with self.git_calls() as calls:
+                    _, alternate_tree = lspec.par_staged_basis()
+                self.assertEqual(self.count(calls, "write-tree"), 1)
+                with self.git_calls() as calls:
+                    _, alternate_again = lspec.par_staged_basis()
+                self.assertEqual(self.count(calls, "write-tree"), 0)
+            with contextlib.chdir(wt):
+                with self.git_calls() as calls:
+                    _, worktree_tree = lspec.par_staged_basis()
+                self.assertEqual(self.count(calls, "write-tree"), 1)
+                with self.git_calls() as calls:
+                    _, worktree_again = lspec.par_staged_basis()
+                self.assertEqual(self.count(calls, "write-tree"), 0)
+        self.assertEqual(default_again, default_tree)
+        self.assertEqual(alternate_again, alternate_tree)
+        self.assertEqual(worktree_again, worktree_tree)
+        self.assertEqual(len({default_tree, alternate_tree, worktree_tree}), 3)
+
+    def test_failed_unmerged_index_error_is_not_cached_and_preserves_type(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "-b", "conflict", cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: conflict side")
+        sh("git", "checkout", "-q", branch, cwd=d)
+        edit(d, "motor.html", "120 kW", "125 kW")
+        commit(d, "docs: conflict main")
+        r = subprocess.run(
+            ["git", "merge", "--no-commit", "--no-ff", "conflict"],
+            cwd=d,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        with contextlib.chdir(d):
+            with self.git_calls() as calls:
+                for _ in range(2):
+                    with self.assertRaises(lspec.ParallelError):
+                        lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 2)
+            with self.git_calls() as calls:
+                self.assertFalse(lspec.candidate_is_empty(d))
+                self.assertFalse(lspec.candidate_is_empty(d))
+            self.assertEqual(self.count(calls, "write-tree"), 2)
+
+    def test_forget_discovery_clears_cached_write_tree(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            with self.git_calls() as calls:
+                first = lspec.par_staged_basis()
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.par_staged_basis(), first)
+            self.assertEqual(self.count(calls, "write-tree"), 0)
+            lspec.forget_discovery()
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.par_staged_basis(), first)
+            self.assertEqual(self.count(calls, "write-tree"), 1)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.par_staged_basis(), first)
+            self.assertEqual(self.count(calls, "write-tree"), 0)
+
+
 class L(unittest.TestCase):
     def test_show_file_delivers_whole_with_markers(self):
         d = repo()

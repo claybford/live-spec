@@ -114,6 +114,7 @@ import hmac
 import html
 import io
 import json
+import locale
 import marshal
 import os
 import posixpath
@@ -1016,6 +1017,47 @@ _FULL_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _IMMUTABLE_PEEL_RE = re.compile(
     r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\^\{commit\}|\^\{tree\})"
 )
+_MERGE_BASE_MEMO = {}  # (cwd, env, args) -> (rc, stdout, stderr): full OIDs only
+
+
+def _merge_base_args_cacheable(args):
+    """True only for a merge-base query whose operands are all immutable
+    full 40/64-hex object ids; mutable refs, short names and symbolic names
+    are never cached."""
+    if not args or args[0] != "merge-base":
+        return False
+    if len(args) == 4 and args[1] in ("--is-ancestor", "--all"):
+        operands = args[2:]
+    elif len(args) == 3 and not args[1].startswith("-"):
+        operands = args[1:]
+    else:
+        return False
+    return all(
+        isinstance(value, str) and _FULL_OID_RE.fullmatch(value) for value in operands
+    )
+
+
+def _merge_base_run(args, cwd=None):
+    """Run a cacheable merge-base query once per process for the same cwd,
+    repository environment and immutable operands. Only definitive answers are
+    cached: 0 or 1 for --is-ancestor, 0 for --all and plain merge-base; errors
+    are re-run and preserve their original result and stderr."""
+    if not _merge_base_args_cacheable(args):
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    key = (target, _repo_env_tag(), tuple(args))
+    cached = _MERGE_BASE_MEMO.get(key)
+    if cached is not None:
+        return subprocess.CompletedProcess(
+            ["git", *args], cached[0], cached[1], cached[2]
+        )
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    definitive = (
+        r.returncode in (0, 1) if args[1] == "--is-ancestor" else r.returncode == 0
+    )
+    if definitive:
+        _MERGE_BASE_MEMO[key] = (r.returncode, r.stdout, r.stderr)
+    return r
 
 
 def _batch_resolve_objects(names, cwd=None):
@@ -1409,6 +1451,7 @@ def forget_discovery():
         _SHORT_HEADS,
         _OBJECT_EXISTS,
         _OBJECT_RESOLUTIONS,
+        _MERGE_BASE_MEMO,
         _WRITE_TREES,
     ):
         memo.clear()
@@ -1644,7 +1687,7 @@ def _relabel_history_error(exc, commit, label):
 # transaction state (dl-state): authoritative about nothing, and deleting
 # it costs one recomputation.
 
-_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _FILES = {}  # (root, sha, repo path) -> Spec or None
 _BLOBS = {}  # (root, blob oid, repo path) -> Spec: one parse per blob
 _LOGS = {}  # (root, head) -> review_log
@@ -1680,6 +1723,8 @@ def forget_history():
         _HEADS,
         _HEAD_TREES,
         _TREES,
+        _TREE_OBJECTS,
+        _TREE_LISTINGS,
         _INDEX,
         _INDEX_RAW,
         _DIFFS,
@@ -1944,6 +1989,287 @@ _INDEX = {}  # root -> (index fingerprint, {repo path: oid}): one ls-files per i
 _INDEX_RAW = {}  # (root, index fingerprint) -> raw `ls-files -s -z` bytes
 _COMMIT_BODIES = {}  # (absolute cwd, sha) -> commit message body
 _WRITE_TREES = {}  # (target, env, index path, index fingerprint) -> tree id
+_TREE_OBJECTS = {}  # (cache base, env, tree oid) -> parsed raw tree entries
+_TREE_LISTINGS = {}  # (cache base, env, tree oid) -> (full listing, file listing)
+_TREE_MODE_RE = re.compile(rb"[0-7]{1,6}")
+_RAW_TREE_OID_RE = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _tree_cache_base(root=None):
+    target = root if root is not None else os.getcwd()
+    return os.path.realpath(os.path.abspath(target))
+
+
+def _git_text_decode(data):
+    encoding = (
+        locale.getencoding()
+        if hasattr(locale, "getencoding")
+        else locale.getpreferredencoding(False)
+    )
+    return data.decode(encoding)
+
+
+def _immutable_tree_spec(spec):
+    """A full 40/64-hex tree id or its commit/tree peel expression only."""
+    if not isinstance(spec, str):
+        return False
+    if spec.endswith("^{tree}"):
+        return bool(_FULL_OID_RE.fullmatch(spec[:-7]))
+    return bool(_FULL_OID_RE.fullmatch(spec))
+
+
+def _parse_raw_tree(raw, oid_len):
+    """Parse one raw Git tree object strictly; None for malformed bytes.
+    Returns entries as (ls-tree mode text, kind, name bytes, oid hex), with
+    modes normalized and kinds matching `git ls-tree` (blob/commit/tree)."""
+    if oid_len not in (20, 32):
+        return None
+    entries, pos, size = [], 0, len(raw)
+    while pos < size:
+        space = raw.find(b" ", pos)
+        if space <= pos:
+            return None
+        mode_raw = raw[pos:space]
+        if not _TREE_MODE_RE.fullmatch(mode_raw):
+            return None
+        mode_int = int(mode_raw, 8)
+        if mode_int > 0o177777:
+            return None
+        nul = raw.find(b"\0", space + 1)
+        if nul <= space + 1:
+            return None
+        name = raw[space + 1 : nul]
+        if b"/" in name:
+            return None
+        pos = nul + 1
+        end = pos + oid_len
+        if end > size:
+            return None
+        oid = raw[pos:end].hex()
+        pos = end
+        if (mode_int & 0o170000) == 0o040000:
+            kind = "tree"
+        elif mode_int == 0o160000:
+            kind = "commit"
+        else:
+            kind = "blob"
+        entries.append((f"{mode_int:06o}", kind, name, oid))
+    return entries
+
+
+def _tree_listing_pair(base, env, tree_oid, extra=None):
+    """(full -r -t listing, file -r listing) for TREE_OID from cached raw
+    tree objects, or None when a needed tree object or path decode is missing."""
+    full, files, active = {}, {}, set()
+
+    def walk(oid, prefix):
+        entries = (
+            extra[oid]
+            if extra is not None and oid in extra
+            else _TREE_OBJECTS.get((base, env, oid))
+        )
+        if entries is None:
+            raise KeyError(oid)
+        if oid in active:
+            raise ValueError("tree cycle")
+        active.add(oid)
+        try:
+            for mode, kind, name, child in entries:
+                path = name if not prefix else prefix + b"/" + name
+                if kind == "tree":
+                    full[_git_text_decode(path)] = ("tree", child)
+                    walk(child, path)
+                else:
+                    full[_git_text_decode(path)] = (kind, child)
+                    files[os.fsdecode(path)] = (mode, child)
+        finally:
+            active.remove(oid)
+
+    try:
+        walk(tree_oid, b"")
+    except (KeyError, UnicodeDecodeError, RecursionError, ValueError):
+        return None
+    return full, files
+
+
+def _tree_listing_from_raw(root, sha):
+    """Cached full listing for a full tree id or a commit whose immutable
+    peel was warmed, built from raw tree objects; None on miss."""
+    if not isinstance(sha, str) or not _FULL_OID_RE.fullmatch(sha):
+        return None
+    base, env = _tree_cache_base(root), _repo_env_tag()
+
+    def find(tree_oid):
+        key = (base, env, tree_oid)
+        pair = _TREE_LISTINGS.get(key)
+        if pair is not None:
+            return pair[0]
+        if (base, env, tree_oid) in _TREE_OBJECTS:
+            pair = _tree_listing_pair(base, env, tree_oid)
+            if pair is not None:
+                _TREE_LISTINGS[key] = pair
+                return pair[0]
+        return None
+
+    listing = find(sha)
+    if listing is not None:
+        return listing
+    target = os.path.abspath(root) if root else os.getcwd()
+    for lookup in dict.fromkeys((target, base)):
+        tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, sha + "^{tree}"))
+        if tree_oid:
+            listing = find(tree_oid)
+            if listing is not None:
+                return listing
+    return None
+
+
+def _prefetch_tree_listings(specs, cwd=None):
+    """Warm full and file listings for at least three uncached immutable tree
+    specs with one `rev-list --objects --filter=object:type=tree` walk and one
+    `cat-file --batch` pass. Responses are parsed strictly; any failure or
+    malformed response leaves caches unchanged so callers keep the exact
+    `ls-tree` fallback. Only full 40/64-hex tree ids and their ^{tree} peels are
+    accepted; mutable refs, short names and symbolic names are never batched.
+    """
+    order = list(dict.fromkeys(spec for spec in specs if spec))
+    if not order or any(not _immutable_tree_spec(spec) for spec in order):
+        return False
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    env = _repo_env_tag()
+    base = _tree_cache_base(target)
+    todo = []
+    for spec in order:
+        tree_oid = None
+        if _FULL_OID_RE.fullmatch(spec):
+            tree_oid = spec
+        elif _immutable_tree_spec(spec):
+            for lookup in dict.fromkeys((target, base)):
+                tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, spec))
+                if tree_oid:
+                    break
+        if tree_oid is not None:
+            key = (base, env, tree_oid)
+            if key in _TREE_LISTINGS:
+                continue
+            if key in _TREE_OBJECTS:
+                pair = _tree_listing_pair(base, env, tree_oid)
+                if pair is not None:
+                    _TREE_LISTINGS[key] = pair
+                    continue
+        todo.append(spec)
+    if not todo:
+        return True
+    if len(todo) < 3:
+        return False
+    try:
+        r = subprocess.run(
+            [
+                "git",
+                "rev-list",
+                "--objects",
+                "--no-walk",
+                "--filter=object:type=tree",
+                "-z",
+                *todo,
+            ],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    if r.returncode:
+        return False
+    tokens = r.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    rev_oids, root_oids = set(), set()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        i += 1
+        if not _RAW_TREE_OID_RE.fullmatch(token):
+            return False
+        oid = token.decode("ascii")
+        rev_oids.add(oid)
+        if i < len(tokens) and tokens[i].startswith(b"path="):
+            i += 1
+        else:
+            root_oids.add(oid)
+    if not rev_oids:
+        return False
+    inputs = list(todo)
+    for oid in sorted(rev_oids - root_oids):
+        if oid not in inputs and (base, env, oid) not in _TREE_OBJECTS:
+            inputs.append(oid)
+    try:
+        c = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=cwd,
+            input="".join(name + "\n" for name in inputs).encode("ascii"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    if c.returncode:
+        return False
+    out, pos, parsed, spec_roots = c.stdout, 0, {}, {}
+    for idx, name in enumerate(inputs):
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            return False
+        header = out[pos:nl].split(b" ")
+        pos = nl + 1
+        if len(header) != 3:
+            return False
+        oid_b, kind_b, size_b = header
+        if (
+            kind_b != b"tree"
+            or not _RAW_TREE_OID_RE.fullmatch(oid_b)
+            or not size_b.isdigit()
+        ):
+            return False
+        end = pos + int(size_b)
+        if end >= len(out) or out[end : end + 1] != b"\n":
+            return False
+        oid = oid_b.decode("ascii")
+        if idx < len(todo):
+            if _FULL_OID_RE.fullmatch(name) and oid != name:
+                return False
+            spec_roots[name] = oid
+        elif oid != name:
+            return False
+        entries = _parse_raw_tree(out[pos:end], len(oid) // 2)
+        if entries is None:
+            return False
+        if any(
+            len(child) != len(oid) for _, kind, _, child in entries if kind == "tree"
+        ):
+            return False
+        parsed[oid] = entries
+        pos = end + 1
+    if pos != len(out):
+        return False
+    listings, built = {}, {}
+    for root_oid in spec_roots.values():
+        if root_oid not in built:
+            built[root_oid] = _tree_listing_pair(base, env, root_oid, parsed)
+        pair = built[root_oid]
+        if pair is None:
+            return False
+        listings[root_oid] = pair
+    for oid, entries in parsed.items():
+        _TREE_OBJECTS[(base, env, oid)] = entries
+    for oid, pair in listings.items():
+        _TREE_LISTINGS[(base, env, oid)] = pair
+    for spec, root_oid in spec_roots.items():
+        if spec.endswith("^{tree}") and _FULL_OID_RE.fullmatch(spec[:-7]):
+            for lookup in dict.fromkeys((target, base)):
+                _OBJECT_RESOLUTIONS[(lookup, env, spec)] = root_oid
+                _OBJECT_EXISTS[(lookup, env, spec)] = True
+    return True
 
 
 def tree_listing(root, commit):
@@ -1953,6 +2279,12 @@ def tree_listing(root, commit):
     key = (root, sha)
     if sha and key in _TREES:
         return _TREES[key]
+    if sha:
+        cached = _tree_listing_from_raw(root, sha)
+        if cached is not None:
+            listing = dict(cached)
+            _TREES[key] = listing
+            return listing
     listing = {}
     for entry in git(
         "ls-tree", "-r", "-t", "-z", "--full-tree", commit, cwd=root
@@ -15707,7 +16039,10 @@ def _pdigest(value):
 
 
 def _pgit(*args, check=True, stdin=None):
-    r = subprocess.run(["git", *args], capture_output=True, text=True, input=stdin)
+    if stdin is None and _merge_base_args_cacheable(args):
+        r = _merge_base_run(args)
+    else:
+        r = subprocess.run(["git", *args], capture_output=True, text=True, input=stdin)
     if check and r.returncode:
         raise ParallelError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout.strip() if check else r
@@ -16007,7 +16342,10 @@ class MergeScanner:
         return events
 
     def ancestor(self, old, new):
-        return self.git("merge-base", "--is-ancestor", old, new, check=False) == 0
+        args = ("merge-base", "--is-ancestor", old, new)
+        if _merge_base_args_cacheable(args):
+            return _merge_base_run(args, cwd=self.repo).returncode == 0
+        return self.git(*args, check=False) == 0
 
     def scan(self, ref, *, parents=None, tree=None, resolved=None, use_batch=True):
         if parents is not None:
@@ -16057,15 +16395,16 @@ class MergeScanner:
         # Batch-check every two-parent merge's parent objects, assessment
         # commit trees and merge trees once for the whole scan, before the
         # per-merge disposition checks consult them.
-        parent_names = []
-        for line in rows:
-            _, *ps = line.split()
-            if len(ps) == 2:
-                parent_names.extend(p + "^{commit}" for p in ps)
         assessment_rows = {}
+        parent_names = []
         tree_exprs = []
+        needed_commits = set()
         for line in rows:
             sha, *ps = line.split()
+            if len(ps) == 2:
+                parent_names.extend(p + "^{commit}" for p in ps)
+                needed_commits.add(sha)
+                needed_commits.update(ps)
             matches = _PAR_ASSESSMENT_RE.findall(bodies[sha])
             if matches:
                 assessment_rows[sha] = matches
@@ -16074,12 +16413,26 @@ class MergeScanner:
                     for bound, _, _, _ in matches
                 ):
                     tree_exprs.append(sha + "^{tree}")
+                    needed_commits.add(sha)
+                    needed_commits.update(ps)
             if len(ps) > 1:
                 tree_exprs.append(sha + "^{tree}")
+        for commit in needed_commits:
+            if _FULL_OID_RE.fullmatch(commit):
+                tree_exprs.append(commit + "^{tree}")
         grouped = list(dict.fromkeys((*parent_names, *tree_exprs)))
         tree_oids = (
             _batch_resolve_objects(grouped, cwd=str(self.repo)) if grouped else {}
         )
+        if tree_oids:
+            warmed_trees = [
+                tree_oids.get(expr)
+                for expr in tree_exprs
+                if tree_oids.get(expr) is not None
+            ]
+            _prefetch_tree_listings(
+                list(dict.fromkeys(warmed_trees)), cwd=str(self.repo)
+            )
         _objects_exist(parent_names)
         events, reviews, rejected = [], [], []
         drops, answered = [], set()
@@ -16293,6 +16646,15 @@ def par_owed(sc, parents, tree):
     parents, at a merge; and inherited obligations whose evidence it changes
     against any parent. An unchanged inherited question can carry forward."""
     _prefetch_commit_trees(parents, cwd=str(sc.repo))
+    pre_trees = []
+    if isinstance(tree, str) and _FULL_OID_RE.fullmatch(tree):
+        pre_trees.append(tree)
+    parent_exprs = [p + "^{tree}" for p in parents if _FULL_OID_RE.fullmatch(p)]
+    if parent_exprs:
+        resolved_trees = _must_resolve_objects(parent_exprs, cwd=str(sc.repo))
+        if resolved_trees:
+            pre_trees.extend(oid for oid in resolved_trees if oid)
+    _prefetch_tree_listings(list(dict.fromkeys(pre_trees)), cwd=str(sc.repo))
     before = sc.parent_snapshots(parents)
     now = sc.candidate_snapshot(tree)
     novel = set()
@@ -16584,12 +16946,40 @@ def _par_block_changes(base, parent):
     ]
 
 
+def _par_tree_files_from_raw(cwd, tree):
+    if not isinstance(tree, str):
+        return None
+    base, env = _tree_cache_base(cwd), _repo_env_tag()
+    tree_oid = None
+    if _FULL_OID_RE.fullmatch(tree):
+        tree_oid = tree
+    elif tree.endswith("^{tree}") and _FULL_OID_RE.fullmatch(tree[:-7]):
+        target = os.path.abspath(cwd) if cwd else os.getcwd()
+        for lookup in dict.fromkeys((target, base)):
+            tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, tree))
+            if tree_oid:
+                break
+    if tree_oid is None:
+        return None
+    key = (base, env, tree_oid)
+    pair = _TREE_LISTINGS.get(key)
+    if pair is None and (base, env, tree_oid) in _TREE_OBJECTS:
+        pair = _tree_listing_pair(base, env, tree_oid)
+        if pair is not None:
+            _TREE_LISTINGS[key] = pair
+    return dict(pair[1]) if pair is not None else None
+
+
 def _par_tree_files(tree):
     cwd = os.getcwd()
     key = (cwd, tree)
     cached = _PAR_TREE_FILES.get(key)
     if cached is not None:
         return dict(cached)
+    raw = _par_tree_files_from_raw(cwd, tree)
+    if raw is not None:
+        _PAR_TREE_FILES[key] = raw
+        return dict(raw)
     r = subprocess.run(
         ["git", "ls-tree", "--full-tree", "-r", "-z", tree], capture_output=True
     )
@@ -16868,6 +17258,7 @@ def _invalidate_par_refs():
     """Drop cached ref reads after a fetch or ref-mutating command."""
     global _PAR_OBJECT_ENV
     _PAR_REFS_CACHE.clear()
+    _MERGE_BASE_MEMO.clear()
     _PAR_OBJECT_ENV = None
 
 
@@ -17010,6 +17401,8 @@ def par_dispositions(parents, tree):
     cached = cached_par_dispositions(key)
     if cached is not None:
         return cached
+    tree_specs = [bases[0] + "^{tree}", tree, *(p + "^{tree}" for p in parents)]
+    _prefetch_tree_listings(tree_specs, cwd=os.getcwd())
     T = {"base": _par_tree_files(bases[0] + "^{tree}"), "final": _par_tree_files(tree)}
     for i, p in enumerate(parents):
         T[i] = _par_tree_files(p + "^{tree}")

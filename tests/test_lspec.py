@@ -15764,12 +15764,15 @@ class ParallelDispositionCache(unittest.TestCase):
         self.assertEqual(blobs, [])
 
     def launches(self, fn):
-        """Run FN and record the argv prefix of every subprocess it launches."""
+        """Run FN and record argv plus stdin of every subprocess it launches."""
         calls, real = [], subprocess.run
 
         def run(cmd, *a, **kw):
             if isinstance(cmd, (list, tuple)) and cmd:
-                calls.append(tuple(str(part) for part in cmd))
+                inp = kw.get("input")
+                if isinstance(inp, str):
+                    inp = inp.encode()
+                calls.append((tuple(str(part) for part in cmd), inp))
             return real(cmd, *a, **kw)
 
         with mock.patch.object(lspec.subprocess, "run", side_effect=run):
@@ -15777,31 +15780,41 @@ class ParallelDispositionCache(unittest.TestCase):
 
     @staticmethod
     def blob_reads(calls):
-        batch = [c for c in calls if c[:3] == ("git", "cat-file", "--batch")]
-        single = [c for c in calls if c[:3] == ("git", "cat-file", "blob")]
-        trees = [c for c in calls if c[:3] == ("git", "ls-tree", "--full-tree")]
-        return batch, single, trees
+        blob_batch, tree_batch, single, trees = [], [], [], []
+        for cmd, inp in calls:
+            if cmd[:3] == ("git", "cat-file", "--batch"):
+                if b"^{tree}" in (inp or b""):
+                    tree_batch.append(cmd)
+                else:
+                    blob_batch.append(cmd)
+            elif cmd[:3] == ("git", "cat-file", "blob"):
+                single.append(cmd)
+            elif cmd[:3] == ("git", "ls-tree", "--full-tree"):
+                trees.append(cmd)
+        return blob_batch, tree_batch, single, trees
 
     def test_cold_blob_reads_are_one_batch_and_a_hit_reads_no_objects(self):
-        """One cold walk launches a single cat-file --batch and no individual
-        blob reads; the later cache hit launches neither blob nor tree reads."""
+        """One cold walk launches one raw-tree batch, one blob cat-file --batch
+        and no individual blob or per-tree ls-tree reads; the later cache hit
+        launches no object reads at all."""
         self.reset()
         tree = self.dropped_tree()
         with contextlib.chdir(self.d):
             cold, calls = self.launches(
                 lambda: lspec.par_dispositions(self.parents, tree)
             )
-        batch, single, trees = self.blob_reads(calls)
+        batch, tree_batch, single, trees = self.blob_reads(calls)
         self.assertEqual(len(batch), 1, calls)
+        self.assertEqual(len(tree_batch), 1, calls)
         self.assertEqual(single, [], calls)
-        self.assertEqual(len(trees), 4, trees)
+        self.assertEqual(trees, [], trees)
         self.assertEqual(len(cold), 1, cold)
         lspec.forget_history()
         with contextlib.chdir(self.d):
             again, calls = self.launches(
                 lambda: lspec.par_dispositions(self.parents, tree)
             )
-        self.assertEqual(self.blob_reads(calls), ([], [], []), calls)
+        self.assertEqual(self.blob_reads(calls), ([], [], [], []), calls)
         self.assertEqual(
             json.dumps(cold, sort_keys=True), json.dumps(again, sort_keys=True)
         )
@@ -15811,8 +15824,9 @@ class ParallelDispositionCache(unittest.TestCase):
                 individual, calls = self.launches(
                     lambda: lspec.par_dispositions(self.parents, tree)
                 )
-        no_batch, singles, _ = self.blob_reads(calls)
+        no_batch, tree_batch, singles, _ = self.blob_reads(calls)
         self.assertEqual(no_batch, [], calls)
+        self.assertEqual(len(tree_batch), 1, calls)
         self.assertGreater(len(singles), len(batch), calls)
         self.assertEqual(
             json.dumps(cold, sort_keys=True), json.dumps(individual, sort_keys=True)
@@ -15839,8 +15853,9 @@ class ParallelDispositionCache(unittest.TestCase):
             json.dumps(batched, sort_keys=True),
             json.dumps(individual, sort_keys=True),
         )
-        batch, single, _ = self.blob_reads(calls)
+        batch, tree_batch, single, _ = self.blob_reads(calls)
         self.assertEqual(len(batch), 1, calls)
+        self.assertEqual(len(tree_batch), 1, calls)
         self.assertEqual(single, [], calls)
 
     def test_malformed_batch_headers_raise_instead_of_answering(self):
@@ -19352,6 +19367,460 @@ class ProcessQueryReuse(unittest.TestCase):
             with self.assertRaises(lspec.ParallelError):
                 lspec.par_commit_bodies(["0" * 40], cwd=d)
         self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+
+
+class AncestryQueryMemo(unittest.TestCase):
+    """Repeated merge-base queries over immutable full object ids reuse one
+    process-local answer; mutable refs, short names, symbolic names and errors
+    are re-run with exact return/raise behavior."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "core.hooksPath=/dev/null",
+    )
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def call_spy(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(part) for part in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        return mock.patch.object(lspec.subprocess, "run", side_effect=spy), calls
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def make_repo(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh(*self.G, "config", "user.email", "t@t", cwd=d)
+        sh(*self.G, "config", "user.name", "t", cwd=d)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: main one")
+        main_one = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: main two")
+        main_two = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "side", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "100 kW")
+        commit(d, "docs: side")
+        side = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-", cwd=d)
+        return d, base, main_one, main_two, side
+
+    def test_scanner_ancestor_reuses_full_oids_and_preserves_true_false(self):
+        d, base, _, main_two, side = self.make_repo()
+        lspec.forget_history()
+        with contextlib.chdir(d):
+            sc = lspec.MergeScanner("main.html")
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(sc.ancestor(base, main_two))
+                self.assertFalse(sc.ancestor(main_two, base))
+                self.assertTrue(sc.ancestor(base, main_two))
+                self.assertFalse(sc.ancestor(main_two, base))
+                other = lspec.MergeScanner("main.html")
+                self.assertTrue(other.ancestor(base, main_two))
+                self.assertFalse(other.ancestor(main_two, base))
+                self.assertFalse(sc.ancestor(side, main_two))
+                self.assertFalse(sc.ancestor(side, main_two))
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 3)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(sc.ancestor(base, main_two))
+                self.assertFalse(sc.ancestor(main_two, base))
+                self.assertFalse(sc.ancestor(side, main_two))
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+            patch, calls = self.call_spy()
+            with patch:
+                sc.ancestor(base[:8], main_two)
+                sc.ancestor(base[:8], main_two)
+                sc.ancestor("HEAD", main_two)
+                sc.ancestor("HEAD", main_two)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 4)
+            patch, calls = self.call_spy()
+            with patch:
+                lspec.forget_history()
+                self.assertTrue(sc.ancestor(base, main_two))
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
+
+    def test_pgit_reuses_all_and_plain_full_oid_queries_only(self):
+        d, base, _, main_two, _ = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            patch, calls = self.call_spy()
+            with patch:
+                first = lspec._pgit("merge-base", "--all", base, main_two)
+                again = lspec._pgit("merge-base", "--all", base, main_two)
+                rc = lspec._pgit("merge-base", "--all", base, main_two, check=False)
+                self.assertEqual(first, again)
+                self.assertEqual(rc.returncode, 0)
+                self.assertEqual(rc.stdout, first + "\n")
+            self.assertEqual(self.count(calls, "merge-base", "--all"), 1)
+            patch, calls = self.call_spy()
+            with patch:
+                plain = lspec._pgit("merge-base", base, main_two)
+                self.assertEqual(lspec._pgit("merge-base", base, main_two), plain)
+            self.assertEqual(self.count(calls, "merge-base"), 1)
+            patch, calls = self.call_spy()
+            with patch:
+                for left in (base[:8], "HEAD"):
+                    lspec._pgit("merge-base", "--all", left, main_two, check=False)
+                    lspec._pgit("merge-base", "--all", left, main_two, check=False)
+            self.assertEqual(self.count(calls, "merge-base", "--all"), 4)
+
+    def test_errors_are_never_cached_and_preserve_check_behavior(self):
+        d, base, _, main_two, _ = self.make_repo()
+        calls = []
+        real = lspec.subprocess.run
+
+        def failed(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(part) for part in cmd[1:]])
+                if cmd[1:3] == ["merge-base", "--is-ancestor"] or cmd[1:3] == [
+                    "merge-base",
+                    "--all",
+                ]:
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+            return real(cmd, *a, **k)
+
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            with mock.patch.object(lspec.subprocess, "run", side_effect=failed):
+                sc = lspec.MergeScanner("main.html")
+                calls.clear()
+                self.assertFalse(sc.ancestor(base, main_two))
+                self.assertFalse(sc.ancestor(base, main_two))
+                rc1 = lspec._pgit(
+                    "merge-base", "--is-ancestor", base, main_two, check=False
+                )
+                rc2 = lspec._pgit(
+                    "merge-base", "--is-ancestor", base, main_two, check=False
+                )
+                self.assertEqual((rc1.returncode, rc2.returncode), (128, 128))
+                with self.assertRaises(lspec.ParallelError):
+                    lspec._pgit("merge-base", "--is-ancestor", base, main_two)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 5)
+            with mock.patch.object(lspec.subprocess, "run", side_effect=failed):
+                lspec._pgit("merge-base", "--all", base, main_two, check=False)
+                lspec._pgit("merge-base", "--all", base, main_two, check=False)
+            self.assertEqual(self.count(calls, "merge-base", "--all"), 2)
+
+
+class TreeListingBatch(unittest.TestCase):
+    """Raw tree objects batch through one rev-list walk and one cat-file
+    --batch pass, parse strictly, match ls-tree for every entry shape, reuse
+    immutable tree ids, and fall back to ls-tree on any failure."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def call_spy(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                inp = k.get("input")
+                if isinstance(inp, str):
+                    inp = inp.encode()
+                calls.append(([str(part) for part in cmd[1:]], inp))
+            return real(cmd, *a, **k)
+
+        return mock.patch.object(lspec.subprocess, "run", side_effect=spy), calls
+
+    def count(self, calls, *prefix):
+        return sum(1 for c, _ in calls if c[: len(prefix)] == list(prefix))
+
+    def make_repo(self, fmt="sha1"):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", "--object-format", fmt, cwd=d)
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+
+        def blob(data):
+            return (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=data,
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .decode()
+            )
+
+        def mktree(entries):
+            data = b"".join(
+                f"{mode} {kind} {oid}\t".encode() + name + b"\0"
+                for mode, kind, oid, name in entries
+            )
+            return (
+                subprocess.run(
+                    ["git", "mktree", "-z"],
+                    input=data,
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .decode()
+            )
+
+        def commit_tree(tree, message, parents=()):
+            argv = ["git", "commit-tree", tree, "-m", message]
+            for parent in parents:
+                argv += ["-p", parent]
+            return sh(*argv, cwd=d).strip()
+
+        b1, b2 = blob(b"hello\n"), blob(b"#!/bin/sh\n")
+        exe, link, empty = blob(b"exec\n"), blob(b"target/file"), blob(b"")
+        seed = commit_tree(mktree([]), "seed")
+        sub = mktree(
+            [
+                ("100644", "blob", b1, b"file with space.txt"),
+                ("100644", "blob", b2, b"tab\tname.txt"),
+                ("100644", "blob", b1, b"line\nname.txt"),
+                ("100644", "blob", b2, "unicod\u00e9-\u6587\u4ef6.txt".encode()),
+                ("100755", "blob", exe, b"run.sh"),
+                ("120000", "blob", link, b"link"),
+                ("160000", "commit", seed, b"submod"),
+            ]
+        )
+        root = mktree(
+            [
+                ("040000", "tree", sub, b"dir with space"),
+                ("100644", "blob", empty, b"empty.txt"),
+                ("100644", "blob", b1, b"-leading-dash.txt"),
+            ]
+        )
+        other = blob(b"later\n")
+        root2 = mktree(
+            [
+                ("040000", "tree", sub, b"dir with space"),
+                ("100644", "blob", other, b"later.txt"),
+            ]
+        )
+        first = commit_tree(root, "first")
+        second = commit_tree(root2, "second", [first])
+        branch = sh("git", "symbolic-ref", "--short", "HEAD", cwd=d).strip()
+        sh("git", "update-ref", f"refs/heads/{branch}", second, cwd=d)
+        return d, first, second, root, root2, sub
+
+    def expected(self, d, rev):
+        full = {}
+        out = subprocess.run(
+            ["git", "ls-tree", "-r", "-t", "-z", "--full-tree", rev],
+            cwd=d,
+            capture_output=True,
+            check=True,
+        ).stdout
+        for entry in out.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, name = entry.partition(b"\t")
+            mode, kind, oid = meta.decode().split()
+            full[name.decode()] = (kind, oid)
+        files = {}
+        out = subprocess.run(
+            ["git", "ls-tree", "--full-tree", "-r", "-z", rev],
+            cwd=d,
+            capture_output=True,
+            check=True,
+        ).stdout
+        for entry in out.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, name = entry.partition(b"\t")
+            mode, _, oid = meta.decode().split()
+            files[os.fsdecode(name)] = (mode, oid)
+        return full, files
+
+    def test_raw_tree_batch_matches_ls_tree_for_both_object_formats(self):
+        for fmt in ("sha1", "sha256"):
+            d, first, second, root, root2, sub = self.make_repo(fmt)
+            full1, files1 = self.expected(d, first)
+            full2, files2 = self.expected(d, second)
+            _, files_sub = self.expected(d, sub)
+            self.assertEqual(files1["dir with space/run.sh"][0], "100755")
+            self.assertEqual(files1["dir with space/link"][0], "120000")
+            self.assertEqual(files1["dir with space/submod"][0], "160000")
+            self.assertEqual(full1["dir with space/submod"][0], "commit")
+            self.assertEqual(full1["dir with space"][0], "tree")
+            self.assertEqual(full1["dir with space/link"][0], "blob")
+            self.assertIn("dir with space/line\nname.txt", full1)
+            self.assertIn("dir with space/tab\tname.txt", files1)
+            self.assertIn("dir with space/unicod\u00e9-\u6587\u4ef6.txt", files1)
+            self.assertIn("-leading-dash.txt", files1)
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                patch, calls = self.call_spy()
+                with patch:
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                        )
+                    )
+                self.assertEqual(self.count(calls, "rev-list", "--objects"), 1)
+                self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+                self.assertEqual(self.count(calls, "ls-tree"), 0)
+                patch, calls = self.call_spy()
+                with patch:
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    self.assertEqual(lspec.tree_listing(d, second), full2)
+                    self.assertEqual(lspec._par_tree_files(first + "^{tree}"), files1)
+                    self.assertEqual(lspec._par_tree_files(root2), files2)
+                    self.assertEqual(lspec._par_tree_files(sub), files_sub)
+                self.assertEqual(calls, [])
+                lspec.forget_history()
+                self.assertEqual(lspec.tree_listing(d, first), full1)
+                self.assertEqual(lspec._par_tree_files(second + "^{tree}"), files2)
+
+    def test_batch_process_count_repeats_and_forgets_cache(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertFalse(
+                    lspec._prefetch_tree_listings(
+                        [first + "^{tree}", second + "^{tree}"], cwd=d
+                    )
+                )
+            self.assertEqual(calls, [])
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(
+                    lspec._prefetch_tree_listings(
+                        [first + "^{tree}", root, root2], cwd=d
+                    )
+                )
+            self.assertEqual(self.count(calls, "rev-list", "--objects"), 1)
+            self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(
+                    lspec._prefetch_tree_listings(
+                        [first + "^{tree}", root, root2], cwd=d
+                    )
+                )
+            self.assertEqual(calls, [])
+            patch, calls = self.call_spy()
+            with patch:
+                lspec.forget_history()
+                self.assertTrue(
+                    lspec._prefetch_tree_listings(
+                        [first + "^{tree}", root, root2], cwd=d
+                    )
+                )
+            self.assertEqual(self.count(calls, "rev-list", "--objects"), 1)
+            self.assertEqual(self.count(calls, "cat-file", "--batch"), 1)
+
+    def test_only_full_immutable_ids_are_batched_or_reused(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertFalse(
+                    lspec._prefetch_tree_listings(
+                        ["HEAD^{tree}", branch + "^{tree}", first[:8] + "^{tree}"],
+                        cwd=d,
+                    )
+                )
+                self.assertFalse(
+                    lspec._prefetch_tree_listings(
+                        [first + "^{tree}", second + "^{tree}"], cwd=d
+                    )
+                )
+            self.assertEqual(calls, [])
+            lspec.forget_history()
+            self.assertTrue(
+                lspec._prefetch_tree_listings([first + "^{tree}", root, root2], cwd=d)
+            )
+            expected = self.expected(d, first)[0]
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, first), expected)
+            self.assertEqual(calls, [])
+
+    def test_failed_or_malformed_batch_falls_back_to_ls_tree(self):
+        d, first, _, root, root2, _ = self.make_repo()
+        expected = self.expected(d, first)[0]
+        for mode in (
+            "rev-list-failed",
+            "rev-list-malformed",
+            "cat-file-failed",
+            "cat-file-malformed",
+        ):
+            lspec.forget_history()
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(cmd, *a, **k):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    calls.append([str(part) for part in cmd[1:]])
+                    if cmd[1:3] == ["rev-list", "--objects"]:
+                        if mode == "rev-list-failed":
+                            return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+                        if mode == "rev-list-malformed":
+                            return subprocess.CompletedProcess(
+                                cmd, 0, b"garbage\0", b""
+                            )
+                    if cmd[1:3] == ["cat-file", "--batch"]:
+                        if mode == "cat-file-failed":
+                            return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+                        if mode == "cat-file-malformed":
+                            return subprocess.CompletedProcess(
+                                cmd, 0, b"not a response\n", b""
+                            )
+                return real(cmd, *a, **k)
+
+            with contextlib.chdir(d):
+                with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                    self.assertFalse(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", root, root2], cwd=d
+                        )
+                    )
+                self.assertEqual(lspec._TREE_OBJECTS, {})
+                self.assertEqual(lspec._TREE_LISTINGS, {})
+                with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                    self.assertEqual(lspec.tree_listing(d, first), expected)
+            self.assertEqual(
+                sum(1 for c in calls if c[:1] == ["ls-tree"]), 1, (mode, calls)
+            )
+        self.assertIsNone(lspec._parse_raw_tree(b"100644 name\0short", 20))
+        self.assertIsNone(lspec._parse_raw_tree(b"100644 name\0" + b"0" * 20, 32))
+
+    def test_sha256_ancestry_reuses_full_ids(self):
+        d, first, second, _, _, _ = self.make_repo("sha256")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            sc = lspec.MergeScanner("main.html")
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(sc.ancestor(first, second))
+                self.assertFalse(sc.ancestor(second, first))
+                self.assertTrue(sc.ancestor(first, second))
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 2)
 
 
 from types import SimpleNamespace as SimpleNamespaceMod

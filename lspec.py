@@ -824,6 +824,7 @@ _GIT_PATHS = {}  # (cwd, env, name) -> (returncode, stdout, stderr)
 _GIT_COMMON_DIRS = {}  # (cwd, env) -> absolute common dir
 _GITDIRS = {}  # (absolute target, env) -> absolute git dir
 _ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
+_REPO_FACTS = {}  # (absolute target, env) -> bundled repository facts
 _CONFIG_SNAP = None  # {cwd, env, gen, files, values}
 _CONFIG_GEN = 0
 _REMOTES = {}  # (cwd, env, config generation) -> [remote name]
@@ -864,11 +865,18 @@ def git_abs_path(name):
 def _par_common_dir():
     """The common git dir (shared by linked worktrees), memoized per cwd,
     environment and current config generation; resolved absolutely like the
-    call sites that join paths."""
+    call sites that join paths. The bundled repository facts supply it when
+    they cover this cwd and environment."""
     gen = _config_generation()
-    key = (os.getcwd(), _repo_env_tag(), gen)
+    cwd, env = os.getcwd(), _repo_env_tag()
+    key = (cwd, env, gen)
     cached = _GIT_COMMON_DIRS.get(key)
     if cached is not None:
+        return cached
+    facts = _repo_facts(cwd)
+    if facts is not None:
+        cached = facts["common"]
+        _GIT_COMMON_DIRS[key] = cached
         return cached
     r = subprocess.run(
         ["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True
@@ -883,16 +891,25 @@ def _par_common_dir():
 def _shallow_probe():
     """`git rev-parse --is-shallow-repository` as (returncode, stdout, stderr),
     reused while the shallow file is unchanged. The boundary file is what moves
-    when a fetch completes the history; a failed probe is never cached."""
+    when a fetch completes the history; a failed probe is never cached. A
+    bundled repository-facts reply seeds the probe at its shallow file's
+    fingerprint, so a later fetch or unshallow still re-probes."""
+    env = _repo_env_tag()
     try:
         # shallow is per-repository (in the common dir), not per-worktree.
         if os.environ.get("GIT_COMMON_DIR"):
-            path = os.path.join(_par_common_dir(), "shallow")
+            common = _par_common_dir()
         else:
-            path = os.path.join(session_common_dir(), "shallow")
+            common = session_common_dir()
+        facts = _REPO_FACTS.get((os.getcwd(), env))
+        path = (
+            facts["shallow_path"]
+            if facts is not None
+            else os.path.join(common, "shallow")
+        )
     except (AttributeError, OSError, RuntimeError, ParallelError) as exc:
         return 1, "", str(exc)
-    key = (path, _repo_env_tag(), _stat_fp(path))
+    key = (path, env, _stat_fp(path))
     cached = _SHALLOW_PROBES.get(key)
     if cached is not None:
         return cached
@@ -932,16 +949,60 @@ def _object_exists(name):
 
 
 def _git_geometry(target):
-    """One rev-parse query for TARGET's worktree top level and absolute git
-    dir. An ordinary checkout answers both in one process; a bare repository
-    has no top level, so the combined query fails and callers fall back to the
-    single answer they need."""
-    return git("rev-parse", "--show-toplevel", "--absolute-git-dir", cwd=target)
+    """One rev-parse query for TARGET's worktree top level, absolute git dir
+    and common dir, shallow state, object format and HEAD's commit when
+    available. An ordinary checkout answers every fact in one process; a bare
+    repository has no top level and an unborn HEAD fails --verify, so the
+    combined query fails and callers fall back to the single-purpose answers
+    they need."""
+    return git(
+        "rev-parse",
+        "--is-shallow-repository",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+        "--show-object-format",
+        "--verify",
+        "--quiet",
+        "HEAD^{commit}",
+        cwd=target,
+    )
+
+
+_FACTS_HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _geometry_facts(out):
+    """Parsed bundled facts, or None unless the query printed every expected
+    line with a usable value. Partial output is never accepted as success."""
+    lines = out.splitlines()
+    if len(lines) != 6:
+        return None
+    shallow, root, gitdir, common, objfmt, head = (line.strip() for line in lines)
+    if shallow not in ("true", "false"):
+        return None
+    if not all((root, gitdir, common, objfmt)):
+        return None
+    if not _FACTS_HEAD_RE.fullmatch(head):
+        return None
+    return {
+        "root": root,
+        "gitdir": gitdir,
+        "common": common,
+        "shallow_path": os.path.join(common, "shallow"),
+        "shallow": shallow,
+        "object_format": objfmt,
+        "head": head,
+    }
 
 
 def _geometry_pair(out):
     """(root, gitdir) from a successful combined query's output, or None when
-    it did not print the expected two lines."""
+    it did not print the expected shape."""
+    facts = _geometry_facts(out)
+    if facts is not None:
+        return facts["root"], facts["gitdir"]
     lines = out.splitlines()
     if len(lines) != 2:
         return None
@@ -949,32 +1010,81 @@ def _geometry_pair(out):
     return (root, gitdir) if root and gitdir else None
 
 
+def _remember_repo_facts(target, env, facts):
+    """Share one bundle across the target and worktree-root keys and seed the
+    existing memos it replaces. The shallow probe is keyed by the shallow
+    file's fingerprint, so a later fetch or unshallow still re-probes; the HEAD
+    fact carries its ref-file fingerprint and is only reused while it matches."""
+    keys = [(target, env)]
+    root = facts["root"]
+    if root:
+        root_key = (os.path.abspath(root), env)
+        if root_key != keys[0]:
+            keys.append(root_key)
+    for key in keys:
+        _REPO_FACTS[key] = facts
+        _GITDIRS[key] = facts["gitdir"]
+        if root:
+            _ROOTS[key] = root
+    shallow_path = facts["shallow_path"]
+    _SHALLOW_PROBES[(shallow_path, env, _stat_fp(shallow_path))] = (
+        0,
+        facts["shallow"] + "\n",
+        "",
+    )
+
+
+def _repo_facts(target):
+    """Bundled repository facts for TARGET, memoized per absolute target and
+    environment. Only a complete, successful bundle is cached; a failure or
+    partial output is never parsed as success and callers fall back to their
+    single-purpose queries. Facts are stored for the target and, when
+    different, its worktree root so root-or-cwd callers share one entry."""
+    target = os.path.abspath(target) if target else os.getcwd()
+    env = _repo_env_tag()
+    key = (target, env)
+    facts = _REPO_FACTS.get(key)
+    if facts is not None:
+        return facts
+    try:
+        out = _git_geometry(target)
+    except RuntimeError:
+        return None
+    facts = _geometry_facts(out)
+    if facts is None:
+        return None
+    if not os.path.isabs(facts["common"]):
+        facts["common"] = os.path.abspath(os.path.join(target, facts["common"]))
+        facts["shallow_path"] = os.path.join(facts["common"], "shallow")
+    if not os.path.isabs(facts["shallow_path"]):
+        facts["shallow_path"] = os.path.abspath(
+            os.path.join(target, facts["shallow_path"])
+        )
+    try:
+        facts["head_fp"] = _head_fingerprint(facts["gitdir"])
+    except (OSError, RuntimeError):
+        facts["head_fp"] = None
+    _remember_repo_facts(target, env, facts)
+    return facts
+
+
 def git_dir_for(path=None):
     """The absolute git dir for PATH (default: the current directory), memoized
     per absolute target and environment. Callers pass a repo root or a cwd, so
     the two conventions share one entry when they name the same directory. A
-    combined query also fills the root memo for that same target, since Git
-    resolved both answers from the one directory."""
+    successful bundled query also fills every repository-fact memo for that
+    target and its root, since Git resolved all answers from the one
+    directory."""
     target = os.path.abspath(path) if path else os.getcwd()
     env = _repo_env_tag()
     key = (target, env)
     gitdir = _GITDIRS.get(key)
     if gitdir is not None:
         return gitdir
-    try:
-        out = _git_geometry(target)
-    except OSError:
-        raise
-    except RuntimeError:
-        out = None  # bare repository (no work tree) or outside a repository
-    if out is not None:
-        pair = _geometry_pair(out)
-        if pair is not None:
-            root, gitdir = pair
-            _GITDIRS[key] = gitdir
-            _ROOTS[(target, env)] = root
-            return gitdir
-    # A bare repository fails the combined query (there is no work tree); its
+    facts = _repo_facts(target)
+    if facts is not None:
+        return facts["gitdir"]
+    # A bare repository fails the bundled query (there is no work tree); its
     # git dir still resolves. A non-repository fails here exactly as the
     # original single-command query did.
     gitdir = git("rev-parse", "--absolute-git-dir", cwd=target).strip()
@@ -1105,17 +1215,21 @@ def _config_generation():
 def forget_discovery():
     """Drop every repository-discovery memo (tests and commands that rewrite
     the checkout). Called by forget_history and by a copy that creates one."""
-    global _CONFIG_SNAP, _CONFIG_GEN
+    global _CONFIG_SNAP, _CONFIG_GEN, _PAR_OBJECT_ENV
     _CONFIG_SNAP = None
     _CONFIG_GEN += 1
+    _PAR_OBJECT_ENV = None
     for memo in (
         _ROOTS,
         _GIT_PATHS,
         _GIT_COMMON_DIRS,
         _GITDIRS,
+        _REPO_FACTS,
         _REMOTES,
         _BRANCHES,
         _SHALLOW_PROBES,
+        _SHALLOW,
+        _HEADS,
         _OBJECT_EXISTS,
         _WRITE_TREES,
     ):
@@ -1126,9 +1240,9 @@ def repo_root():
     """The checkout's top level for the current directory, or None. Memoized
     per effective cwd and repository environment for found roots only (a later
     `git init` is still seen): nearly every git-reading helper asks, and one
-    command asked eighty times. A successful combined query also fills the
-    git-dir memo for the same target; a bare repository or non-repository
-    still returns None as before."""
+    command asked eighty times. A successful bundled query also fills every
+    repository-fact memo for that target and its root; a bare repository or
+    non-repository still returns None as before."""
     cwd = os.getcwd()
     env = _repo_env_tag()
     key = (cwd, env)
@@ -1136,20 +1250,18 @@ def repo_root():
     if root is not None:
         return root
     try:
-        out = _git_geometry(cwd)
+        facts = _repo_facts(cwd)
+    except OSError:
+        return None
+    if facts is not None:
+        return facts["root"]
+    # A partial or failed bundle (unborn HEAD, bare, non-repository or an
+    # unexpected shape) falls back to the single-purpose query.
+    try:
+        root = git("rev-parse", "--show-toplevel").strip()
     except (RuntimeError, OSError):
         return None
-    pair = _geometry_pair(out)
-    if pair is None:  # unexpected shape: keep the single-query answer
-        try:
-            root = git("rev-parse", "--show-toplevel").strip()
-        except (RuntimeError, OSError):
-            return None
-        _ROOTS[key] = root
-        return root
-    root, gitdir = pair
     _ROOTS[key] = root
-    _GITDIRS[(cwd, env)] = gitdir
     return root
 
 
@@ -1561,11 +1673,13 @@ def _head_fingerprint(gitdir):
 
 
 def head_commit(root):
-    """HEAD's full sha, or None when unborn or unreadable. Resolved by git
-    once per process and reused while the files git writes on every ref
-    update (HEAD, its branch ref, packed-refs) are unchanged, so a memo
-    lookup costs a few stats rather than a subprocess."""
-    key = (root if root is not None else os.getcwd(), _repo_env_tag())
+    """HEAD's full sha, or None when unborn or unreadable. Reused from the
+    bundled repository facts while the files git writes on every ref update
+    (HEAD, its branch ref, packed-refs) are unchanged; otherwise resolved by
+    git once per process as before, so a memo lookup costs a few stats rather
+    than a subprocess."""
+    env = _repo_env_tag()
+    key = (root if root is not None else os.getcwd(), env)
     try:
         fp = _head_fingerprint(git_dir_for(root))
     except (OSError, RuntimeError):
@@ -1573,6 +1687,12 @@ def head_commit(root):
     cached = _HEADS.get(key)
     if cached and cached[0] == fp:
         return cached[1]
+    target = os.path.abspath(root) if root else os.getcwd()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is not None and facts.get("head_fp") == fp and facts.get("head"):
+        sha = facts["head"]
+        _HEADS[key] = (fp, sha)
+        return sha
     sha = commit_sha("HEAD", root, _resolve=True)
     _HEADS[key] = (fp, sha)
     return sha
@@ -1951,13 +2071,19 @@ _SHALLOW = {}  # root -> (shallow file path, fingerprint, boundaries)
 
 def shallow_boundaries(root):
     """The shallow-clone boundary commits (grafted roots), empty when complete.
-    Git keeps them in the `shallow` file; its path is asked once per process
-    and the set re-read only when that file's fingerprint changes."""
+    Git keeps them in the `shallow` file; its path comes from the bundled
+    repository facts when available and is otherwise asked once per process,
+    and the set is re-read only when that file's fingerprint changes."""
     cached = _SHALLOW.get(root)
     if cached is None:
-        shallow_path = git("rev-parse", "--git-path", "shallow", cwd=root).strip()
-        if not os.path.isabs(shallow_path):
-            shallow_path = os.path.join(root, shallow_path)
+        target = os.path.abspath(root) if root else os.getcwd()
+        facts = _repo_facts(target)
+        if facts is not None:
+            shallow_path = facts["shallow_path"]
+        else:
+            shallow_path = git("rev-parse", "--git-path", "shallow", cwd=root).strip()
+            if not os.path.isabs(shallow_path):
+                shallow_path = os.path.join(root, shallow_path)
         cached = (shallow_path, object(), set())
     shallow_path, fingerprint, boundaries = cached
     try:
@@ -6874,8 +7000,14 @@ SESSION_OWNERS = ("importer", "upstream")
 
 def session_common_dir():
     """The git common dir: shared by linked worktrees, unlike the per-worktree
-    absolute git dir. Worktrees name it in a `commondir` file; no extra git call."""
+    absolute git dir. Worktrees name it in a `commondir` file; a bundled
+    geometry result supplies it when GIT_COMMON_DIR does not override it. No
+    extra git call."""
     d = os.path.abspath(git_dir())
+    if not os.environ.get("GIT_COMMON_DIR"):
+        facts = _REPO_FACTS.get((os.getcwd(), _repo_env_tag()))
+        if facts is not None and facts.get("gitdir") == d:
+            return facts["common"]
     marker = os.path.join(d, "commondir")
     if os.path.isfile(marker):
         with open(marker, encoding="utf-8") as f:
@@ -16237,11 +16369,20 @@ _PAR_OBJECT_ENV = None
 def par_object_environment_tag():
     """The ambient Git object reads that tree ids alone do not name. Replace
     refs may change what an otherwise identical object id means; the object
-    format and GIT_NO_REPLACE_OBJECTS choose which reads apply. Once per
-    process; forget_history clears it."""
+    format and GIT_NO_REPLACE_OBJECTS choose which reads apply. The object
+    format comes from the bundled repository facts when available; refs/replace
+    stays its own call. Once per process; forget_history clears it."""
     global _PAR_OBJECT_ENV
     if _PAR_OBJECT_ENV is None:
-        fmt = _pgit("rev-parse", "--show-object-format", check=False)
+        try:
+            facts = _repo_facts(os.getcwd())
+        except OSError:
+            facts = None
+        if facts is not None:
+            fmt = facts["object_format"]
+        else:
+            r = _pgit("rev-parse", "--show-object-format", check=False)
+            fmt = r.stdout.strip() if not r.returncode else ""
         replace = _pgit(
             "for-each-ref",
             "--format=%(objectname) %(refname)",
@@ -16250,7 +16391,7 @@ def par_object_environment_tag():
         )
         _PAR_OBJECT_ENV = _pdigest(
             dict(
-                format=fmt.stdout.strip() if not fmt.returncode else "",
+                format=fmt,
                 replace=replace.stdout.strip() if not replace.returncode else "",
                 no_replace=os.environ.get("GIT_NO_REPLACE_OBJECTS", ""),
             )

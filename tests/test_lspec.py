@@ -3616,6 +3616,419 @@ class DiscoveryMemo(unittest.TestCase):
             1,
         )
 
+    def bundle_calls(self, calls):
+        return [
+            c
+            for c in calls
+            if c[:1] == ["rev-parse"]
+            and "--show-toplevel" in c
+            and "--absolute-git-dir" in c
+        ]
+
+    def assert_one_bundle(self, calls):
+        bundles = self.bundle_calls(calls)
+        self.assertEqual(len(bundles), 1, calls)
+        self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], bundles, calls)
+        bundle = bundles[0]
+        for flag in (
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--is-shallow-repository",
+            "--show-object-format",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
+        ):
+            self.assertIn(flag, bundle)
+        return bundle
+
+    def test_bundled_repository_facts_collapse_and_reuse_one_query(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        common = os.path.abspath(
+            os.path.join(d, sh("git", "rev-parse", "--git-common-dir", cwd=d).strip())
+        )
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.session_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.shallow_boundaries(d),
+                    lspec.par_object_environment_tag(),
+                    lspec.head_commit(d),
+                    lspec.commit_sha("HEAD", d),
+                )
+            )
+        self.assertEqual(got[:4], (root, gitdir, common, common))
+        self.assertEqual(got[4], "false")
+        self.assertEqual(got[5], set())
+        self.assertTrue(got[6])
+        self.assertEqual((got[7], got[8]), (head, head))
+        self.assert_one_bundle(calls)
+        with self.in_repo(d):
+            calls, _ = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.session_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.shallow_boundaries(d),
+                    lspec.par_object_environment_tag(),
+                    lspec.head_commit(d),
+                    lspec.commit_sha("HEAD", d),
+                )
+            )
+        self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
+
+    def test_bundled_facts_collapse_in_subdir_and_linked_worktree(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        common = os.path.abspath(
+            os.path.join(d, sh("git", "rev-parse", "--git-common-dir", cwd=d).strip())
+        )
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sub = Path(d, "sub")
+        sub.mkdir()
+        with self.in_repo(str(sub)):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.session_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.shallow_boundaries(root),
+                    lspec.par_object_environment_tag(),
+                    lspec.head_commit(root),
+                    lspec.commit_sha("HEAD", root),
+                )
+            )
+        self.assertEqual(got[:4], (root, gitdir, common, common))
+        self.assertEqual(got[4], "false")
+        self.assertEqual(got[5], set())
+        self.assertTrue(got[6])
+        self.assertEqual((got[7], got[8]), (head, head))
+        self.assert_one_bundle(calls)
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        wt_root = sh("git", "rev-parse", "--show-toplevel", cwd=wt).strip()
+        wt_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=wt).strip()
+        self.assertNotEqual(wt_git, gitdir)
+        with self.in_repo(wt):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.session_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.shallow_boundaries(wt_root),
+                    lspec.par_object_environment_tag(),
+                    lspec.head_commit(wt_root),
+                    lspec.commit_sha("HEAD", wt_root),
+                )
+            )
+        self.assertEqual(got[:4], (wt_root, wt_git, common, common))
+        self.assertEqual(got[4], "false")
+        self.assertEqual(got[5], set())
+        self.assertTrue(got[6])
+        self.assertEqual((got[7], got[8]), (head, head))
+        self.assert_one_bundle(calls)
+
+    def test_bundled_facts_handle_detached_and_unborn_head(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "--detach", cwd=d)
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        common = os.path.abspath(
+            os.path.join(d, sh("git", "rev-parse", "--git-common-dir", cwd=d).strip())
+        )
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.head_commit(d),
+                    lspec.commit_sha("HEAD", d),
+                )
+            )
+        self.assertEqual(got[:4], (d, gitdir, common, "false"))
+        self.assertEqual((got[4], got[5]), (head, head))
+        self.assert_one_bundle(calls)
+        u = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, u, ignore_errors=True)
+        sh("git", "init", "-q", cwd=u)
+        u_root = sh("git", "rev-parse", "--show-toplevel", cwd=u).strip()
+        u_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=u).strip()
+        with self.in_repo(u):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec._par_common_dir(),
+                    lspec.par_is_shallow(),
+                    lspec.head_commit(u),
+                    lspec.commit_sha("HEAD", u),
+                )
+            )
+        self.assertEqual(got[:4], (u_root, u_git, u_git, "false"))
+        self.assertIsNone(got[4])
+        self.assertIsNone(got[5])
+        self.assertEqual(lspec._REPO_FACTS, {})
+        Path(u, "x.txt").write_text("x")
+        sh("git", "add", "-A", cwd=u)
+        sh(
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "seed: first",
+            cwd=u,
+        )
+        full = sh("git", "rev-parse", "HEAD", cwd=u).strip()
+        with self.in_repo(u):
+            self.assertEqual(lspec.head_commit(u), full)
+            self.assertEqual(lspec.commit_sha("HEAD", u), full)
+
+    def test_bundled_facts_fall_back_for_bare_and_non_repository(self):
+        bare = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        sh("git", "init", "-q", "--bare", cwd=bare)
+        bare_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=bare).strip()
+        with self.in_repo(bare):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec.par_is_shallow(),
+                    lspec.head_commit(bare),
+                )
+            )
+        self.assertEqual(got[:2], (None, bare_git))
+        self.assertEqual(got[2], "false")
+        self.assertIsNone(got[3])
+        self.assertEqual(lspec._REPO_FACTS, {})
+        non = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, non, ignore_errors=True)
+        with self.in_repo(non):
+            lspec.forget_discovery()
+            self.assertIsNone(lspec.repo_root())
+            with self.assertRaises(RuntimeError) as raised:
+                lspec.git_dir_for()
+            self.assertIn("not a git repository", str(raised.exception))
+            with self.assertRaises(lspec.ParallelError):
+                lspec.par_is_shallow()
+        self.assertEqual(lspec._REPO_FACTS, {})
+        sh("git", "init", "-q", cwd=non)
+        new_root = sh("git", "rev-parse", "--show-toplevel", cwd=non).strip()
+        new_git = sh("git", "rev-parse", "--absolute-git-dir", cwd=non).strip()
+        with self.in_repo(non):
+            self.assertEqual(lspec.repo_root(), new_root)
+            self.assertEqual(lspec.git_dir_for(), new_git)
+
+    def test_bundled_shallow_fact_follows_the_shallow_file(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        shallow = os.path.join(gitdir, "shallow")
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec.repo_root(),
+                    lspec.git_dir_for(),
+                    lspec.par_is_shallow(),
+                    lspec.shallow_boundaries(d),
+                )
+            )
+        self.assertEqual(got[2:], ("false", set()))
+        self.assert_one_bundle(calls)
+        with open(shallow, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            with self.in_repo(d):
+                calls, got = self.git_calls(
+                    lambda: (lspec.par_is_shallow(), lspec.shallow_boundaries(d))
+                )
+            self.assertEqual(got, ("true", {head}))
+            self.assertEqual(
+                self.count(calls, "rev-parse", "--is-shallow-repository"), 1
+            )
+            self.assertEqual(self.count(calls, "rev-parse", "--git-path", "shallow"), 0)
+            with self.in_repo(d):
+                calls, got = self.git_calls(
+                    lambda: (lspec.par_is_shallow(), lspec.shallow_boundaries(d))
+                )
+            self.assertEqual(got, ("true", {head}))
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
+        finally:
+            os.unlink(shallow)
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (lspec.par_is_shallow(), lspec.shallow_boundaries(d))
+            )
+        self.assertEqual(got, ("false", set()))
+
+    def test_bundled_facts_keep_config_path_resolution_generation_scoped(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, (root, hooks) = self.git_calls(
+                lambda: (lspec.repo_root(), lspec._git_path_raw("hooks")[1].strip())
+            )
+        self.assertEqual(root, d)
+        bundles = self.bundle_calls(calls)
+        self.assertEqual(len(bundles), 1, calls)
+        self.assertEqual(
+            self.count(
+                calls,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks",
+            ),
+            1,
+        )
+        self.assertEqual(sum(1 for c in calls if c[:1] == ["rev-parse"]), 2, calls)
+        with self.in_repo(d):
+            calls, again = self.git_calls(
+                lambda: lspec._git_path_raw("hooks")[1].strip()
+            )
+        self.assertEqual(again, hooks)
+        self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
+        sh("git", "config", "core.hooksPath", "custom-hooks", cwd=d)
+        with self.in_repo(d):
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec._git_path_raw("hooks")[1].strip(),
+                    lspec.repo_root(),
+                    lspec._par_common_dir(),
+                )
+            )
+        self.assertEqual(got[0], os.path.abspath(os.path.join(d, "custom-hooks")))
+        self.assertEqual(got[1], root)
+        self.assertEqual(got[2], os.path.abspath(os.path.join(d, ".git")))
+        self.assertEqual(
+            self.count(
+                calls,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks",
+            ),
+            1,
+        )
+        self.assertEqual(self.bundle_calls(calls), [])
+        self.assertTrue(any(c[:1] == ["config"] for c in calls), calls)
+
+    def test_forget_discovery_clears_bundled_repository_facts(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        facts = lambda: (
+            lspec.repo_root(),
+            lspec.git_dir_for(),
+            lspec._par_common_dir(),
+            lspec.session_common_dir(),
+            lspec.par_is_shallow(),
+            lspec.shallow_boundaries(d),
+            lspec.par_object_environment_tag(),
+            lspec.head_commit(d),
+        )
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, _ = self.git_calls(facts)
+            self.assert_one_bundle(calls)
+            calls, _ = self.git_calls(facts)
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
+            lspec.forget_discovery()
+            calls, _ = self.git_calls(facts)
+        self.assert_one_bundle(calls)
+
+    def test_bundled_facts_preserve_repository_environment_cases(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        common = os.path.abspath(
+            os.path.join(d, sh("git", "rev-parse", "--git-common-dir", cwd=d).strip())
+        )
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        alt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, alt, ignore_errors=True)
+        os.rmdir(alt)
+        shutil.copytree(gitdir, alt)
+        non = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, non, ignore_errors=True)
+        env = {
+            "GIT_DIR": gitdir,
+            "GIT_WORK_TREE": d,
+            "GIT_COMMON_DIR": alt,
+            "GIT_INDEX_FILE": os.path.join(gitdir, "index"),
+        }
+        with mock.patch.dict(os.environ, env):
+            with self.in_repo(non):
+                lspec.forget_discovery()
+                calls, got = self.git_calls(
+                    lambda: (
+                        lspec.repo_root(),
+                        lspec.git_dir_for(),
+                        lspec._par_common_dir(),
+                        lspec.session_common_dir(),
+                        lspec.par_is_shallow(),
+                        lspec.shallow_boundaries(root),
+                        lspec.head_commit(root),
+                        lspec.commit_sha("HEAD", root),
+                    )
+                )
+        self.assertEqual(got[:5], (root, gitdir, alt, gitdir, "false"))
+        self.assertEqual(got[5], set())
+        self.assertEqual((got[6], got[7]), (head, head))
+        self.assert_one_bundle(calls)
+        with mock.patch.dict(
+            os.environ, {"GIT_INDEX_FILE": os.path.join(gitdir, "index")}
+        ):
+            with self.in_repo(d):
+                lspec.forget_discovery()
+                calls, got = self.git_calls(
+                    lambda: (
+                        lspec.repo_root(),
+                        lspec.git_dir_for(),
+                        lspec._par_common_dir(),
+                        lspec.session_common_dir(),
+                        lspec.par_is_shallow(),
+                        lspec.head_commit(d),
+                    )
+                )
+        self.assertEqual(got, (root, gitdir, common, common, "false", head))
+        self.assert_one_bundle(calls)
+
 
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per

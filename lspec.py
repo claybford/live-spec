@@ -2959,6 +2959,18 @@ def merge_part(section, key, limit, build):
     return data
 
 
+def cached_merge_part(section, key):
+    """The verified payload merge_part would reuse for KEY, else None."""
+    entries = merge_store().get(section)
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get(key)
+    if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+        if entry.get("digest") == _pdigest([key, entry["data"]]):
+            return entry["data"]
+    return None
+
+
 def cached_merge_scan(key):
     return merge_store()["scans"].get(key)
 
@@ -16138,6 +16150,14 @@ class MergeScanner:
     def address(self, path, eid):
         return Path(path).relative_to(self.repo).as_posix() + "#" + eid
 
+    def snapshot_cached(self, tree):
+        """True when TREE's snapshot is already in memory or merge.json, so a
+        tree prefetch for par_owed would prime reads no snapshot makes."""
+        if tree in self.cache:
+            return True
+        key = merge_key(os.path.relpath(self.main, self.repo), tree, ())
+        return cached_merge_part("snapshots", key) is not None
+
     def candidate_snapshot(self, tree):
         """Persist only candidate and parent trees, never the whole walk.
         The index has tuple keys, so rebuild it from the ordered edges."""
@@ -16654,7 +16674,10 @@ def par_owed(sc, parents, tree):
         resolved_trees = _must_resolve_objects(parent_exprs, cwd=str(sc.repo))
         if resolved_trees:
             pre_trees.extend(oid for oid in resolved_trees if oid)
-    _prefetch_tree_listings(list(dict.fromkeys(pre_trees)), cwd=str(sc.repo))
+    pending_trees = [
+        oid for oid in dict.fromkeys(pre_trees) if not sc.snapshot_cached(oid)
+    ]
+    _prefetch_tree_listings(pending_trees, cwd=str(sc.repo))
     before = sc.parent_snapshots(parents)
     now = sc.candidate_snapshot(tree)
     novel = set()

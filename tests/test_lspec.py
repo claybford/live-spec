@@ -15362,6 +15362,72 @@ class ParallelDispositionCache(unittest.TestCase):
                 self.assertEqual(build.call_args.kwargs["basis"], changed)
             self.assertNotEqual(result, expected)
 
+    def test_par_owed_prefetches_only_uncached_snapshot_trees(self):
+        self.reset()
+        left_tree = sh("git", "rev-parse", self.left + "^{tree}", cwd=self.d).strip()
+        right_tree = sh("git", "rev-parse", self.right + "^{tree}", cwd=self.d).strip()
+        base_tree = sh("git", "rev-parse", self.base + "^{tree}", cwd=self.d).strip()
+
+        def spy_calls():
+            calls, real = [], subprocess.run
+
+            def spy(cmd, *a, **kw):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    inp = kw.get("input")
+                    if isinstance(inp, str):
+                        inp = inp.encode()
+                    calls.append(([str(part) for part in cmd], inp))
+                return real(cmd, *a, **kw)
+
+            return mock.patch.object(lspec.subprocess, "run", side_effect=spy), calls
+
+        def prefetch_processes(calls, tree_ids):
+            rev = sum(1 for c, _ in calls if c[:3] == ["git", "rev-list", "--objects"])
+            wanted = {oid.encode() for oid in tree_ids}
+            batch = sum(
+                1
+                for c, inp in calls
+                if c[:3] == ["git", "cat-file", "--batch"]
+                and inp
+                and any(oid in inp for oid in wanted)
+            )
+            return rev, batch
+
+        with contextlib.chdir(self.d):
+            patch, calls = spy_calls()
+            with patch:
+                cold_sc = lspec.MergeScanner("main.html")
+                cold = lspec.par_owed(cold_sc, [self.left, self.right], self.tree)
+            self.assertEqual(
+                prefetch_processes(calls, [self.tree, left_tree, right_tree]),
+                (1, 1),
+                calls,
+            )
+            for oid in (self.tree, left_tree, right_tree):
+                self.assertTrue(cold_sc.snapshot_cached(oid))
+            lspec.forget_history()
+            patch, calls = spy_calls()
+            with patch:
+                warm_sc = lspec.MergeScanner("main.html")
+                warm = lspec.par_owed(warm_sc, [self.left, self.right], self.tree)
+            self.assertEqual(
+                prefetch_processes(calls, [self.tree, left_tree, right_tree]),
+                (0, 0),
+                calls,
+            )
+            self.assertEqual(warm, cold)
+            lspec.forget_history()
+            patch, calls = spy_calls()
+            with patch:
+                partial_sc = lspec.MergeScanner("main.html")
+                lspec.par_owed(partial_sc, [self.left, self.right], base_tree)
+            self.assertEqual(
+                prefetch_processes(calls, [base_tree, left_tree, right_tree]),
+                (0, 0),
+                calls,
+            )
+            self.assertTrue(partial_sc.snapshot_cached(base_tree))
+
     def test_snapshot_corruption_is_a_miss_and_callers_get_private_copies(self):
         self.reset()
         with contextlib.chdir(self.d):
@@ -15376,6 +15442,7 @@ class ParallelDispositionCache(unittest.TestCase):
             memo = json.loads(self.cache_path().read_text())
             next(iter(memo["snapshots"].values()))["data"]["edges"].clear()
             self.cache_path().write_text(json.dumps(memo))
+            self.assertFalse(lspec.MergeScanner("main.html").snapshot_cached(self.tree))
             self.assertEqual(load(), expected)
 
     def test_restage_shares_parent_walk_but_recomputes_evidence(self):

@@ -1139,12 +1139,22 @@ DEFAULT_ANSWERS = {
 }
 
 
-def given(words):
+def given(words, kind=None):
     """['decision', 'dl-x'] or ['correction', 'some', 'reason'] -> validate's GIVEN."""
     answer, rest = words[0], list(words[1:])
-    needs_ref, _ = next(
-        v for k in lspec.ANSWERS.values() for a, v in k.items() if a == answer
-    )
+    if kind is not None:
+        needs_ref, _ = lspec.ANSWERS[kind][answer]
+    elif answer == "deferred":
+        # deferred takes a ROW ref on derived items, only a reason on neighbor items
+        needs_ref = bool(rest) and (
+            rest[0].startswith(("dl-", "watch-", "open-"))
+            or ".html" in rest[0]
+            or "#" in rest[0]
+        )
+    else:
+        needs_ref, _ = next(
+            v for k in lspec.ANSWERS.values() for a, v in k.items() if a == answer
+        )
     out = {"answer": answer}
     if rest and (
         needs_ref
@@ -1156,8 +1166,8 @@ def given(words):
     return out
 
 
-def tick_argv(words):
-    g = given(words)
+def tick_argv(words, kind=None):
+    g = given(words, kind)
     argv = ["--answer", g["answer"]]
     if "ref" in g:
         argv += ["--ref", g["ref"]]
@@ -1191,10 +1201,14 @@ def answer_all(d, answers=None, limit=400):
     raise AssertionError("checklist did not converge")
 
 
-def reply_argv(d, shown, reply):
+def reply_argv(d, shown, reply, kind=None):
     """tick_argv for REPLY, plus the --ref a read probe in SHOWN (the --next
     output) asks for, when the reply carries none."""
-    argv = tick_argv(reply)
+    if kind is None:
+        m = re.search(r"ITEM \d+ of \d+ \[([\w-]+)\]", shown)
+        if m:
+            kind = m.group(1)
+    argv = tick_argv(reply, kind)
     if "PASSAGE" in argv:
         passage = re.search(r"\[described\] how is (\S+) disposed?", shown)
         assert passage, shown
@@ -4572,6 +4586,258 @@ class HoldsReview(unittest.TestCase):
             os.chdir(cwd)
         self.assertEqual(settle(d, "docs: derate")[0], 0)
         receipt = lspec.json.loads(state_file(d, "receipt.json").read_text())
+        self.assertIn("Reconciled: reviewed main.html#claim", receipt["trailers"])
+
+
+# ------------------------------------------- deferred cross-scope neighbors
+# parallel.html#dl-par-defer: a claim-bearing dependent outside a session's
+# live scope answers deferred --reason, records no review, and stays owed.
+
+
+class NeighborDeferred(unittest.TestCase):
+    SESSION = "defer-worker"
+
+    def fixture(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            ensure_request(d)
+        return d
+
+    def announce(self, d, *scopes, session=None):
+        argv = [
+            "announce",
+            "--intent",
+            "derate the motor",
+            "--done",
+            "the motor is derated",
+        ]
+        for scope in scopes:
+            argv += ["--scope", scope]
+        with mock.patch.dict(os.environ, LSPEC_SESSION=session or self.SESSION):
+            rc, out = cli(d, *argv)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def edit_motor(self, d):
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "-A", cwd=d)
+
+    def items(self, d, subject="docs: derate"):
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            with contextlib.chdir(d):
+                col = lspec.Collection("main.html", basis="staged")
+                ctx, items, _ = lspec.evaluate(col, subject)
+        return ctx, items
+
+    def neighbor(self, d):
+        ctx, items = self.items(d)
+        return ctx, next(i for i in items if i["key"] == "neighbor:main.html#claim")
+
+    def validate(self, d, it, given, ctx, others=()):
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            with contextlib.chdir(d):
+                return lspec.validate(it, given, ctx, set(others))
+
+    def defer(self, d):
+        return settle(
+            d,
+            "docs: derate",
+            answers={"neighbor": ["deferred", "dependent", "outside", "my", "scope"]},
+        )
+
+    def test_only_claim_bearing_neighbors_offer_deferred(self):
+        d = self.fixture()
+        edit(
+            d,
+            "main.html",
+            "<table>",
+            '<p id="far">See <a href="#claim">the claim</a>.</p><table>',
+        )
+        commit(d, "docs: far link")
+        edit(d, "main.html", "This design needs", "This design still needs")
+        sh("git", "add", "-A", cwd=d)
+        ctx, items = self.items(d, "docs: reword")
+        far = next(i for i in items if i["key"] == "neighbor:main.html#far")
+        self.assertNotIn("claim", far)
+        self.assertNotIn("--answer deferred", lspec.legal_forms("neighbor", item=far))
+        with self.assertRaisesRegex(ValueError, "not a legal answer"):
+            self.validate(
+                d,
+                far,
+                {"answer": "deferred", "reason": "dependent outside my scope"},
+                ctx,
+            )
+
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        self.assertEqual(nb.get("claim"), "main.html#claim")
+        forms = " ".join(lspec.legal_forms("neighbor", item=nb))
+        self.assertIn("--answer holds", forms)
+        self.assertIn("--answer deferred --reason", forms)
+
+    def test_deferred_requires_a_distinct_reason_of_three_words(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        for answer, others, msg in (
+            ({"answer": "deferred"}, set(), "needs --reason"),
+            (
+                {"answer": "deferred", "reason": "too short"},
+                set(),
+                "at least three words",
+            ),
+            (
+                {
+                    "answer": "deferred",
+                    "reason": "outside my scope",
+                },
+                {"outside my scope"},
+                "already recorded",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, msg):
+                self.validate(d, nb, answer, ctx, others)
+
+    def test_scope_excluding_dependent_accepts_deferred_not_reviewed(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            rc, out = self.defer(d)
+        self.assertEqual(rc, 0, out)
+        receipt = json.loads(state_file(d, "receipt.json").read_text())
+        self.assertIn(
+            "Reconciled: neighbor main.html#claim deferred — dependent outside my scope",
+            receipt["trailers"],
+        )
+        self.assertFalse(
+            [t for t in receipt["trailers"] if "Reconciled: reviewed" in t],
+            receipt["trailers"],
+        )
+        commit_reconciled(d)
+        body = sh("git", "log", "-1", "--format=%B", cwd=d)
+        self.assertIn(
+            "Reconciled: neighbor main.html#claim deferred — dependent outside my scope",
+            body,
+        )
+        self.assertNotIn("Reconciled: reviewed main.html#claim", body)
+
+    def test_dependent_inside_own_scope_refuses_deferred(self):
+        d = self.fixture()
+        self.announce(d, "motor.html", "main.html")
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        with self.assertRaisesRegex(ValueError, "inside this session's own"):
+            self.validate(
+                d,
+                nb,
+                {"answer": "deferred", "reason": "dependent outside my scope"},
+                ctx,
+            )
+
+    def test_no_live_scope_refuses_deferred(self):
+        d = self.fixture()
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        with self.assertRaisesRegex(ValueError, "no live announced work scope"):
+            self.validate(
+                d,
+                nb,
+                {"answer": "deferred", "reason": "dependent outside my scope"},
+                ctx,
+            )
+
+    def test_unreadable_board_refuses_deferred(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        board = state_file(d, "board.html")
+        board.write_text("not a board")
+        with self.assertRaisesRegex(ValueError, "unreadable or unknown"):
+            self.validate(
+                d,
+                nb,
+                {"answer": "deferred", "reason": "dependent outside my scope"},
+                ctx,
+            )
+
+    def test_unknown_claim_state_refuses_deferred(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        ctx, nb = self.neighbor(d)
+        sh("git", "remote", "add", "origin", d + "/gone.git", cwd=d)
+        with self.assertRaisesRegex(ValueError, "unreadable or unknown"):
+            self.validate(
+                d,
+                nb,
+                {"answer": "deferred", "reason": "dependent outside my scope"},
+                ctx,
+            )
+
+    def test_deferred_leaves_review_owed_visible_then_clears(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            rc, out = self.defer(d)
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(d)
+        with contextlib.chdir(d):
+            col = lspec.Collection("main.html", basis="HEAD")
+            owed = lspec.owed_reviews(col)
+            self.assertTrue(
+                any(
+                    r["kind"] == "content"
+                    and lspec.repo_rel(r["dependent"][0]) + "#" + r["dependent"][1]
+                    == "main.html#claim"
+                    for r in owed
+                ),
+                owed,
+            )
+            repairs = lspec.par_review_repairs(col)
+            self.assertTrue(
+                any("main.html#claim" in q["key"] for q in repairs),
+                repairs,
+            )
+        out = cli(d, "start")[1]
+        self.assertIn("REVIEW OWED", out)
+        self.assertIn("main.html#claim", out)
+        out = cli(d, "impact", "HEAD")[1]
+        self.assertIn("OWED", out)
+        self.assertIn("main.html#claim", out)
+        rc, out = cli(d, "fan-in", "HEAD~1", "HEAD")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("main.html#claim  depends-on  motor.html#power", out)
+        self.assertIn("target changed in: HEAD", out)
+
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            rc, out = do_review(d, "main.html#claim")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REVIEW OWED: none", cli(d, "start")[1])
+        self.assertIn("OWED: none", cli(d, "impact", "HEAD")[1])
+        with contextlib.chdir(d):
+            self.assertEqual(
+                lspec.owed_reviews(lspec.Collection("main.html", basis="HEAD")), []
+            )
+            self.assertEqual(
+                lspec.par_review_repairs(lspec.Collection("main.html", basis="HEAD")),
+                [],
+            )
+
+    def test_holds_still_records_review(self):
+        d = self.fixture()
+        self.announce(d, "motor.html")
+        self.edit_motor(d)
+        with mock.patch.dict(os.environ, LSPEC_SESSION=self.SESSION):
+            rc, out = settle(d, "docs: derate")
+        self.assertEqual(rc, 0, out)
+        receipt = json.loads(state_file(d, "receipt.json").read_text())
         self.assertIn("Reconciled: reviewed main.html#claim", receipt["trailers"])
 
 

@@ -48,7 +48,9 @@ Implementation details beyond the seed's operating rules:
   separate words, inline tags join them. A review event is a `review:`
   subject naming the claim or a `Reconciled: reviewed PATH#ID` trailer, which
   the gate writes when a dependent's neighbor item is answered `holds` at the
-  commit changing its target.
+  commit changing its target. A cross-scope dependent outside the session's
+  live announced scope or claimed repair answers `deferred --reason`, recorded
+  as `Reconciled: neighbor PATH#ID deferred — REASON` and never as a review.
 
 * The lineage floor is the newest commit whose subject types seed: and
   touches the dependent file. Edges present at that floor start there.
@@ -4153,7 +4155,7 @@ TRAILER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*: \S")
 # Legal answers per item kind: answer -> (needs --ref, needs --reason).
 ANSWERS = {
     "read": {"read-whole": (False, False)},
-    "neighbor": {"holds": (False, False)},
+    "neighbor": {"holds": (False, False), "deferred": (False, True)},
     "sealed": {"decision": (True, False), "correction": (False, True)},
     "confirm": {"confirmed": (False, True)},
     "reseed": {"reseed": (False, True)},
@@ -6589,7 +6591,11 @@ def neighbor_items(ctx):
             it["question"] += (
                 f" It depends on {', '.join(targets)}: holds records this "
                 f"commit as its review (Reconciled: reviewed {it['claim']}); "
-                "a fix to the claim itself takes a review: commit."
+                "a fix to the claim itself takes a review: commit. If this "
+                "dependent lies outside your live announced scope or claimed "
+                "repair and you must not edit it, answer deferred --reason "
+                "(Reconciled: neighbor deferred, not a review) and name it in "
+                "your handoff; integration remains responsible."
             )
         out.append(it)
     return out
@@ -7826,10 +7832,17 @@ def index_sha256():
 # ---- answers
 
 
-def legal_forms(kind, probe=False):
-    """Printable legal answers for an item kind; a probed read takes --ref."""
+def legal_forms(kind, probe=False, item=None):
+    """Printable legal answers for an item kind; a probed read takes --ref.
+    A plain-link neighbor carries no review obligation, so it cannot defer."""
     forms = []
     for answer, (needs_ref, needs_reason) in ANSWERS[kind].items():
+        if (
+            kind == "neighbor"
+            and answer == "deferred"
+            and not (item or {}).get("claim")
+        ):
+            continue
         if kind == "read":
             needs_ref = probe
         form = "--answer " + answer
@@ -7877,14 +7890,17 @@ def answer_shape(it, given, other_reasons):
     answer = (given.get("answer") or "").strip()
     ref = (given.get("ref") or "").strip()
     text = " ".join((given.get("reason") or "").split())
-    forms = " | ".join(legal_forms(kind))
+    forms = " | ".join(legal_forms(kind, item=it))
+    allowed = dict(ANSWERS[kind])
+    if kind == "neighbor" and not it.get("claim"):
+        allowed.pop("deferred", None)
     if not answer:
         raise ValueError("no answer given; legal answers: " + forms)
-    if answer not in ANSWERS[kind]:
+    if answer not in allowed:
         raise ValueError(
             f"{answer!r} is not a legal answer here; legal answers: " + forms
         )
-    needs_ref, needs_reason = ANSWERS[kind][answer]
+    needs_ref, needs_reason = allowed[answer]
     if kind == "read":
         needs_ref = bool(it.get("probe"))
     if needs_ref and not ref:
@@ -8080,6 +8096,14 @@ def validate_core(it, given, ctx, other_reasons):
     answer, ref, text = answer_shape(it, given, other_reasons)
     name = it["key"].split(":", 1)[1]
     if kind == "neighbor" and it.get("claim"):
+        if answer == "deferred":
+            problem = par_neighbor_defer_problem(it, ctx)
+            if problem:
+                raise ValueError(problem)
+            return (
+                [answer, text],
+                f"Reconciled: neighbor {it['claim']} deferred \u2014 {text}",
+            )
         return [answer], f"Reconciled: reviewed {it['claim']}"
     if kind == "read":
         if it.get("probe") and ref != it["expect"]:
@@ -8229,7 +8253,12 @@ def apply_reviews(ctx, items):
     """An answered dependent also discharges its review. Always annotate the
     original notes so a tick cannot append the same annotation twice."""
     reviewed = {
-        it["claim"] for it in items if it.get("claim") and it["status"] == "answered"
+        it["claim"]
+        for it in items
+        if it.get("claim")
+        and it["status"] == "answered"
+        and it.get("answer")
+        and it["answer"][0] == "holds"
     }
     ctx.notes = [
         (
@@ -8271,6 +8300,7 @@ def evaluate(col, subject=None, today=None, ctx=None):
     ctx.repair_leases = {}
     ctx.claim_view = None
     ctx.probes = state.get("probes") or {}
+    ctx.ticks = state.get("ticks", {})
     today = today or datetime.now().date()
     items = mechanical_items(ctx, today) + judgment_items(ctx)
     items = [it for it in items if it.get("parallel_edge") not in ctx.deferred_edges]
@@ -9052,7 +9082,7 @@ def print_next(col, judged):
     print(f"  {paint('token:', 'grey')} {paint(tok, 'bold')}")
     print()
     print(f"  {paint('answer with one of:', 'grey')}")
-    for form in legal_forms(it["kind"], bool(it.get("probe"))):
+    for form in legal_forms(it["kind"], bool(it.get("probe")), item=it):
         if it["kind"] == "derived":
             if "rederived" in form and not it.get("status_changed"):
                 continue
@@ -9184,6 +9214,10 @@ def cmd_reconcile(args):
             mark_answered(it, answer, trailer)
             if it.get("claim"):
                 items = apply_reviews(ctx, items)
+                if it["kind"] == "neighbor" and answer[0] == "holds":
+                    ctx.ticks = dict(getattr(ctx, "ticks", {}) or {})
+                    ctx.ticks[it["key"]] = state["ticks"][it["key"]]
+                    items += par_review_claim_items(ctx, items)
     receipt = issue_or_clear(col, ctx, items, state)
     # A tick shows the next open item itself, saving a --next round trip; the
     # checklist (mechanical items, receipt) prints once nothing is left to answer.
@@ -13670,7 +13704,12 @@ checklist once none is left. Each answer is recorded as a Reconciled: trailer.
                line's own links excepted (derived): holds (else fix the
                file). On a dependent of a target this commit changed, holds is the
                review: the trailer Reconciled: reviewed PATH#ID is the edge's
-               baseline, as a review: commit would be.
+               baseline, as a review: commit would be. If that dependent lies
+               outside this session's live announced scope or claimed repair,
+               deferred --reason records Reconciled: neighbor PATH#ID deferred
+               — REASON instead (never a review); requires a readable board
+               and a live scope/claim covering this work, with the dependent
+               outside every scope/claim this session owns.
   cross-parent a relationship or status view a merge combines for the first
                time, or an inherited merge obligation the candidate changes,
                with no ordinary item showing its evidence: holds --reason. Where
@@ -19500,13 +19539,79 @@ def par_bind_lease(ctx, q, view):
     )
 
 
+def par_neighbor_defer_problem(it, ctx):
+    """None when this session may defer a claim-bearing neighbor dependent,
+    else why not. Fail closed: the board/claims must be readable, this
+    session must hold a live announced work scope or claimed repair covering
+    its current work, and the dependent must lie outside every scope/claim
+    this session owns (parallel.html#dl-par-defer)."""
+    claim = it.get("claim")
+    if not claim:
+        return "a plain neighbor has no review obligation to defer"
+    view = par_gate_view(ctx)
+    if view.get("tasks") is None or view.get("bad") or view.get("unknown"):
+        return "the board or claim state is unreadable or unknown; deferred refused"
+    live = par_tasks_view(view)
+    if any(t.get("bad") for t in live.values()):
+        return "a claim cannot be read; deferred refused"
+    me = par_session()
+    mine = []
+    for tid, t in sorted(live.items()):
+        if t.get("session") != me or t.get("state") not in PAR_LIVE or t.get("bad"):
+            continue
+        scope = _par_scope_paths(t.get("covers") or "")
+        if scope:
+            mine.append((tid, t, scope))
+    if not mine:
+        return (
+            "this session has no live announced work scope or claimed repair; "
+            "deferred refused"
+        )
+    try:
+        work = {
+            f"{repo_rel(path)}#{eid}"
+            for path, eid in (getattr(ctx, "changed", {}) or {})
+        }
+    except (HistoryUnavailable, OSError, RuntimeError):
+        return "this commit's work cannot be addressed; deferred refused"
+    if not work or not any(par_overlap(scope, work) for _, _, scope in mine):
+        return (
+            "no live scope or claim owned by this session covers this commit's "
+            "work; deferred refused"
+        )
+    for tid, t, scope in mine:
+        if par_overlap(scope, [claim]):
+            kind = t.get("kind") or "repair"
+            return (
+                f"{claim} is inside this session's own {kind} {tid}; "
+                "deferred refused"
+            )
+    return None
+
+
 def par_review_claim_items(ctx, items):
     """An owed review this commit records is a repair (C4): with other
-    sessions present, recording it needs this session's claim on it."""
+    sessions present, recording it needs this session's claim on it. A
+    deferred neighbor records no review, so it triggers no claim."""
     named = set(getattr(ctx, "review_named", ()) or ())
-    touched = named | {
-        it["claim"] for it in items if it["kind"] == "neighbor" and it.get("claim")
-    }
+    ticks = getattr(ctx, "ticks", {}) or {}
+    neighbor_recorded = set()
+    for it in items:
+        if it["kind"] != "neighbor" or not it.get("claim"):
+            continue
+        if it.get("status") == "answered":
+            answer = it.get("answer") or []
+            if answer and answer[0] == "holds":
+                neighbor_recorded.add(it["claim"])
+            continue
+        tick = ticks.get(it["key"])
+        if (
+            tick
+            and tick.get("evidence") == it["evidence"]
+            and (tick_given(tick).get("answer") or "").strip() == "holds"
+        ):
+            neighbor_recorded.add(it["claim"])
+    touched = named | neighbor_recorded
     if not touched:
         return []
     cleared = [
@@ -19517,9 +19622,12 @@ def par_review_claim_items(ctx, items):
     if not cleared:
         return []
     view = par_gate_view(ctx)
+    existing = {it["key"] for it in items if it["kind"] == "claim"}
     out = []
     for r in cleared:
         q = par_typed_repair(r)
+        if q["id"] in existing:
+            continue
         detail = par_bind_lease(ctx, q, view)
         if detail:
             out.append(

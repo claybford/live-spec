@@ -1675,6 +1675,7 @@ def forget_history():
         _PAR_DISP_MEMO,
         _PAR_TREE_FILES,
         _PAR_BLOBS,
+        _PAR_ACTIVE_CACHE,
         _SHALLOW,
         _HEADS,
         _HEAD_TREES,
@@ -16340,6 +16341,64 @@ def par_owed(sc, parents, tree):
     return questions, inherited["additional_questions"]
 
 
+_PAR_ACTIVE_CACHE = {}  # (cwd, env, shallow fingerprint, full oid) -> bool
+_PAR_ACTIVE_LANDING_RE = re.compile(rb"(?m)^Reconciled: landing-v1 ")
+
+
+def _par_active_legacy(parent):
+    """The original bounded probes, kept as the exact fallback."""
+    if _pgit("rev-list", "--merges", "-n", "1", parent):
+        return True
+    return bool(
+        _pgit("rev-list", "-n", "1", "--grep=^Reconciled: landing-v1 ", parent)
+        or _pgit("ls-tree", "--full-tree", parent, "--", PAR_ARCHIVE)
+    )
+
+
+def _par_active_history(parent):
+    """True when history holds a merge or a landing-record message, False when
+    it holds neither, and None when the traversal cannot be read.
+
+    Git has no single filter for merge commits OR landing messages (`--grep`
+    and `--merges` intersect); one `git log -z` traversal reads both per commit.
+    """
+    r = subprocess.run(
+        [
+            "git",
+            "log",
+            "--no-show-signature",
+            "--no-notes",
+            "-z",
+            "--format=%H%x09%P%x09%x00%B",
+            parent,
+        ],
+        capture_output=True,
+    )
+    raw = r.stdout
+    if r.returncode or not raw or raw[-1:] != b"\0":
+        return None
+    fields = raw[:-1].split(b"\0")
+    if len(fields) % 2:
+        return None
+    for at in range(0, len(fields), 2):
+        header, message = fields[at], fields[at + 1]
+        cols = header.split(b"\t")
+        if len(cols) != 3 or cols[2]:
+            return None
+        oid = cols[0]
+        if not (len(oid) in (40, 64) and all(c in b"0123456789abcdef" for c in oid)):
+            return None
+        parents = cols[1].split()
+        if any(
+            not (len(p) in (40, 64) and all(c in b"0123456789abcdef" for c in p))
+            for p in parents
+        ):
+            return None
+        if len(parents) > 1 or _PAR_ACTIVE_LANDING_RE.search(message):
+            return True
+    return False
+
+
 def par_active(parents):
     """Merge checks apply to a merge, and to any commit whose history holds a
     merge or a landing record."""
@@ -16347,12 +16406,26 @@ def par_active(parents):
         return True
     if not parents:
         return False
-    if _pgit("rev-list", "--merges", "-n", "1", parents[0]):
-        return True
-    return bool(
-        _pgit("rev-list", "-n", "1", "--grep=^Reconciled: landing-v1 ", parents[0])
-        or _pgit("ls-tree", "--full-tree", parents[0], "--", PAR_ARCHIVE)
-    )
+    parent = parents[0]
+    cwd, env = os.getcwd(), _repo_env_tag()
+    cache_key = None
+    if isinstance(parent, str) and _FULL_OID_RE.fullmatch(parent):
+        facts = _REPO_FACTS.get((cwd, env))
+        shallow_path = facts.get("shallow_path") if facts else None
+        shallow = _stat_fp(shallow_path or os.path.join(cwd, ".git", "shallow"))
+        cache_key = (cwd, env, shallow, parent)
+        if cache_key in _PAR_ACTIVE_CACHE:
+            return _PAR_ACTIVE_CACHE[cache_key]
+    history = _par_active_history(parent)
+    if history is None:
+        active = _par_active_legacy(parent)
+    elif history:
+        active = True
+    else:
+        active = bool(_pgit("ls-tree", "--full-tree", parent, "--", PAR_ARCHIVE))
+    if cache_key is not None:
+        _PAR_ACTIVE_CACHE[cache_key] = active
+    return active
 
 
 # ---- discarded-change dispositions -----------------------------------------

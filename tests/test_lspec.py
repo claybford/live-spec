@@ -4865,6 +4865,306 @@ class ObjectResolutionBatch(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class ParallelActiveHistoryFusion(unittest.TestCase):
+    """par_active fuses the merge and landing history probes into one
+    traversal, leaves the tree query separate, and caches only full immutable
+    parent object ids per process."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+    )
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for argv in calls if argv[: len(prefix)] == list(prefix))
+
+    def merge_repo(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "side", cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: side")
+        sh(*self.G, "checkout", "-q", branch, cwd=d)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            "docs: merge side",
+            "side",
+            cwd=d,
+        )
+        return d, branch
+
+    def test_merge_anywhere_in_history_is_one_traversal(self):
+        d, _ = self.merge_repo()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: after merge")
+        child = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([child]))
+        self.assertTrue(got)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 0, calls)
+        self.assertEqual(self.count(calls, "rev-list"), 0, calls)
+
+    def test_landing_message_anywhere_in_history_is_one_traversal(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sha = "a" * 40
+        commit(
+            d,
+            "docs: record landing\n\nprose line\n"
+            f"Reconciled: landing-v1 {sha} {sha} {sha} squash",
+        )
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+        self.assertTrue(got)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 0, calls)
+        self.assertEqual(self.count(calls, "rev-list"), 0, calls)
+
+    def test_archive_path_without_history_is_history_plus_tree_query(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "record").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+        self.assertTrue(got)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+        self.assertEqual(self.count(calls, "rev-list"), 0, calls)
+        self.assertEqual(len(calls), 2, calls)
+
+    def test_clean_linear_history_false_uses_two_processes(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+        self.assertFalse(got)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+        self.assertEqual(self.count(calls, "rev-list"), 0, calls)
+        self.assertEqual(len(calls), 2, calls)
+
+    def test_two_parent_candidate_is_immediate_true_without_git(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            calls, got = self.git_calls(lambda: lspec.par_active(["a" * 40, "b" * 40]))
+        self.assertTrue(got)
+        self.assertEqual(calls, [])
+
+    def test_mutable_symbolic_and_short_parents_are_not_cached(self):
+        d, branch = self.merge_repo()
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        # Rewind to a clean linear tip while keeping the merge setup aside.
+        sh(*self.G, "reset", "-q", "--hard", "HEAD^1", cwd=d)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.assertNotEqual(head, base)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            for name in (branch, "HEAD", "HEAD~0", head[:8]):
+                first, got = self.git_calls(lambda n=name: lspec.par_active([n]))
+                self.assertFalse(got, name)
+                self.assertTrue(first, name)
+                second, got = self.git_calls(lambda n=name: lspec.par_active([n]))
+                self.assertFalse(got, name)
+                self.assertTrue(second, (name, second))
+            sh(
+                *self.G,
+                "merge",
+                "-q",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                "docs: merge",
+                "side",
+                cwd=d,
+            )
+            newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            for name in (branch, "HEAD", "HEAD~0"):
+                calls, got = self.git_calls(lambda n=name: lspec.par_active([n]))
+                self.assertTrue(got, name)
+                self.assertTrue(calls, name)
+            calls, got = self.git_calls(lambda: lspec.par_active([head[:8]]))
+            self.assertFalse(got)
+            self.assertTrue(calls)
+            calls, got = self.git_calls(lambda: lspec.par_active([newer[:8]]))
+            self.assertTrue(got)
+            self.assertTrue(calls)
+
+    def test_full_immutable_oid_result_reused_per_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+            self.assertFalse(got)
+            self.assertEqual(len(calls), 2, calls)
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+            self.assertFalse(got)
+            self.assertEqual(calls, [])
+            Path(d, ".lspec", "landings").mkdir(parents=True)
+            Path(d, ".lspec", "landings", "record").write_text("x")
+            commit(d, "docs: archive")
+            archived = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            calls, got = self.git_calls(lambda: lspec.par_active([archived]))
+            self.assertTrue(got)
+            self.assertEqual(len(calls), 2, calls)
+            calls, got = self.git_calls(lambda: lspec.par_active([archived]))
+            self.assertTrue(got)
+            self.assertEqual(calls, [])
+
+    def test_sixty_four_char_oid_is_reused(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        try:
+            sh("git", "init", "-q", "--object-format=sha256", cwd=d)
+        except subprocess.CalledProcessError:
+            self.skipTest("git --object-format=sha256 unavailable")
+        Path(d, "a.txt").write_text("one\n")
+        sh(*self.G, "add", "a.txt", cwd=d)
+        sh(*self.G, "commit", "-q", "-m", "seed", cwd=d)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.assertEqual(len(head), 64)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+            self.assertFalse(got)
+            self.assertEqual(len(calls), 2, calls)
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+            self.assertFalse(got)
+            self.assertEqual(calls, [])
+
+    def test_malformed_or_failed_fused_command_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "record").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        for mode in ("failed", "malformed", "garbled"):
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(argv, *a, **k):
+                if isinstance(argv, (list, tuple)) and argv[:1] == ["git"]:
+                    calls.append([str(p) for p in argv[1:]])
+                    if argv[1:2] == ["log"]:
+                        if mode == "failed":
+                            return subprocess.CompletedProcess(
+                                argv, 1, b"", b"fused failed"
+                            )
+                        if mode == "malformed":
+                            return subprocess.CompletedProcess(
+                                argv, 0, b"not a record\0", b""
+                            )
+                        return subprocess.CompletedProcess(
+                            argv, 0, b"x\ty\t\x00m\x00", b""
+                        )
+                return real(argv, *a, **k)
+
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                    got = lspec.par_active([head])
+            self.assertTrue(got, mode)
+            self.assertEqual(self.count(calls, "rev-list", "--merges"), 1, calls)
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+
+    def test_invalid_and_unborn_refs_preserve_prior_errors(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        bad = "0" * 40
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            with self.assertRaises(lspec.ParallelError) as old:
+                lspec._pgit("rev-list", "--merges", "-n", "1", bad)
+            for _ in range(2):
+                calls, message = self.git_calls(
+                    lambda: self._raised(lspec.par_active, [bad])
+                )
+                self.assertEqual(message, str(old.exception))
+                self.assertTrue(any(c[:1] == ["log"] for c in calls), calls)
+        empty = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
+        sh("git", "init", "-q", cwd=empty)
+        with contextlib.chdir(empty):
+            lspec.forget_history()
+            with self.assertRaises(lspec.ParallelError) as old:
+                lspec._pgit("rev-list", "--merges", "-n", "1", "HEAD")
+            with self.assertRaises(lspec.ParallelError) as new:
+                lspec.par_active(["HEAD"])
+            self.assertEqual(str(new.exception), str(old.exception))
+
+    def _raised(self, fn, *args):
+        try:
+            fn(*args)
+        except lspec.ParallelError as exc:
+            return str(exc)
+        return None
+
+    def test_shallow_and_no_history_edges(self):
+        d, _ = self.merge_repo()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: after merge")
+        leaf = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([]))
+            self.assertFalse(got)
+            self.assertEqual(calls, [])
+            calls, got = self.git_calls(lambda: lspec.par_active([leaf]))
+            self.assertTrue(got)
+            self.assertEqual(len(calls), 1, calls)
+        clone = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, clone, ignore_errors=True)
+        shutil.rmtree(clone)
+        sh("git", "clone", "-q", "--depth", "1", "file://" + d, clone, cwd=d)
+        shallow_head = sh("git", "rev-parse", "HEAD", cwd=clone).strip()
+        self.assertEqual(shallow_head, leaf)
+        with contextlib.chdir(clone):
+            lspec.forget_history()
+            calls, got = self.git_calls(lambda: lspec.par_active([shallow_head]))
+        self.assertFalse(got)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+
+
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per
     Collection snapshot and once per owed_reviews call; reads reuse that sha

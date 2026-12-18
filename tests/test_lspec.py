@@ -20251,6 +20251,231 @@ class AncestryQueryMemo(unittest.TestCase):
             self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
 
 
+class MergeCacheConcurrency(unittest.TestCase):
+    """Concurrent processes flushing merge.json replace it atomically and
+    preserve existing state; a lost entry is a later clean miss, never
+    corruption or a wrong answer (dl-scanmemo, diag-gatecost)."""
+
+    CHILD = r"""
+import json, os, sys, time
+from pathlib import Path
+root = sys.argv[1]
+sys.path.insert(0, root)
+import lspec
+config = json.loads(sys.argv[2])
+ready, go = config["ready"], config["go"]
+data = config["data"]
+limit = config["limit"]
+timeout = config["timeout"]
+lspec.merge_store()
+Path(ready).write_text(str(os.getpid()), encoding="utf-8")
+deadline = time.monotonic() + timeout
+while not Path(go).exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit("timed out waiting for go")
+    time.sleep(0.01)
+lspec.store_merge_part(config["section"], config["key"], data, limit)
+lspec.flush_merges()
+"""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def test_concurrent_flushes_replace_atomically_and_lost_entry_is_a_clean_miss(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: main one")
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: main two")
+        main_two = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+
+        queries = (
+            ("merge-base", "--is-ancestor", base, main_two),
+            ("merge-base", base, main_two),
+        )
+        results = []
+        for query in queries:
+            r = subprocess.run(
+                ["git", *query], cwd=d, capture_output=True, text=True
+            )
+            result = {
+                "returncode": r.returncode,
+                "stdout": r.stdout,
+                "stderr": r.stderr,
+            }
+            self.assertTrue(
+                lspec._ancestry_result_valid(query, result), (query, result)
+            )
+            results.append(result)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+        self.assertIsNotNone(object_env)
+        keys = [
+            lspec._ancestry_cache_key(object_env, tuple(query))
+            for query in queries
+        ]
+        self.assertNotEqual(keys[0], keys[1])
+
+        cache = state_file(d, "merge.json")
+        sentinel_scan_key = "sentinel-scan"
+        sentinel_scan_value = {"preserved": True}
+        sentinel_ancestry_key = "\0".join((lspec._ANCESTRY_SCHEMA, "sentinel"))
+        sentinel_ancestry_data = {
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+        }
+        seed = {
+            "tool": lspec.parser_tag(),
+            "scans": {sentinel_scan_key: sentinel_scan_value},
+            "ancestry": {
+                sentinel_ancestry_key: {
+                    "data": sentinel_ancestry_data,
+                    "digest": lspec._pdigest(
+                        [sentinel_ancestry_key, sentinel_ancestry_data]
+                    ),
+                }
+            },
+        }
+        lspec.write_json(str(cache), seed)
+
+        barrier = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, barrier, ignore_errors=True)
+        ready = [Path(barrier, f"ready-{i}") for i in range(2)]
+        go = Path(barrier, "go")
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        timeout = 30.0
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        procs = []
+        try:
+            for i, (key, data) in enumerate(zip(keys, results)):
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            self.CHILD,
+                            root,
+                            json.dumps(
+                                {
+                                    "ready": str(ready[i]),
+                                    "go": str(go),
+                                    "section": "ancestry",
+                                    "key": key,
+                                    "data": data,
+                                    "limit": lspec._ANCESTRY_LIMIT,
+                                    "timeout": timeout,
+                                }
+                            ),
+                        ],
+                        cwd=d,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + timeout
+            while not all(r.exists() for r in ready):
+                for proc in procs:
+                    if proc.poll() is not None:
+                        out, _ = proc.communicate(timeout=1)
+                        self.fail(f"child exited before the barrier: {out}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for children to load merge.json")
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for proc in procs:
+                out, _ = proc.communicate(timeout=timeout)
+                self.assertEqual(proc.returncode, 0, out)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+        lspec.forget_history()
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("tool"), lspec.parser_tag())
+        self.assertEqual(data.get("scans"), {sentinel_scan_key: sentinel_scan_value})
+        ancestry = data.get("ancestry")
+        self.assertIsInstance(ancestry, dict)
+        self.assertEqual(
+            ancestry.get(sentinel_ancestry_key),
+            seed["ancestry"][sentinel_ancestry_key],
+        )
+        self.assertTrue(set(ancestry) <= {sentinel_ancestry_key, keys[0], keys[1]})
+        for key, entry in ancestry.items():
+            self.assertIsInstance(entry, dict, key)
+            self.assertEqual(set(entry), {"data", "digest"}, key)
+            self.assertIsInstance(entry["data"], dict, key)
+            self.assertEqual(
+                entry["digest"], lspec._pdigest([key, entry["data"]]), key
+            )
+        present = [key for key in keys if key in ancestry]
+        self.assertTrue(present)
+        for key, expected in zip(keys, results):
+            if key in ancestry:
+                self.assertEqual(ancestry[key]["data"], expected)
+        self.assertEqual(
+            [
+                path.name
+                for path in cache.parent.iterdir()
+                if path.name.startswith(".merge.json")
+            ],
+            [],
+        )
+
+        if keys[0] not in ancestry:
+            missing, query, expected = keys[0], queries[0], results[0]
+        elif keys[1] not in ancestry:
+            missing, query, expected = keys[1], queries[1], results[1]
+        else:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            del data["ancestry"][keys[0]]
+            lspec.write_json(str(cache), data)
+            missing, query, expected = keys[0], queries[0], results[0]
+        lspec.forget_history()
+        with contextlib.chdir(d):
+            lspec._repo_facts(d)
+            self.assertEqual(lspec._persistent_object_environment(d), object_env)
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    calls.append([str(part) for part in cmd[1:]])
+                return real(cmd, *args, **kwargs)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                result = lspec._pgit(*query, check=False)
+        self.assertEqual(result.returncode, expected["returncode"])
+        self.assertEqual(result.stdout, expected["stdout"])
+        self.assertEqual(result.stderr, expected["stderr"])
+        self.assertEqual(
+            sum(1 for call in calls if call[:1] == ["merge-base"]), 1, calls
+        )
+
+        lspec.flush_merges()
+        rebuilt = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertIn(missing, rebuilt["ancestry"])
+        for key, entry in rebuilt["ancestry"].items():
+            self.assertEqual(
+                entry["digest"], lspec._pdigest([key, entry["data"]]), key
+            )
+
+
 class TreeListingBatch(unittest.TestCase):
     """Raw tree objects batch through one rev-list walk and one cat-file
     --batch pass, parse strictly, match ls-tree for every entry shape, reuse

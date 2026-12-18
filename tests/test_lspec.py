@@ -3731,8 +3731,11 @@ class DiscoveryMemo(unittest.TestCase):
             "--show-object-format",
             "HEAD^{commit}",
             "HEAD^{tree}",
+            "--short",
+            "HEAD",
         ):
             self.assertIn(flag, bundle)
+        self.assertEqual(bundle[-2:], ["--short", "HEAD"])
         return bundle
 
     def test_bundled_repository_facts_collapse_and_reuse_one_query(self):
@@ -3941,6 +3944,209 @@ class DiscoveryMemo(unittest.TestCase):
         with self.in_repo(non):
             self.assertEqual(lspec.repo_root(), new_root)
             self.assertEqual(lspec.git_dir_for(), new_git)
+
+    def test_bundled_geometry_includes_and_validates_short_head(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertEqual(facts["short"], expected)
+        bundle = self.assert_one_bundle(calls)
+        self.assertEqual(bundle[-2:], ["--short", "HEAD"])
+        out = lspec._git_geometry(d)
+        self.assertEqual(lspec._geometry_facts(out)["short"], expected)
+        lines = out.splitlines()
+        self.assertIsNone(lspec._geometry_facts("\n".join(lines[:-1])))
+        lines[-1] = "not-hex"
+        self.assertIsNone(lspec._geometry_facts("\n".join(lines)))
+        lines[-1] = ("0" if lines[5][0] != "0" else "1") * 7
+        self.assertIsNone(lspec._geometry_facts("\n".join(lines)))
+
+    def test_short_head_and_stamp_reuse_bundled_geometry(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+            calls, again = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual((again, calls), (expected, []))
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, (text, dirty) = self.git_calls(lambda: lspec.stamp())
+            self.assertEqual(text, f"basis {expected}")
+            self.assertFalse(dirty)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+
+    def test_short_head_invalidates_cached_value_when_head_moves(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        first = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, first)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: derate")
+        second = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        self.assertNotEqual(second, first)
+        with self.in_repo(d):
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, second)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 1)
+            calls, again = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual((again, calls), (second, []))
+
+    def test_short_head_handles_root_cwd_subdir_linked_and_detached(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        root = sh("git", "rev-parse", "--show-toplevel", cwd=d).strip()
+        expected = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head())
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+        sub = Path(d, "sub")
+        sub.mkdir()
+        with self.in_repo(str(sub)):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head())
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+            calls, got = self.git_calls(lambda: lspec.short_head(root))
+            self.assertEqual((got, calls), (expected, []))
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        wt_expected = sh("git", "rev-parse", "--short", "HEAD", cwd=wt).strip()
+        with self.in_repo(wt):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head(wt))
+            self.assertEqual(got, wt_expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+            commit(wt, "docs: side move")
+            moved = sh("git", "rev-parse", "--short", "HEAD", cwd=wt).strip()
+            self.assertNotEqual(moved, wt_expected)
+            calls, got = self.git_calls(lambda: lspec.short_head(wt))
+            self.assertEqual(got, moved)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 1)
+        with self.in_repo(d):
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: derate")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "--detach", head, cwd=d)
+        detached = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        self.assertNotEqual(detached, expected)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head())
+            self.assertEqual(got, detached)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+
+    def test_short_head_after_constructed_commits(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        first = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        parent = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        constructed = sh(
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit-tree",
+            tree,
+            "-p",
+            parent,
+            "-m",
+            "docs: constructed",
+            cwd=d,
+        ).strip()
+        sh("git", "update-ref", "HEAD", constructed, cwd=d)
+        expected = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        self.assertNotEqual(expected, first)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
+            self.assert_one_bundle(calls)
+        second = sh(
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit-tree",
+            tree,
+            "-p",
+            constructed,
+            "-m",
+            "docs: constructed again",
+            cwd=d,
+        ).strip()
+        sh("git", "update-ref", "HEAD", second, cwd=d)
+        expected2 = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        with self.in_repo(d):
+            calls, got = self.git_calls(lambda: lspec.short_head(d))
+            self.assertEqual(got, expected2)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 1)
+
+    def test_short_head_fallbacks_leave_repo_facts_empty(self):
+        unborn = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, unborn, ignore_errors=True)
+        sh("git", "init", "-q", cwd=unborn)
+        with self.in_repo(unborn):
+            lspec.forget_discovery()
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    lspec.short_head(unborn)
+            self.assertEqual(lspec._REPO_FACTS, {})
+            self.assertEqual(lspec._SHORT_HEADS, {})
+            self.assertEqual(lspec.stamp(), ("basis: no commits yet", False))
+            self.assertEqual(lspec._REPO_FACTS, {})
+        source = repo()
+        self.addCleanup(shutil.rmtree, source, ignore_errors=True)
+        bare = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        os.rmdir(bare)
+        sh("git", "clone", "-q", "--bare", source, bare, cwd=tempfile.gettempdir())
+        bare_short = sh("git", "rev-parse", "--short", "HEAD", cwd=bare).strip()
+        with self.in_repo(bare):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.short_head(bare))
+            self.assertEqual(got, bare_short)
+            self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 1)
+            self.assertEqual(lspec._REPO_FACTS, {})
+            calls, got = self.git_calls(lambda: lspec.short_head(bare))
+            self.assertEqual((got, calls), (bare_short, []))
+        non = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, non, ignore_errors=True)
+        with self.in_repo(non):
+            lspec.forget_discovery()
+            with self.assertRaises(RuntimeError):
+                lspec.short_head(non)
+            self.assertEqual(lspec._REPO_FACTS, {})
+            self.assertEqual(lspec.stamp(), ("basis: not a git checkout", False))
+            self.assertEqual(lspec._REPO_FACTS, {})
 
     def test_bundled_shallow_fact_follows_the_shallow_file(self):
         d = repo()

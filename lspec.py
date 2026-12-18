@@ -1463,10 +1463,10 @@ def _prefetch_commit_trees(refs, cwd=None):
 def _git_geometry(target):
     """One rev-parse query for TARGET's worktree top level, absolute git dir
     and common dir, shallow state, object format and, when HEAD resolves,
-    HEAD's commit and tree. An ordinary checkout answers every fact in one
-    process; a bare repository has no top level and an unborn HEAD cannot
-    resolve, so the combined query fails and callers fall back to the
-    single-purpose answers they need."""
+    HEAD's commit, tree and abbreviated name. An ordinary checkout answers
+    every fact in one process; a bare repository has no top level and an
+    unborn HEAD cannot resolve, so the combined query fails and callers fall
+    back to the single-purpose answers they need."""
     return git(
         "rev-parse",
         "--is-shallow-repository",
@@ -1477,25 +1477,35 @@ def _git_geometry(target):
         "--show-object-format",
         "HEAD^{commit}",
         "HEAD^{tree}",
+        "--short",
+        "HEAD",
         cwd=target,
     )
 
 
 _FACTS_HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_FACTS_SHORT_RE = re.compile(r"[0-9a-f]{4,64}")
 
 
 def _geometry_facts(out):
     """Parsed bundled facts, or None unless the query printed every expected
     line with a usable value. Partial output is never accepted as success."""
     lines = out.splitlines()
-    if len(lines) != 7:
+    if len(lines) != 8:
         return None
-    shallow, root, gitdir, common, objfmt, head, tree = (line.strip() for line in lines)
+    shallow, root, gitdir, common, objfmt, head, tree, short = (
+        line.strip() for line in lines
+    )
     if shallow not in ("true", "false"):
         return None
     if not all((root, gitdir, common, objfmt)):
         return None
-    if not (_FACTS_HEAD_RE.fullmatch(head) and _FACTS_HEAD_RE.fullmatch(tree)):
+    if not (
+        _FACTS_HEAD_RE.fullmatch(head)
+        and _FACTS_HEAD_RE.fullmatch(tree)
+        and _FACTS_SHORT_RE.fullmatch(short)
+        and head.startswith(short)
+    ):
         return None
     return {
         "root": root,
@@ -1506,6 +1516,7 @@ def _geometry_facts(out):
         "object_format": objfmt,
         "head": head,
         "head_tree": tree,
+        "short": short,
     }
 
 
@@ -2919,7 +2930,8 @@ _SHORT_HEADS = {}  # (root/cwd, repository env, HEAD fingerprint) -> short sha
 
 def short_head(root=None):
     """HEAD abbreviated as `git rev-parse --short HEAD` names it, memoized per
-    process under HEAD's fingerprint. A failed read is not cached."""
+    process under HEAD's fingerprint and reused from the bundled repository
+    facts while that fingerprint matches. A failed read is not cached."""
     env = _repo_env_tag()
     base = root if root is not None else os.getcwd()
     try:
@@ -2929,6 +2941,13 @@ def short_head(root=None):
     key = (base, env, fp)
     if fp is not None and key in _SHORT_HEADS:
         return _SHORT_HEADS[key]
+    if fp is not None:
+        target = os.path.abspath(root) if root else os.getcwd()
+        facts = _REPO_FACTS.get((target, env))
+        if facts is not None and facts.get("head_fp") == fp and facts.get("short"):
+            short = facts["short"]
+            _SHORT_HEADS[key] = short
+            return short
     head = git("rev-parse", "--short", "HEAD", cwd=root).strip()
     if fp is not None:
         _SHORT_HEADS[key] = head

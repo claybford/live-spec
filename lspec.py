@@ -1024,6 +1024,15 @@ _ANCESTRY_SCHEMA = "ancestry-v1"
 _ANCESTRY_LIMIT = 256
 _ANCESTRY_ALTERNATE_DEPTH = 8
 _ANCESTRY_ALTERNATE_LIMIT = 32
+_TREE_LISTING_SCHEMA = "tree-listing-v1"
+_TREE_LISTING_LIMIT = 64
+_TREE_LISTING_BYTES = 256 * 1024
+_TREE_PAIR_SCHEMA = "tree-pair-v1"
+_TREE_PAIR_LIMIT = 64
+_TREE_PAIR_BYTES = 512 * 1024
+_PEEL_SCHEMA = "peel-v1"
+_PEEL_LIMIT = 512
+_PEEL_BYTES = 8 * 1024
 
 
 class _AncestryIdentityUnknown(Exception):
@@ -1270,6 +1279,28 @@ def _ancestry_cache_key(object_env, args):
     return "\0".join((_ANCESTRY_SCHEMA, object_env, *args))
 
 
+def _persistent_object_environment(target):
+    """The object-environment identity for persistently caching answers
+    read or written through the current checkout's merge.json, or None when
+    TARGET is not this process's cwd or the identity cannot be established
+    safely. Reuses slice 1's identity and its memo; no new Git process."""
+    target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
+    if target != os.path.abspath(os.getcwd()):
+        return None
+    env = _repo_env_tag()
+    key = (target, env)
+    object_env = _ANCESTRY_OBJECT_ENV.get(key)
+    if object_env is None:
+        try:
+            object_env = _ancestry_object_environment(target)
+        except Exception:
+            # A cache identity must never break the query it describes.
+            object_env = None
+        if object_env is not None:
+            _ANCESTRY_OBJECT_ENV[key] = object_env
+    return object_env
+
+
 def _merge_base_run(args, cwd=None):
     """Run a cacheable merge-base query once per process for the same cwd,
     repository environment and immutable operands. Only definitive answers are
@@ -1288,19 +1319,9 @@ def _merge_base_run(args, cwd=None):
         return subprocess.CompletedProcess(
             ["git", *args], cached[0], cached[1], cached[2]
         )
-    object_env = None
-    if target == os.path.abspath(os.getcwd()):
-        # merge.json lives under the current checkout's git dir; reading it
-        # through another cwd could add a discovery process.
-        object_env = _ANCESTRY_OBJECT_ENV.get((target, env))
-        if object_env is None:
-            try:
-                object_env = _ancestry_object_environment(target)
-            except Exception:
-                # A cache identity must never break the query it describes.
-                object_env = None
-            if object_env is not None:
-                _ANCESTRY_OBJECT_ENV[(target, env)] = object_env
+    # merge.json lives under the current checkout's git dir; reading it
+    # through another cwd could add a discovery process.
+    object_env = _persistent_object_environment(target)
     if object_env is not None:
         try:
             data = cached_merge_part(
@@ -1343,12 +1364,22 @@ def _batch_resolve_objects(names, cwd=None):
     target = os.path.abspath(cwd) if cwd else os.getcwd()
     env = _repo_env_tag()
     result, todo = {}, []
+    object_env = None
+    env_ready = False
     for name in order:
         key = (target, env, name)
-        if _IMMUTABLE_PEEL_RE.fullmatch(name) and key in _OBJECT_RESOLUTIONS:
-            result[name] = _OBJECT_RESOLUTIONS[key]
-        else:
-            todo.append(name)
+        if _IMMUTABLE_PEEL_RE.fullmatch(name):
+            if key in _OBJECT_RESOLUTIONS:
+                result[name] = _OBJECT_RESOLUTIONS[key]
+                continue
+            if not env_ready:
+                object_env = _persistent_object_environment(target)
+                env_ready = True
+            oid = _cached_object_peel(object_env, env, target, name)
+            if oid is not None:
+                result[name] = oid
+                continue
+        todo.append(name)
     if not todo:
         return result
     if any(not name or "\n" in name for name in todo):
@@ -1397,6 +1428,10 @@ def _batch_resolve_objects(names, cwd=None):
             key = (target, env, name)
             _OBJECT_RESOLUTIONS[key] = oid
             _OBJECT_EXISTS[key] = True
+            if not env_ready:
+                object_env = _persistent_object_environment(target)
+                env_ready = True
+            _store_object_peel(object_env, name, oid)
     return result
 
 
@@ -2369,29 +2404,39 @@ def _tree_listing_from_raw(root, sha):
     if not isinstance(sha, str) or not _FULL_OID_RE.fullmatch(sha):
         return None
     base, env = _tree_cache_base(root), _repo_env_tag()
+    target = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target)
 
     def find(tree_oid):
         key = (base, env, tree_oid)
         pair = _TREE_LISTINGS.get(key)
+        if pair is None:
+            pair = _cached_tree_pair(object_env, tree_oid)
+            if pair is not None:
+                _TREE_LISTINGS[key] = pair
         if pair is not None:
             return pair[0]
         if (base, env, tree_oid) in _TREE_OBJECTS:
             pair = _tree_listing_pair(base, env, tree_oid)
             if pair is not None:
-                _TREE_LISTINGS[key] = pair
+                _remember_tree_pair(object_env, base, env, tree_oid, pair)
                 return pair[0]
         return None
 
     listing = find(sha)
     if listing is not None:
         return listing
-    target = os.path.abspath(root) if root else os.getcwd()
     for lookup in dict.fromkeys((target, base)):
         tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, sha + "^{tree}"))
         if tree_oid:
             listing = find(tree_oid)
             if listing is not None:
                 return listing
+    tree_oid = _cached_object_peel(object_env, env, target, sha + "^{tree}")
+    if tree_oid:
+        listing = find(tree_oid)
+        if listing is not None:
+            return listing
     return None
 
 
@@ -2409,6 +2454,7 @@ def _prefetch_tree_listings(specs, cwd=None):
     target = os.path.abspath(cwd) if cwd else os.getcwd()
     env = _repo_env_tag()
     base = _tree_cache_base(target)
+    object_env = _persistent_object_environment(target)
     todo = []
     for spec in order:
         tree_oid = None
@@ -2419,6 +2465,8 @@ def _prefetch_tree_listings(specs, cwd=None):
                 tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, spec))
                 if tree_oid:
                     break
+            if tree_oid is None:
+                tree_oid = _cached_object_peel(object_env, env, target, spec)
         if tree_oid is not None:
             key = (base, env, tree_oid)
             if key in _TREE_LISTINGS:
@@ -2426,8 +2474,12 @@ def _prefetch_tree_listings(specs, cwd=None):
             if key in _TREE_OBJECTS:
                 pair = _tree_listing_pair(base, env, tree_oid)
                 if pair is not None:
-                    _TREE_LISTINGS[key] = pair
+                    _remember_tree_pair(object_env, base, env, tree_oid, pair)
                     continue
+            pair = _cached_tree_pair(object_env, tree_oid)
+            if pair is not None:
+                _TREE_LISTINGS[key] = pair
+                continue
         todo.append(spec)
     if not todo:
         return True
@@ -2534,12 +2586,13 @@ def _prefetch_tree_listings(specs, cwd=None):
     for oid, entries in parsed.items():
         _TREE_OBJECTS[(base, env, oid)] = entries
     for oid, pair in listings.items():
-        _TREE_LISTINGS[(base, env, oid)] = pair
+        _remember_tree_pair(object_env, base, env, oid, pair)
     for spec, root_oid in spec_roots.items():
         if spec.endswith("^{tree}") and _FULL_OID_RE.fullmatch(spec[:-7]):
             for lookup in dict.fromkeys((target, base)):
                 _OBJECT_RESOLUTIONS[(lookup, env, spec)] = root_oid
                 _OBJECT_EXISTS[(lookup, env, spec)] = True
+            _store_object_peel(object_env, spec, root_oid)
     return True
 
 
@@ -2550,12 +2603,25 @@ def tree_listing(root, commit):
     key = (root, sha)
     if sha and key in _TREES:
         return _TREES[key]
+    persistable = (
+        isinstance(commit, str)
+        and bool(_FULL_OID_RE.fullmatch(commit))
+        and sha == commit
+    )
+    object_env = _persistent_object_environment(root) if persistable else None
     if sha:
         cached = _tree_listing_from_raw(root, sha)
         if cached is not None:
             listing = dict(cached)
             _TREES[key] = listing
+            if object_env is not None:
+                _store_tree_listing(object_env, sha, listing)
             return listing
+    if sha and object_env is not None:
+        cached = _cached_tree_listing(object_env, sha)
+        if cached is not None:
+            _TREES[key] = cached
+            return cached
     listing = {}
     for entry in git(
         "ls-tree", "-r", "-t", "-z", "--full-tree", commit, cwd=root
@@ -2567,6 +2633,8 @@ def tree_listing(root, commit):
         listing[name] = (kind, oid)
     if sha:
         _TREES[key] = listing
+        if object_env is not None:
+            _store_tree_listing(object_env, sha, listing)
     return listing
 
 
@@ -3255,6 +3323,229 @@ def cached_merge_part(section, key):
         return None
     entry = _verified_merge_entry(entries, key)
     return entry["data"] if entry is not None else None
+
+
+_TREE_LISTING_KINDS = frozenset(("blob", "tree", "commit"))
+_TREE_MODE_TEXT_RE = re.compile(r"[0-7]{6}")
+
+
+def _persistent_merge_key(schema, object_env, oid):
+    return "\0".join((schema, object_env, oid))
+
+
+def _merge_payload_size(data):
+    return len(
+        json.dumps(
+            data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    )
+
+
+def _valid_tree_entry_map(data, modes=False):
+    """Strict path -> [kind or mode, oid] map as stored in merge.json, or
+    None when any key, kind/mode or object id is malformed."""
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for path, value in data.items():
+        if not isinstance(path, str) or not path or "\0" in path:
+            return None
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return None
+        first, oid = value
+        if not isinstance(first, str) or not isinstance(oid, str):
+            return None
+        if not _FULL_OID_RE.fullmatch(oid):
+            return None
+        if modes:
+            if not _TREE_MODE_TEXT_RE.fullmatch(first):
+                return None
+            mode = int(first, 8)
+            if (mode & 0o170000) not in (0o100000, 0o120000, 0o160000):
+                return None
+        elif first not in _TREE_LISTING_KINDS:
+            return None
+        out[path] = (first, oid)
+    return out
+
+
+def _valid_tree_listing_payload(data):
+    if not isinstance(data, dict):
+        return None
+    try:
+        if _merge_payload_size(data) > _TREE_LISTING_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return _valid_tree_entry_map(data)
+
+
+def _valid_tree_pair_payload(data):
+    if not isinstance(data, dict) or set(data) != {"full", "files"}:
+        return None
+    try:
+        if _merge_payload_size(data) > _TREE_PAIR_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    full = _valid_tree_entry_map(data["full"])
+    files = _valid_tree_entry_map(data["files"], modes=True)
+    if full is None or files is None:
+        return None
+    for path, (mode, oid) in files.items():
+        entry = full.get(path)
+        if entry is None:
+            return None
+        kind, full_oid = entry
+        if full_oid != oid:
+            return None
+        if (kind == "commit") != (int(mode, 8) == 0o160000):
+            return None
+    for path, (kind, _) in full.items():
+        if kind == "tree":
+            if path in files:
+                return None
+        elif path not in files:
+            return None
+    return full, files
+
+
+def _valid_peel_payload(data, expr):
+    if not isinstance(data, dict) or set(data) != {"oid"}:
+        return None
+    oid = data["oid"]
+    if not isinstance(oid, str) or not _FULL_OID_RE.fullmatch(oid):
+        return None
+    operand = expr.rsplit("^{", 1)[0]
+    if len(oid) != len(operand):
+        return None
+    try:
+        if _merge_payload_size(data) > _PEEL_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return oid
+
+
+def _cached_tree_listing(object_env, oid):
+    if object_env is None:
+        return None
+    try:
+        data = cached_merge_part(
+            "tree_listings",
+            _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    return _valid_tree_listing_payload(data)
+
+
+def _store_tree_listing(object_env, oid, listing):
+    if object_env is None or not isinstance(listing, dict):
+        return
+    try:
+        data = {path: [kind, child] for path, (kind, child) in listing.items()}
+        if _valid_tree_listing_payload(data) is None:
+            return
+        store_merge_part(
+            "tree_listings",
+            _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
+            data,
+            _TREE_LISTING_LIMIT,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
+
+
+def _cached_tree_pair(object_env, tree_oid):
+    if object_env is None:
+        return None
+    try:
+        data = cached_merge_part(
+            "tree_pairs",
+            _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    return _valid_tree_pair_payload(data)
+
+
+def _store_tree_pair(object_env, tree_oid, pair):
+    if object_env is None or not isinstance(pair, tuple) or len(pair) != 2:
+        return
+    full, files = pair
+    if not isinstance(full, dict) or not isinstance(files, dict):
+        return
+    try:
+        data = {
+            "full": {path: [kind, child] for path, (kind, child) in full.items()},
+            "files": {path: [mode, child] for path, (mode, child) in files.items()},
+        }
+        if _valid_tree_pair_payload(data) is None:
+            return
+        store_merge_part(
+            "tree_pairs",
+            _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
+            data,
+            _TREE_PAIR_LIMIT,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
+
+
+def _remember_tree_pair(object_env, base, env, tree_oid, pair, persist=True):
+    _TREE_LISTINGS[(base, env, tree_oid)] = pair
+    if persist and object_env is not None:
+        _store_tree_pair(object_env, tree_oid, pair)
+        _store_tree_listing(object_env, tree_oid, pair[0])
+
+
+def _cached_object_peel(object_env, env, target, expr):
+    if (
+        object_env is None
+        or not isinstance(expr, str)
+        or not _IMMUTABLE_PEEL_RE.fullmatch(expr)
+    ):
+        return None
+    try:
+        data = cached_merge_part(
+            "object_peels",
+            _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    oid = _valid_peel_payload(data, expr)
+    if oid is None:
+        return None
+    for lookup in dict.fromkeys((target, _tree_cache_base(target))):
+        _OBJECT_RESOLUTIONS[(lookup, env, expr)] = oid
+        _OBJECT_EXISTS[(lookup, env, expr)] = True
+    return oid
+
+
+def _store_object_peel(object_env, expr, oid):
+    if (
+        object_env is None
+        or not isinstance(expr, str)
+        or not _IMMUTABLE_PEEL_RE.fullmatch(expr)
+        or not isinstance(oid, str)
+        or not _FULL_OID_RE.fullmatch(oid)
+    ):
+        return
+    if len(oid) != len(expr.rsplit("^{", 1)[0]):
+        return
+    data = {"oid": oid}
+    if _valid_peel_payload(data, expr) is None:
+        return
+    try:
+        store_merge_part(
+            "object_peels",
+            _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
+            data,
+            _PEEL_LIMIT,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
 
 
 def cached_merge_scan(key):
@@ -17259,23 +17550,30 @@ def _par_tree_files_from_raw(cwd, tree):
     if not isinstance(tree, str):
         return None
     base, env = _tree_cache_base(cwd), _repo_env_tag()
+    target = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target)
     tree_oid = None
     if _FULL_OID_RE.fullmatch(tree):
         tree_oid = tree
     elif tree.endswith("^{tree}") and _FULL_OID_RE.fullmatch(tree[:-7]):
-        target = os.path.abspath(cwd) if cwd else os.getcwd()
         for lookup in dict.fromkeys((target, base)):
             tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, tree))
             if tree_oid:
                 break
+        if tree_oid is None:
+            tree_oid = _cached_object_peel(object_env, env, target, tree)
     if tree_oid is None:
         return None
     key = (base, env, tree_oid)
     pair = _TREE_LISTINGS.get(key)
+    if pair is None:
+        pair = _cached_tree_pair(object_env, tree_oid)
+        if pair is not None:
+            _TREE_LISTINGS[key] = pair
     if pair is None and (base, env, tree_oid) in _TREE_OBJECTS:
         pair = _tree_listing_pair(base, env, tree_oid)
         if pair is not None:
-            _TREE_LISTINGS[key] = pair
+            _remember_tree_pair(object_env, base, env, tree_oid, pair)
     return dict(pair[1]) if pair is not None else None
 
 

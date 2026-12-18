@@ -4812,6 +4812,12 @@ class ObjectResolutionBatch(unittest.TestCase):
         rc, out = cli(d, "start")
         self.assertEqual(rc, 0, out)
         lspec.forget_history()
+        # Cold cache: prove reconcile itself still batches every needed peel.
+        Path(
+            sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip(),
+            "lspec",
+            "merge.json",
+        ).unlink(missing_ok=True)
         calls, result = self.git_calls(
             lambda: cli(d, "reconcile", "--subject", "docs: merge y")
         )
@@ -19998,6 +20004,19 @@ class TreeListingBatch(unittest.TestCase):
             files[os.fsdecode(name)] = (mode, oid)
         return full, files
 
+    def cache_path(self, d):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        return Path(gd, "lspec", "merge.json")
+
+    def prime_facts(self, d):
+        with contextlib.chdir(d):
+            lspec._repo_facts(d)
+
+    def assert_persistent_sections_empty(self):
+        store = lspec.merge_store()
+        for section in ("tree_listings", "tree_pairs", "object_peels"):
+            self.assertEqual(store.get(section, {}), {}, section)
+
     def test_raw_tree_batch_matches_ls_tree_for_both_object_formats(self):
         for fmt in ("sha1", "sha256"):
             d, first, second, root, root2, sub = self.make_repo(fmt)
@@ -20167,6 +20186,475 @@ class TreeListingBatch(unittest.TestCase):
                 self.assertFalse(sc.ancestor(second, first))
                 self.assertTrue(sc.ancestor(first, second))
             self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 2)
+
+    def test_persistent_raw_listings_pairs_and_peels_reuse_in_both_formats(self):
+        for fmt in ("sha1", "sha256"):
+            with self.subTest(fmt):
+                d, first, second, root, root2, _ = self.make_repo(fmt)
+                full1, files1 = self.expected(d, first)
+                full2, files2 = self.expected(d, second)
+                self.assertIn("dir with space", full1)
+                self.assertEqual(full1["dir with space"][0], "tree")
+                self.assertEqual(full1["dir with space/submod"][0], "commit")
+                self.assertEqual(files1["dir with space/submod"][0], "160000")
+                self.assertEqual(files1["dir with space/run.sh"][0], "100755")
+                peels = [
+                    first + "^{commit}",
+                    first + "^{tree}",
+                    second + "^{commit}",
+                    second + "^{tree}",
+                ]
+                want_peels = {
+                    peels[0]: first,
+                    peels[1]: root,
+                    peels[2]: second,
+                    peels[3]: root2,
+                }
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                    self.prime_facts(d)
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                        )
+                    )
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    self.assertEqual(
+                        lspec._batch_resolve_objects(peels, cwd=d), want_peels
+                    )
+                    lspec.forget_history()  # flush merge.json, drop every memo
+                    self.assertTrue(self.cache_path(d).exists())
+                    self.prime_facts(d)
+                    patch, calls = self.call_spy()
+                    with patch:
+                        self.assertTrue(
+                            lspec._prefetch_tree_listings(
+                                [first + "^{tree}", second + "^{tree}", root2],
+                                cwd=d,
+                            )
+                        )
+                        self.assertEqual(lspec.tree_listing(d, first), full1)
+                        self.assertEqual(lspec.tree_listing(d, second), full2)
+                        self.assertEqual(
+                            lspec._par_tree_files(first + "^{tree}"), files1
+                        )
+                        self.assertEqual(
+                            lspec._par_tree_files(second + "^{tree}"), files2
+                        )
+                        self.assertEqual(
+                            lspec._par_tree_files_from_raw(d, root2), files2
+                        )
+                        self.assertEqual(
+                            lspec._batch_resolve_objects(peels, cwd=d),
+                            want_peels,
+                        )
+                self.assertEqual(calls, [], fmt)
+
+    def test_persistent_fallback_listings_reuse_without_ls_tree(self):
+        d, first, _, _, root2, _ = self.make_repo()
+        full_commit, _ = self.expected(d, first)
+        full_tree, _ = self.expected(d, root2)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, first), full_commit)
+                self.assertEqual(lspec.tree_listing(d, root2), full_tree)
+            self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, first), full_commit)
+                self.assertEqual(lspec.tree_listing(d, root2), full_tree)
+        self.assertEqual(calls, [])
+
+    def test_persistent_peels_reuse_and_all_cached_prefetch_needs_no_cat_file(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        names = [
+            first + "^{commit}",
+            first + "^{tree}",
+            second + "^{commit}",
+            second + "^{tree}",
+            root2 + "^{tree}",
+        ]
+        want = {
+            names[0]: first,
+            names[1]: root,
+            names[2]: second,
+            names[3]: root2,
+            names[4]: root2,
+        }
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertEqual(lspec._batch_resolve_objects(names, cwd=d), want)
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec._batch_resolve_objects(names, cwd=d), want)
+                env = lspec._repo_env_tag()
+                self.assertTrue(
+                    lspec._OBJECT_EXISTS[(os.path.abspath(d), env, names[0])]
+                )
+            self.assertEqual(calls, [])
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                lspec._prefetch_commit_trees([first, second], cwd=d)
+            self.assertEqual(calls, [])
+
+    def test_mutable_short_symbolic_and_missing_names_are_not_persisted(self):
+        d, first, _, _, _, _ = self.make_repo()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        missing = "0" * 40 + "^{commit}"
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                for rev in ("HEAD", branch, first[:8]):
+                    lspec.tree_listing(d, rev)
+                self.assertFalse(
+                    lspec._prefetch_tree_listings(
+                        ["HEAD^{tree}", branch + "^{tree}", first[:8] + "^{tree}"],
+                        cwd=d,
+                    )
+                )
+                got = lspec._batch_resolve_objects(
+                    [
+                        "HEAD^{commit}",
+                        branch + "^{commit}",
+                        first[:8] + "^{commit}",
+                        missing,
+                    ],
+                    cwd=d,
+                )
+                self.assertIsNone(got[missing])
+            self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+            self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+            lspec.flush_merges()
+            self.assert_persistent_sections_empty()
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                lspec.tree_listing(d, "HEAD")
+                lspec._batch_resolve_objects([missing], cwd=d)
+            self.assertGreaterEqual(self.count(calls, "ls-tree"), 1)
+            self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+        path = self.cache_path(d)
+        if path.exists():
+            data = json.loads(path.read_text())
+            for section in ("tree_listings", "tree_pairs", "object_peels"):
+                self.assertEqual(data.get(section, {}), {}, section)
+
+    def _prime_tree_persistence(self, d, first, second, root, root2, full1):
+        peels = [first + "^{commit}", first + "^{tree}"]
+        want = {peels[0]: first, peels[1]: root}
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertTrue(
+                lspec._prefetch_tree_listings(
+                    [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                )
+            )
+            self.assertEqual(lspec.tree_listing(d, first), full1)
+            self.assertEqual(lspec._batch_resolve_objects(peels, cwd=d), want)
+            lspec.forget_history()
+        return peels, want
+
+    def test_corrupt_foreign_malformed_and_oversized_entries_fall_back(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        full1, _ = self.expected(d, first)
+        _, files2 = self.expected(d, second)
+        peels, want_peels = self._prime_tree_persistence(
+            d, first, second, root, root2, full1
+        )
+        path = self.cache_path(d)
+        valid = path.read_text()
+
+        def wrong_digest(data):
+            for section in ("tree_listings", "tree_pairs", "object_peels"):
+                for entry in data.get(section, {}).values():
+                    entry["digest"] = "0" * 64
+
+        def malformed_shape(data):
+            for section in ("tree_listings", "tree_pairs", "object_peels"):
+                for key, entry in data.get(section, {}).items():
+                    if section == "tree_listings":
+                        payload = {"bad.txt": ["not-a-kind", "0" * 40]}
+                    elif section == "tree_pairs":
+                        payload = {
+                            "full": {"bad.txt": ["blob", "0" * 40]},
+                            "files": {"bad.txt": ["999999", "0" * 40]},
+                        }
+                    else:
+                        payload = {"oid": "not-an-object-id"}
+                    entry["data"] = payload
+                    entry["digest"] = lspec._pdigest([key, payload])
+
+        def foreign_tool(data):
+            data["tool"] = "other-tool"
+
+        cases = (
+            ("corrupt", None, None),
+            ("wrong digest", wrong_digest, None),
+            ("malformed shape", malformed_shape, None),
+            ("foreign tool", foreign_tool, None),
+            ("oversized", None, True),
+        )
+        for label, mutate, oversized in cases:
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                if label == "corrupt":
+                    path.write_text("{")
+                elif mutate is not None:
+                    data = json.loads(valid)
+                    mutate(data)
+                    path.write_text(json.dumps(data))
+                else:
+                    path.write_text(valid)
+                with contextlib.chdir(d):
+                    self.prime_facts(d)
+                    patch, calls = self.call_spy()
+                    patches = []
+                    if oversized:
+                        patches = [
+                            mock.patch.object(lspec, "_TREE_LISTING_BYTES", 10),
+                            mock.patch.object(lspec, "_TREE_PAIR_BYTES", 10),
+                            mock.patch.object(lspec, "_PEEL_BYTES", 1),
+                        ]
+                        for p in patches:
+                            p.start()
+                    try:
+                        with patch:
+                            got_full = lspec.tree_listing(d, first)
+                            got_files = lspec._par_tree_files(root2)
+                            got_peels = lspec._batch_resolve_objects(peels, cwd=d)
+                    finally:
+                        for p in reversed(patches):
+                            p.stop()
+                self.assertEqual(got_full, full1)
+                self.assertEqual(got_files, files2)
+                self.assertEqual(got_peels, want_peels)
+                self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+                self.assertGreaterEqual(
+                    self.count(calls, "cat-file", "--batch-check"), 1
+                )
+
+    def test_oversized_entries_are_not_stored_and_stay_process_local(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        full1, _ = self.expected(d, first)
+        _, files2 = self.expected(d, second)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            with mock.patch.object(lspec, "_TREE_LISTING_BYTES", 10), mock.patch.object(
+                lspec, "_TREE_PAIR_BYTES", 10
+            ):
+                patch, calls = self.call_spy()
+                with patch:
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                        )
+                    )
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    self.assertEqual(lspec._par_tree_files(root2), files2)
+                lspec.flush_merges()
+                store = lspec.merge_store()
+                self.assertEqual(store.get("tree_listings", {}), {})
+                self.assertEqual(store.get("tree_pairs", {}), {})
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, first), full1)
+                self.assertEqual(lspec._par_tree_files(root2), files2)
+        self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+
+    def test_persistent_write_failure_cannot_change_answers(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        full1, _ = self.expected(d, first)
+        _, files2 = self.expected(d, second)
+        peels = [first + "^{commit}", first + "^{tree}"]
+        want_peels = {peels[0]: first, peels[1]: root}
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                patch, _ = self.call_spy()
+                with patch:
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                        )
+                    )
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    cold_peels = lspec._batch_resolve_objects(peels, cwd=d)
+                self.assertEqual(cold_peels, want_peels)
+                lspec.forget_history()  # flush fails, then every memo clears
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, first), full1)
+                self.assertEqual(lspec._par_tree_files(root2), files2)
+                again = lspec._batch_resolve_objects(peels, cwd=d)
+        self.assertEqual(again, want_peels)
+        self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+        self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+
+    def _snapshot_tree_persistence(self, d, first, second, root2, full2):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertTrue(
+                lspec._prefetch_tree_listings(
+                    [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                )
+            )
+            self.assertEqual(lspec.tree_listing(d, root2), full2)
+            got = lspec._batch_resolve_objects([root2 + "^{tree}"], cwd=d)
+            self.assertEqual(got, {root2 + "^{tree}": root2})
+            lspec.forget_history()
+
+    def _assert_tree_persistence_reruns(self, d, root2, full2, files2):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertEqual(lspec.tree_listing(d, root2), full2)
+                self.assertEqual(lspec._par_tree_files(root2), files2)
+                got = lspec._batch_resolve_objects([root2 + "^{tree}"], cwd=d)
+        self.assertEqual(got, {root2 + "^{tree}": root2})
+        self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
+        self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+
+    def test_object_environment_changes_invalidate_tree_persistence(self):
+        d, first, second, _, root2, _ = self.make_repo()
+        full2, files2 = self.expected(d, second)
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        self._snapshot_tree_persistence(d, first, second, root2, full2)
+
+        replace = gd / "refs" / "replace" / first
+        replace.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            replace.write_text(second + "\n")
+            self._assert_tree_persistence_reruns(d, root2, full2, files2)
+        finally:
+            replace.unlink(missing_ok=True)
+
+        for name, content in (
+            ("graft", first + "\n"),
+            ("shallow", first + "\n"),
+        ):
+            with self.subTest(name):
+                self._snapshot_tree_persistence(d, first, second, root2, full2)
+                if name == "graft":
+                    path = gd / "info" / "grafts"
+                else:
+                    path = gd / "shallow"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    path.write_text(content)
+                    self._assert_tree_persistence_reruns(d, root2, full2, files2)
+                finally:
+                    path.unlink(missing_ok=True)
+
+        with self.subTest("alternates"):
+            alternate = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+            path = gd / "objects" / "info" / "alternates"
+            self._snapshot_tree_persistence(d, first, second, root2, full2)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                path.write_text(str(alternate) + "\n")
+                self._assert_tree_persistence_reruns(d, root2, full2, files2)
+            finally:
+                path.unlink(missing_ok=True)
+
+        with self.subTest("environment"):
+            self._snapshot_tree_persistence(d, first, second, root2, full2)
+            with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+                self._assert_tree_persistence_reruns(d, root2, full2, files2)
+
+    def test_unusual_environment_skips_tree_persistence(self):
+        d, first, second, root, root2, _ = self.make_repo()
+        full1, _ = self.expected(d, first)
+        peels = [first + "^{commit}", first + "^{tree}"]
+        want_peels = {peels[0]: first, peels[1]: root}
+        with mock.patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/replacement/"}):
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                self.prime_facts(d)
+                patch, calls = self.call_spy()
+                with patch:
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                        )
+                    )
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    self.assertEqual(
+                        lspec._batch_resolve_objects(peels, cwd=d), want_peels
+                    )
+                lspec.flush_merges()
+                self.assert_persistent_sections_empty()
+                lspec.forget_history()
+                self.prime_facts(d)
+                patch, calls = self.call_spy()
+                with patch:
+                    self.assertEqual(lspec.tree_listing(d, first), full1)
+                    again = lspec._batch_resolve_objects(peels, cwd=d)
+            self.assertEqual(again, want_peels)
+            self.assertGreaterEqual(self.count(calls, "ls-tree"), 1)
+            self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+        path = self.cache_path(d)
+        if path.exists():
+            data = json.loads(path.read_text())
+            for section in ("tree_listings", "tree_pairs", "object_peels"):
+                self.assertEqual(data.get(section, {}), {}, section)
+
+    def test_prefetch_threshold_unchanged_with_persistent_cache(self):
+        d, first, second, root, root2, sub = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertTrue(
+                lspec._prefetch_tree_listings(
+                    [first + "^{tree}", second + "^{tree}", root2], cwd=d
+                )
+            )
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertTrue(
+                    lspec._prefetch_tree_listings([first + "^{tree}", root2], cwd=d)
+                )
+            self.assertEqual(calls, [])
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertFalse(lspec._prefetch_tree_listings([root2, sub], cwd=d))
+            self.assertEqual(calls, [])
+            lspec.forget_history()
+            self.cache_path(d).unlink(missing_ok=True)
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.assertFalse(lspec._prefetch_tree_listings([root, root2], cwd=d))
+            self.assertEqual(calls, [])
 
 
 from types import SimpleNamespace as SimpleNamespaceMod

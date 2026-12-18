@@ -18052,6 +18052,10 @@ def _par_disjoint_text(base, left, right, final):
 
 _PAR_DISPOSITION_SCHEMA = "dispositions-v1"
 _PAR_DISPOSITION_LIMIT = 128
+_PAR_REFS_SECTION = "par_refs"
+_PAR_REFS_SCHEMA = "par-refs-v1"
+_PAR_REFS_LIMIT = 16
+_PAR_REFS_BYTES = 256 * 1024
 
 _PAR_OBJECT_ENV = None
 _PAR_REFS_CACHE = {}  # (common dir, env, ref fingerprint) -> (rc, stdout, stderr)
@@ -18123,11 +18127,238 @@ def _par_ref_fingerprint(common):
     return tuple(parts)
 
 
+def _par_ref_fingerprint_safe(common):
+    """The ref fingerprint for persistent reuse, or None when the ref state is
+    unreadable or not a plain loose-ref store the fingerprint can observe."""
+
+    def walk_error(exc):
+        raise exc
+
+    packed = os.path.join(common, "packed-refs")
+    if os.path.lexists(packed):
+        if not os.path.isfile(packed):
+            return None
+        packed_fp = _stat_fp(packed)
+        if packed_fp is None:
+            return None
+    else:
+        packed_fp = None
+    parts = [packed_fp]
+    for namespace in ("refs/replace", PAR_SEEN):
+        base = os.path.join(common, *namespace.split("/"))
+        entries = []
+        if os.path.lexists(base):
+            if not os.path.isdir(base):
+                return None
+            try:
+                for root, dirs, files in os.walk(base, onerror=walk_error):
+                    dirs.sort()
+                    files.sort()
+                    for name in files:
+                        path = os.path.join(root, name)
+                        fp = _stat_fp(path)
+                        if fp is None:
+                            return None
+                        entries.append((os.path.relpath(path, base), fp))
+            except OSError:
+                return None
+        parts.append((namespace, tuple(entries)))
+    return tuple(parts)
+
+
+def _par_refs_backend_safe(common, gitdir=None):
+    """True only when the ref backend is files, whose state the fingerprint
+    observes. Reftable data and repository config are checked directly, with
+    no Git process; an unreadable or included config is refused, not guessed."""
+    if os.path.lexists(os.path.join(common, "reftable")):
+        return False
+    params = os.environ.get("GIT_CONFIG_PARAMETERS", "").lower()
+    if "refstorage" in params or "reftable" in params or "include" in params:
+        return False
+    count = os.environ.get("GIT_CONFIG_COUNT")
+    if count:
+        if not (
+            count.isdecimal() and len(count) < 10 and int(count) <= len(os.environ)
+        ):
+            return False
+        for i in range(int(count)):
+            key = os.environ.get(f"GIT_CONFIG_KEY_{i}", "")
+            value = os.environ.get(f"GIT_CONFIG_VALUE_{i}", "")
+            norm = _config_key(key)
+            if norm[0] in ("include", "includeif"):
+                return False
+            if (
+                norm
+                in (
+                    ("extensions", "", "refstorage"),
+                    ("core", "", "refstorage"),
+                )
+                and value.strip().lower() != "files"
+            ):
+                return False
+    paths = [os.path.join(common, "config")]
+    if gitdir:
+        worktree_config = os.path.join(gitdir, "config.worktree")
+        if os.path.abspath(worktree_config) != os.path.abspath(paths[0]):
+            paths.append(worktree_config)
+    for path in paths:
+        if not os.path.exists(path):
+            if os.path.lexists(path):
+                return False
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
+        except OSError:
+            return False
+        section = None
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.startswith("["):
+                end = line.find("]")
+                if end < 0:
+                    return False
+                header = line[1:end].strip()
+                if not header:
+                    return False
+                name = header.split(None, 1)[0].strip('"').lower()
+                if name in ("include", "includeif"):
+                    return False
+                section = name
+                continue
+            if section in ("extensions", "core"):
+                key, sep, value = line.partition("=")
+                if key.strip().lower() == "refstorage":
+                    value = value.strip().strip('"').lower() if sep else ""
+                    if value != "files":
+                        return False
+    return True
+
+
+def _par_refs_cache_key(object_env, common, env, fingerprint):
+    identity = dict(
+        schema=_PAR_REFS_SCHEMA,
+        object_env=object_env,
+        common=(common, os.path.realpath(common)),
+        env=env,
+        refs=fingerprint,
+    )
+    return "\0".join((_PAR_REFS_SCHEMA, _pdigest(identity)))
+
+
+def _par_refs_persist_key(common):
+    """The complete identity for a persistent ref read, or None when it cannot
+    be established without spawning Git. Bundled repository facts supply the
+    repository, object format and replace state; the ref fingerprint covers
+    the two namespaces and packed-refs."""
+    if common is None:
+        return None
+    cwd = os.getcwd()
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((cwd, env))
+    if facts is None:
+        root = _ROOTS.get((cwd, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    if (
+        facts is None
+        or not facts.get("common")
+        or not facts.get("object_format")
+        or os.path.abspath(facts["common"]) != os.path.abspath(common)
+    ):
+        return None
+    object_env = _persistent_object_environment(cwd)
+    if object_env is None:
+        return None
+    if not _par_refs_backend_safe(common, facts.get("gitdir")):
+        return None
+    fingerprint = _par_ref_fingerprint_safe(common)
+    if fingerprint is None:
+        return None
+    return _par_refs_cache_key(object_env, common, env, fingerprint)
+
+
+def _valid_par_ref_line(line):
+    parts = line.split(" ")
+    if len(parts) != 2:
+        return False
+    oid, ref = parts
+    if not _FULL_OID_RE.fullmatch(oid) or not ref:
+        return False
+    if not (
+        ref == "refs/replace"
+        or ref.startswith("refs/replace/")
+        or ref == PAR_SEEN
+        or ref.startswith(PAR_SEEN + "/")
+    ):
+        return False
+    return not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref)
+
+
+def _valid_par_refs_stdout(out):
+    if not isinstance(out, str) or "\0" in out or "\r" in out:
+        return False
+    if out == "":
+        return True
+    if not out.endswith("\n"):
+        return False
+    lines = out[:-1].split("\n")
+    if any(not line for line in lines):
+        return False
+    return all(_valid_par_ref_line(line) for line in lines)
+
+
+def _valid_par_refs_payload(data):
+    if not isinstance(data, dict) or set(data) != {"returncode", "stdout", "stderr"}:
+        return None
+    rc, out, err = data["returncode"], data["stdout"], data["stderr"]
+    if isinstance(rc, bool) or not isinstance(rc, int) or rc != 0:
+        return None
+    if not isinstance(out, str) or not isinstance(err, str) or err != "":
+        return None
+    if not _valid_par_refs_stdout(out):
+        return None
+    try:
+        if _merge_payload_size(data) > _PAR_REFS_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return (0, out, "")
+
+
+def _cached_par_refs(persist_key):
+    if persist_key is None:
+        return None
+    try:
+        data = cached_merge_part(_PAR_REFS_SECTION, persist_key)
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    return _valid_par_refs_payload(data)
+
+
+def _store_par_refs(persist_key, result):
+    if persist_key is None or not isinstance(result, tuple) or len(result) != 3:
+        return
+    rc, out, err = result
+    data = {"returncode": rc, "stdout": out, "stderr": err}
+    if _valid_par_refs_payload(data) is None:
+        return
+    try:
+        store_merge_part(_PAR_REFS_SECTION, persist_key, data, _PAR_REFS_LIMIT)
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
+
+
 def _par_ref_reads():
     """One read of refs/replace and refs/lspec/remote-claims per process while
-    the ref state is unchanged. Cache identity includes the repository's loose
-    ref files and packed-refs, so a fetch or raw ref rewrite invalidates it;
-    fetch/mutation paths also clear it explicitly. Returns (rc, stdout, stderr)."""
+    the ref state is unchanged. L1 is this process, keyed by common dir, env
+    and ref fingerprint. L2 is the bounded par_refs section of merge.json,
+    stored only for successful, strictly well-formed output under a complete
+    identity established without a new Git process; any unreadable, invalid or
+    oversized entry is a miss that falls back to git. Returns (rc, stdout,
+    stderr)."""
     common = _par_common_dir_fast()
     key = None
     if common is not None:
@@ -18135,6 +18366,15 @@ def _par_ref_reads():
         cached = _PAR_REFS_CACHE.get(key)
         if cached is not None:
             return cached
+    try:
+        persist_key = _par_refs_persist_key(common)
+    except Exception:
+        persist_key = None
+    cached = _cached_par_refs(persist_key)
+    if cached is not None:
+        if key is not None:
+            _PAR_REFS_CACHE[key] = cached
+        return cached
     r = subprocess.run(
         [
             "git",
@@ -18149,6 +18389,7 @@ def _par_ref_reads():
     cached = (r.returncode, r.stdout, r.stderr)
     if key is not None and r.returncode == 0:
         _PAR_REFS_CACHE[key] = cached
+    _store_par_refs(persist_key, cached)
     return cached
 
 

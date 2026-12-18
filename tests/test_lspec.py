@@ -4329,8 +4329,9 @@ class DiscoveryMemo(unittest.TestCase):
 
 class ParallelRefReadMemo(unittest.TestCase):
     """refs/replace and refs/lspec/remote-claims share one per-process read,
-    revalidated after fetch or raw ref changes and never cached across missing
-    refs or cross-repository changes."""
+    revalidated after fetch or raw ref changes, persist strictly well-formed
+    answers in merge.json under a complete identity, and never cache across
+    missing refs, unreadable state or cross-repository changes."""
 
     def setUp(self):
         lspec.forget_history()
@@ -4392,6 +4393,27 @@ class ParallelRefReadMemo(unittest.TestCase):
             blob,
             cwd=d,
         )
+
+    def cache_path(self, d):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        return Path(gd, "lspec", "merge.json")
+
+    def fresh_read(self, d):
+        """Simulate another process: drop all process memos, establish the
+        bundled repository facts, read refs under a Git spy, then flush
+        merge.json and drop the memos again."""
+        with self.in_repo(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, got = self.git_calls(lspec._par_ref_reads)
+            lspec.forget_history()
+        return calls, got
+
+    def fresh_refs_stdout(self, d):
+        calls, got = self.fresh_read(d)
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        self.assertEqual(got[0], 0)
+        return got[1]
 
     def test_both_namespaces_share_one_read(self):
         d = repo()
@@ -4523,6 +4545,368 @@ class ParallelRefReadMemo(unittest.TestCase):
         self.assertEqual(second["work-4"]["intent"], "two")
         self.assertEqual(third["work-4"]["intent"], "two")
         self.assertNotEqual(first["work-4"]["sha"], second["work-4"]["sha"])
+
+    def test_fresh_process_style_hit_reuses_merge_json(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        blob = self.claim_blob(d, "work-1", intent="one")
+        self.add_claim_ref(d, "origin", "work-1", blob)
+        calls, cold = self.fresh_read(d)
+        self.assertEqual(cold[0], 0)
+        self.assertIn(blob, cold[1])
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        path = self.cache_path(d)
+        self.assertTrue(path.exists())
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        entries = stored.get(lspec._PAR_REFS_SECTION, {})
+        self.assertEqual(len(entries), 1)
+        entry_key = next(iter(entries))
+        self.assertTrue(entry_key.startswith(lspec._PAR_REFS_SCHEMA + "\0"))
+        with self.in_repo(d):
+            lspec._repo_facts(d)
+            all_calls = []
+            real = lspec.subprocess.run
+
+            def spy(a, *x, **k):
+                all_calls.append(a)
+                return real(a, *x, **k)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                warm = lspec._par_ref_reads()
+        self.assertEqual(warm, cold)
+        self.assertEqual(all_calls, [])
+
+    def test_raw_ref_changes_invalidate_persistent_read(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: second")
+        newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: third")
+        newest = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        blob1 = self.claim_blob(d, "work-3", intent="first")
+        self.add_claim_ref(d, "fork", "work-3", blob1)
+        sh("git", "update-ref", f"refs/replace/{head}", newer, cwd=d)
+        out = self.fresh_refs_stdout(d)
+        self.assertIn(f"{blob1} refs/lspec/remote-claims/fork/work-3\n", out)
+        self.assertIn(f"{newer} refs/replace/{head}\n", out)
+        blob2 = self.claim_blob(d, "work-3", intent="second", gen=2)
+        sh("git", "update-ref", "refs/lspec/remote-claims/fork/work-3", blob2, cwd=d)
+        sh("git", "update-ref", f"refs/replace/{head}", newest, cwd=d)
+        out = self.fresh_refs_stdout(d)
+        self.assertIn(f"{blob2} refs/lspec/remote-claims/fork/work-3\n", out)
+        self.assertIn(f"{newest} refs/replace/{head}\n", out)
+        self.assertNotIn(blob1, out)
+        sh("git", "update-ref", "-d", "refs/lspec/remote-claims/fork/work-3", cwd=d)
+        out = self.fresh_refs_stdout(d)
+        self.assertNotIn("refs/lspec/remote-claims/fork/work-3", out)
+        self.assertIn(f"{newest} refs/replace/{head}\n", out)
+        sh("git", "update-ref", "-d", f"refs/replace/{head}", cwd=d)
+        self.assertEqual(self.fresh_refs_stdout(d), "")
+        blob3 = self.claim_blob(d, "work-pack", intent="packed")
+        self.add_claim_ref(d, "pack", "work-pack", blob3)
+        sh("git", "pack-refs", "--all", cwd=d)
+        out = self.fresh_refs_stdout(d)
+        self.assertIn(f"{blob3} refs/lspec/remote-claims/pack/work-pack\n", out)
+        blob4 = self.claim_blob(d, "work-pack", intent="packed-two", gen=2)
+        packed = Path(
+            sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip(),
+            "packed-refs",
+        )
+        text = packed.read_text(encoding="utf-8")
+        self.assertIn(f"{blob3} refs/lspec/remote-claims/pack/work-pack", text)
+        tmp = packed.with_name("packed-refs.tmp")
+        tmp.write_text(text.replace(blob3, blob4), encoding="utf-8")
+        os.replace(tmp, packed)
+        out = self.fresh_refs_stdout(d)
+        self.assertIn(f"{blob4} refs/lspec/remote-claims/pack/work-pack\n", out)
+        self.assertNotIn(blob3, out)
+
+    def test_fetch_refreshes_persistent_claim_reads(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        srv = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, srv, ignore_errors=True)
+        remote = os.path.join(srv, "remote.git")
+        sh("git", "init", "-q", "--bare", remote, cwd=srv)
+        sh("git", "remote", "add", "origin", remote, cwd=d)
+        blob = self.claim_blob(d, "work-4", intent="one")
+        sh(
+            "git",
+            "push",
+            "-q",
+            "origin",
+            f"{blob}:refs/lspec/claims/work-4",
+            cwd=d,
+        )
+        with self.in_repo(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            first = lspec.par_remote_claims("origin")
+            self.assertEqual(first["work-4"]["intent"], "one")
+            lspec.forget_history()
+        blob2 = self.claim_blob(d, "work-4", intent="two", gen=2)
+        sh(
+            "git",
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            f"{blob2}:refs/lspec/claims/work-4",
+            cwd=d,
+        )
+        with self.in_repo(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, second = self.git_calls(lambda: lspec.par_remote_claims("origin"))
+            self.assertEqual(second["work-4"]["intent"], "two")
+            self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+            lspec.forget_history()
+
+    def test_corrupt_foreign_malformed_and_oversized_entries_fall_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        commit(d, "docs: second")
+        newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        blob = self.claim_blob(d, "work-6", intent="one")
+        self.add_claim_ref(d, "origin", "work-6", blob)
+        sh("git", "update-ref", f"refs/replace/{head}", newer, cwd=d)
+        _, cold = self.fresh_read(d)
+        self.assertEqual(cold[0], 0)
+        self.assertIn(blob, cold[1])
+        self.assertIn(newer, cold[1])
+        path = self.cache_path(d)
+        valid = path.read_text(encoding="utf-8")
+        entry_key = next(iter(json.loads(valid)[lspec._PAR_REFS_SECTION]))
+
+        def wrong_digest(data):
+            data[lspec._PAR_REFS_SECTION][entry_key]["digest"] = "0" * 64
+
+        def malformed(data):
+            payload = {"returncode": 0, "stdout": "not-a-ref\n", "stderr": ""}
+            data[lspec._PAR_REFS_SECTION][entry_key]["data"] = payload
+            data[lspec._PAR_REFS_SECTION][entry_key]["digest"] = lspec._pdigest(
+                [entry_key, payload]
+            )
+
+        def foreign_tool(data):
+            data["tool"] = "other-tool"
+
+        for label, mutate in (
+            ("corrupt", None),
+            ("wrong digest", wrong_digest),
+            ("malformed payload", malformed),
+            ("foreign tool", foreign_tool),
+            ("oversized", None),
+        ):
+            with self.subTest(label):
+                if label == "corrupt":
+                    path.write_text("{", encoding="utf-8")
+                elif label == "oversized":
+                    path.write_text(valid, encoding="utf-8")
+                else:
+                    data = json.loads(valid)
+                    mutate(data)
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                patch = (
+                    mock.patch.object(lspec, "_PAR_REFS_BYTES", 1)
+                    if label == "oversized"
+                    else contextlib.nullcontext()
+                )
+                with patch:
+                    calls, got = self.fresh_read(d)
+                self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+                self.assertEqual(got, cold)
+
+    def test_persisted_payload_validation_rejects_bad_lines_and_fields(self):
+        oid = "a" * 40
+        oid64 = "b" * 64
+        good_out = f"{oid} refs/replace/{'c' * 40}\n"
+        good_out += f"{oid64} refs/lspec/remote-claims/origin/work-1\n"
+        good = {"returncode": 0, "stdout": good_out, "stderr": ""}
+        self.assertEqual(lspec._valid_par_refs_payload(good), (0, good_out, ""))
+        self.assertEqual(
+            lspec._valid_par_refs_payload({**good, "stdout": ""}), (0, "", "")
+        )
+        bad = (
+            ("not a dict", []),
+            ("missing field", {"returncode": 0, "stdout": ""}),
+            ("extra field", {**good, "extra": 1}),
+            ("nonzero return", {**good, "returncode": 1}),
+            ("bool return", {**good, "returncode": False}),
+            ("stderr", {**good, "stderr": "fatal: bad"}),
+            ("non-string stdout", {**good, "stdout": []}),
+            ("short oid", {**good, "stdout": "a" * 39 + " refs/replace/x\n"}),
+            ("uppercase oid", {**good, "stdout": "A" * 40 + " refs/replace/x\n"}),
+            ("non-hex oid", {**good, "stdout": "g" * 40 + " refs/replace/x\n"}),
+            ("missing space", {**good, "stdout": oid + "refs/replace/x\n"}),
+            ("extra field line", {**good, "stdout": oid + " refs/replace/x extra\n"}),
+            ("wrong namespace", {**good, "stdout": oid + " refs/heads/main\n"}),
+            ("blank line", {**good, "stdout": oid + " refs/replace/x\n\n"}),
+            ("no trailing newline", {**good, "stdout": oid + " refs/replace/x"}),
+            ("carriage return", {**good, "stdout": oid + " refs/replace/x\r\n"}),
+            ("nul", {**good, "stdout": oid + " refs/replace/x\0\n"}),
+            ("bare newline", {**good, "stdout": "\n"}),
+            ("tab in ref", {**good, "stdout": oid + " refs/replace/x\ty\n"}),
+        )
+        for label, payload in bad:
+            with self.subTest(label):
+                self.assertIsNone(lspec._valid_par_refs_payload(payload))
+        with mock.patch.object(lspec, "_PAR_REFS_BYTES", 10):
+            self.assertIsNone(lspec._valid_par_refs_payload(good))
+
+    def test_environment_repo_and_worktree_identity_are_not_shared(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        blob = self.claim_blob(d, "work-5", intent="one")
+        self.add_claim_ref(d, "origin", "work-5", blob)
+        cold = self.fresh_refs_stdout(d)
+        self.assertIn(blob, cold)
+        with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+            with self.in_repo(d):
+                lspec.forget_history()
+                lspec._repo_facts(d)
+                calls, got = self.git_calls(lspec._par_ref_reads)
+                lspec.forget_history()
+        self.assertEqual(got[0], 0)
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        calls, got = self.fresh_read(d)
+        self.assertEqual(self.refs_calls(calls), [])
+        self.assertEqual(got[1], cold)
+
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        src = self.cache_path(d)
+        dst = self.cache_path(d2)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        calls, got = self.fresh_read(d2)
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        self.assertEqual(got[0], 0)
+        self.assertEqual(got[1], "")
+
+        wt = tempfile.mkdtemp()
+        os.rmdir(wt)
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        dst_wt = self.cache_path(wt)
+        dst_wt.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst_wt)
+        calls, got = self.fresh_read(wt)
+        self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+        self.assertEqual(got[0], 0)
+        self.assertIn(blob, got[1])
+
+        try:
+            d256 = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d256, ignore_errors=True)
+            sh("git", "init", "-q", "--object-format=sha256", cwd=d256)
+        except subprocess.CalledProcessError:
+            d256 = None
+        if d256 is not None:
+            sh(
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "docs: seed",
+                cwd=d256,
+            )
+            dst256 = self.cache_path(d256)
+            dst256.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst256)
+            calls, got = self.fresh_read(d256)
+            self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+            self.assertEqual(got[0], 0)
+            self.assertEqual(got[1], "")
+
+    def test_unusual_environment_skips_persistence_but_keeps_process_memo(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        blob = self.claim_blob(d, "work-7", intent="one")
+        self.add_claim_ref(d, "origin", "work-7", blob)
+
+        def assert_skips():
+            with self.in_repo(d):
+                lspec.forget_history()
+                lspec._repo_facts(d)
+                calls, first = self.git_calls(lspec._par_ref_reads)
+                self.assertEqual(first[0], 0)
+                self.assertIn(blob, first[1])
+                self.assertEqual(len(self.refs_calls(calls)), 1, calls)
+                calls2, again = self.git_calls(lspec._par_ref_reads)
+                self.assertEqual(self.refs_calls(calls2), [])
+                self.assertEqual(again, first)
+                lspec.flush_merges()
+                self.assertEqual(
+                    lspec.merge_store().get(lspec._PAR_REFS_SECTION, {}), {}
+                )
+                lspec.forget_history()
+                lspec._repo_facts(d)
+                calls3, second = self.git_calls(lspec._par_ref_reads)
+                self.assertEqual(len(self.refs_calls(calls3)), 1, calls3)
+                self.assertEqual(second, first)
+                lspec.forget_history()
+            path = self.cache_path(d)
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data.get(lspec._PAR_REFS_SECTION, {}), {})
+
+        for label, env in (
+            ("namespace", {"GIT_NAMESPACE": "foo"}),
+            ("replace base", {"GIT_REPLACE_REF_BASE": "refs/replacement/"}),
+        ):
+            with self.subTest(label):
+                with mock.patch.dict(os.environ, env):
+                    assert_skips()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        reftable = gd / "reftable"
+        reftable.mkdir()
+        try:
+            with self.subTest("reftable directory"):
+                assert_skips()
+        finally:
+            reftable.rmdir()
+
+    def test_par_refs_section_is_bounded_and_rejects_oversized(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with self.in_repo(d):
+            lspec.forget_history()
+            data = {"returncode": 0, "stdout": "", "stderr": ""}
+            for i in range(lspec._PAR_REFS_LIMIT + 4):
+                lspec.store_merge_part(
+                    lspec._PAR_REFS_SECTION,
+                    f"key-{i}",
+                    data,
+                    lspec._PAR_REFS_LIMIT,
+                )
+            entries = lspec.merge_store().get(lspec._PAR_REFS_SECTION, {})
+            self.assertEqual(len(entries), lspec._PAR_REFS_LIMIT)
+            self.assertNotIn("key-0", entries)
+            self.assertIn(f"key-{lspec._PAR_REFS_LIMIT + 3}", entries)
+            lspec._store_par_refs("bad-rc", (1, "", "fatal"))
+            lspec._store_par_refs("bad-line", (0, "not-a-ref\n", ""))
+            lspec._store_par_refs("bad-stderr", (0, "", "warning"))
+            with mock.patch.object(lspec, "_PAR_REFS_BYTES", 10):
+                lspec._store_par_refs(
+                    "oversized", (0, "a" * 40 + " refs/replace/x\n", "")
+                )
+            entries = lspec.merge_store().get(lspec._PAR_REFS_SECTION, {})
+            for key in ("bad-rc", "bad-line", "bad-stderr", "oversized"):
+                self.assertNotIn(key, entries)
+            lspec.forget_history()
+        stored = json.loads(self.cache_path(d).read_text(encoding="utf-8"))
+        self.assertEqual(
+            len(stored.get(lspec._PAR_REFS_SECTION, {})), lspec._PAR_REFS_LIMIT
+        )
 
 
 class ParallelObjectExistenceBatch(unittest.TestCase):
@@ -21427,6 +21811,119 @@ lspec.flush_merges()
         self.assertIn(missing, rebuilt["ancestry"])
         for key, entry in rebuilt["ancestry"].items():
             self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]), key)
+
+    def test_concurrent_par_refs_writers_preserve_other_sections(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cache = state_file(d, "merge.json")
+        sentinel_scan_key = "sentinel-scan"
+        sentinel_scan_value = {"preserved": True}
+        sentinel_dispositions = {"sentinel-disposition": {"schema": "dispositions-v1"}}
+        sentinel_par_key = "\0".join((lspec._PAR_REFS_SCHEMA, "sentinel"))
+        sentinel_par_data = {"returncode": 0, "stdout": "", "stderr": ""}
+        seed = {
+            "tool": lspec.parser_tag(),
+            "scans": {sentinel_scan_key: sentinel_scan_value},
+            "dispositions": sentinel_dispositions,
+            "par_refs": {
+                sentinel_par_key: {
+                    "data": sentinel_par_data,
+                    "digest": lspec._pdigest([sentinel_par_key, sentinel_par_data]),
+                }
+            },
+        }
+        lspec.write_json(str(cache), seed)
+        keys = [
+            "\0".join((lspec._PAR_REFS_SCHEMA, "writer-a")),
+            "\0".join((lspec._PAR_REFS_SCHEMA, "writer-b")),
+        ]
+        data = {"returncode": 0, "stdout": "", "stderr": ""}
+        barrier = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, barrier, ignore_errors=True)
+        ready = [Path(barrier, f"ready-{i}") for i in range(2)]
+        go = Path(barrier, "go")
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        timeout = 30.0
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        procs = []
+        try:
+            for i, key in enumerate(keys):
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            self.CHILD,
+                            root,
+                            json.dumps(
+                                {
+                                    "ready": str(ready[i]),
+                                    "go": str(go),
+                                    "section": lspec._PAR_REFS_SECTION,
+                                    "key": key,
+                                    "data": data,
+                                    "limit": lspec._PAR_REFS_LIMIT,
+                                    "timeout": timeout,
+                                }
+                            ),
+                        ],
+                        cwd=d,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + timeout
+            while not all(r.exists() for r in ready):
+                for proc in procs:
+                    if proc.poll() is not None:
+                        out, _ = proc.communicate(timeout=1)
+                        self.fail(f"child exited before the barrier: {out}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for children to load merge.json")
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for proc in procs:
+                out, _ = proc.communicate(timeout=timeout)
+                self.assertEqual(proc.returncode, 0, out)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+        lspec.forget_history()
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(stored.get("tool"), lspec.parser_tag())
+        self.assertEqual(stored.get("scans"), {sentinel_scan_key: sentinel_scan_value})
+        self.assertEqual(stored.get("dispositions"), sentinel_dispositions)
+        section = stored.get(lspec._PAR_REFS_SECTION)
+        self.assertIsInstance(section, dict)
+        self.assertEqual(
+            section.get(sentinel_par_key), seed["par_refs"][sentinel_par_key]
+        )
+        self.assertTrue(set(section) <= {sentinel_par_key, *keys})
+        self.assertTrue(any(key in section for key in keys))
+        for key, entry in section.items():
+            self.assertEqual(set(entry), {"data", "digest"}, key)
+            expected = sentinel_par_data if key == sentinel_par_key else data
+            self.assertEqual(entry["data"], expected, key)
+            self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]), key)
+        self.assertEqual(
+            [
+                path.name
+                for path in cache.parent.iterdir()
+                if path.name.startswith(".merge.json")
+            ],
+            [],
+        )
 
 
 class TreeListingBatch(unittest.TestCase):

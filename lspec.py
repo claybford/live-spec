@@ -1033,6 +1033,10 @@ _TREE_PAIR_BYTES = 512 * 1024
 _PEEL_SCHEMA = "peel-v1"
 _PEEL_LIMIT = 512
 _PEEL_BYTES = 8 * 1024
+_MERGE_LINEAGE_SECTION = "merge_lineage"
+_MERGE_LINEAGE_SCHEMA = "lineage-v1"
+_MERGE_LINEAGE_LIMIT = 128
+_MERGE_LINEAGE_BYTES = 128 * 1024
 
 
 class _AncestryIdentityUnknown(Exception):
@@ -3057,17 +3061,24 @@ def recorded_review(root, name, floor, boundaries, revision="HEAD"):
     for sha, named in review_log(root, revision):
         if name not in named:
             continue
-        if (
-            floor
-            and sha != floor
-            and subprocess.run(
-                ["git", "merge-base", "--is-ancestor", sha, floor],
-                cwd=root,
-                check=False,
-            ).returncode
-            == 0
-        ):
-            continue  # a prior lineage's review: not a baseline
+        if floor and sha != floor:
+            if (
+                isinstance(sha, str)
+                and isinstance(floor, str)
+                and _FULL_OID_RE.fullmatch(sha)
+                and _FULL_OID_RE.fullmatch(floor)
+            ):
+                ancestor = _merge_base_run(
+                    ("merge-base", "--is-ancestor", sha, floor), cwd=root
+                )
+            else:
+                ancestor = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", sha, floor],
+                    cwd=root,
+                    check=False,
+                )
+            if ancestor.returncode == 0:
+                continue  # a prior lineage's review: not a baseline
         after = set(git("rev-list", revision, "^" + sha, cwd=root).split())
         if boundaries & after:
             raise HistoryIncomplete("shallow clone")
@@ -3543,6 +3554,87 @@ def _store_object_peel(object_env, expr, oid):
             _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
             data,
             _PEEL_LIMIT,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
+
+
+def _merge_lineage_key(object_env, head, other):
+    return "\0".join((_MERGE_LINEAGE_SCHEMA, object_env, head, other))
+
+
+def _valid_merge_lineage_payload(data):
+    """The stored {base, ungated} lineage evidence for the exact shape, else
+    None; never guesses at another type, an extra field or an oversized
+    payload."""
+    if not isinstance(data, dict) or set(data) != {"base", "ungated"}:
+        return None
+    base = data["base"]
+    ungated = data["ungated"]
+    if (
+        not isinstance(base, str)
+        or not _FULL_OID_RE.fullmatch(base)
+        or not isinstance(ungated, list)
+    ):
+        return None
+    paths = []
+    for path in ungated:
+        if not isinstance(path, str) or not path or "\0" in path:
+            return None
+        paths.append(path)
+    try:
+        if _merge_payload_size(data) > _MERGE_LINEAGE_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return base, set(paths)
+
+
+def _cached_merge_lineage(object_env, head, other):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not isinstance(other, str)
+        or not _FULL_OID_RE.fullmatch(head)
+        or not _FULL_OID_RE.fullmatch(other)
+    ):
+        return None
+    try:
+        data = cached_merge_part(
+            _MERGE_LINEAGE_SECTION,
+            _merge_lineage_key(object_env, head, other),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    return _valid_merge_lineage_payload(data)
+
+
+def _store_merge_lineage(object_env, head, other, base, ungated):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not isinstance(other, str)
+        or not _FULL_OID_RE.fullmatch(head)
+        or not _FULL_OID_RE.fullmatch(other)
+        or not isinstance(base, str)
+        or not _FULL_OID_RE.fullmatch(base)
+        or not isinstance(ungated, (set, frozenset, list, tuple))
+    ):
+        return
+    paths = []
+    for path in ungated:
+        if not isinstance(path, str) or not path or "\0" in path:
+            return
+        paths.append(path)
+    data = {"base": base, "ungated": sorted(set(paths))}
+    if _valid_merge_lineage_payload(data) is None:
+        return
+    try:
+        store_merge_part(
+            _MERGE_LINEAGE_SECTION,
+            _merge_lineage_key(object_env, head, other),
+            data,
+            _MERGE_LINEAGE_LIMIT,
         )
     except (OSError, RuntimeError, TypeError, ValueError, KeyError):
         pass
@@ -5890,52 +5982,85 @@ def merge_lineage(ctx):
     same range, and a file it resolves itself is written and carries read:."""
     if ctx.head_state != "ok" or ctx.baseline_error or ctx.root is None:
         return {}
+    head = None
+    object_env = None
+    cacheable = False
+    ungated = None
     try:
         heads = par_merge_heads()
         if not heads or len(heads) != 1:
             return {}
         other = heads[0]
-        base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
-        log = git(
-            "log",
-            "--diff-merges=first-parent",
-            "--name-only",
-            "--format=%x1e%P%x1f%B%x1f",
-            f"{base}..{other}",
-            cwd=ctx.root,
+        head = commit_sha("HEAD", ctx.root)
+        cacheable = (
+            isinstance(head, str)
+            and isinstance(other, str)
+            and bool(_FULL_OID_RE.fullmatch(head))
+            and bool(_FULL_OID_RE.fullmatch(other))
         )
+        if cacheable:
+            object_env = _persistent_object_environment(ctx.root)
+            evidence = _cached_merge_lineage(object_env, head, other)
+            if evidence is not None:
+                base, ungated = evidence
+        if ungated is None:
+            if cacheable:
+                result = _merge_base_run(("merge-base", head, other), cwd=ctx.root)
+                base = result.stdout.strip()
+                if result.returncode != 0 or not _FULL_OID_RE.fullmatch(base):
+                    base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
+            else:
+                base = git("merge-base", "HEAD", other, cwd=ctx.root).strip()
+            log = git(
+                "log",
+                "--diff-merges=first-parent",
+                "--name-only",
+                "--format=%x1e%P%x1f%B%x1f",
+                f"{base}..{other}",
+                cwd=ctx.root,
+            )
     except (RuntimeError, ParallelError):
         return {}
-    ungated = set()
-    for record in log.split("\x1e")[1:]:
-        parents, _, rest = record.partition("\x1f")
-        body, _, names = rest.partition("\x1f")
-        touched = [n for n in names.split() if n]
-        check = re.search(
-            r"^Reconciled: checklist ([0-9a-f]{10}) \((\d+) answered\)$", body, re.M
-        )
-        answers = None
-        records = re.findall(r"^Reconciled: answers-v1 (.*)$", body, re.M)
-        if check and len(records) == 1:
-            try:
-                parsed = json.loads(records[0])
-            except ValueError:
-                parsed = None
-            if (
-                isinstance(parsed, list)
-                and all(isinstance(a, str) for a in parsed)
-                and digest(*sorted(parsed))[:10] == check.group(1)
-                and str(len(parsed)) == check.group(2)
-            ):
-                answers = {a.split("=", 1)[0] for a in parsed}
-        if answers is None:
-            ungated.update(touched)
-            continue
-        if len(parents.split()) > 1:
-            continue  # carried files are proven by their origin commits
-        for name in touched:
-            if f"read:{name}" not in answers:
-                ungated.add(name)
+    if ungated is None:
+        ungated = set()
+        for record in log.split("\x1e")[1:]:
+            parents, _, rest = record.partition("\x1f")
+            body, _, names = rest.partition("\x1f")
+            touched = [n for n in names.split() if n]
+            check = re.search(
+                r"^Reconciled: checklist ([0-9a-f]{10}) \((\d+) answered\)$",
+                body,
+                re.M,
+            )
+            answers = None
+            records = re.findall(r"^Reconciled: answers-v1 (.*)$", body, re.M)
+            if check and len(records) == 1:
+                try:
+                    parsed = json.loads(records[0])
+                except ValueError:
+                    parsed = None
+                if (
+                    isinstance(parsed, list)
+                    and all(isinstance(a, str) for a in parsed)
+                    and digest(*sorted(parsed))[:10] == check.group(1)
+                    and str(len(parsed)) == check.group(2)
+                ):
+                    answers = {a.split("=", 1)[0] for a in parsed}
+            if answers is None:
+                ungated.update(touched)
+                continue
+            if len(parents.split()) > 1:
+                continue  # carried files are proven by their origin commits
+            for name in touched:
+                if f"read:{name}" not in answers:
+                    ungated.add(name)
+        if (
+            cacheable
+            and object_env is not None
+            and isinstance(base, str)
+            and _FULL_OID_RE.fullmatch(base)
+        ):
+            _store_merge_lineage(object_env, head, other, base, ungated)
     out = {}
     for p in set(ctx.head_specs) | set(ctx.staged.specs):
         if repo_rel(p) in ungated or ctx.staged.mirrored(p):

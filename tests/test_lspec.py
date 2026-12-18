@@ -6619,6 +6619,134 @@ class RevisionRegressions(unittest.TestCase):
         self.assertEqual(out.count("SEMANTIC (by hand)"), 1)
 
 
+# ------------------------------------------------- recorded-review ancestry memo
+
+
+class RecordedReviewMemo(unittest.TestCase):
+    """recorded_review routes full-OID merge-base --is-ancestor checks through
+    the shared merge-base memo, so they persist in merge.json and survive a
+    fresh process; mutable or short operands keep the raw subprocess path."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append(
+                    (
+                        [str(part) for part in cmd[1:]],
+                        {
+                            key: value
+                            for key, value in k.items()
+                            if key in ("cwd", "check", "capture_output", "text")
+                        },
+                    )
+                )
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for argv, _ in calls if argv[: len(prefix)] == list(prefix))
+
+    def fixture(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        commit(d, "review: main.html#claim")
+        review = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: a new lineage")
+        floor = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        return d, review, floor
+
+    def test_full_oids_reuse_shared_memo_and_persist_across_processes(self):
+        d, review, floor = self.fixture()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, first = self.git_calls(
+                lambda: lspec.recorded_review(d, "main.html#claim", floor, set())
+            )
+        self.assertIsNone(first)
+        self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1, calls)
+        with contextlib.chdir(d):
+            lspec.forget_history()  # flush merge.json and drop every in-memory memo
+            self.assertTrue(state_file(d, "merge.json").exists())
+            lspec._repo_facts(d)
+            calls, second = self.git_calls(
+                lambda: lspec.recorded_review(d, "main.html#claim", floor, set())
+            )
+        self.assertIsNone(second)
+        self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0, calls)
+        with contextlib.chdir(d):
+            lspec._repo_facts(d)
+            env = lspec._persistent_object_environment(d)
+            self.assertIsNotNone(env)
+            key = lspec._ancestry_cache_key(
+                env, ("merge-base", "--is-ancestor", review, floor)
+            )
+            stored = json.loads(state_file(d, "merge.json").read_text())
+            self.assertIn(key, stored.get("ancestry", {}))
+            calls, shared = self.git_calls(
+                lambda: lspec._merge_base_run(
+                    ("merge-base", "--is-ancestor", review, floor), cwd=d
+                )
+            )
+        self.assertEqual(shared.returncode, 0)
+        self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0, calls)
+
+    def test_mutable_and_short_operands_keep_the_raw_path(self):
+        d, review, floor = self.fixture()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            for operand in (floor[:8], "HEAD"):
+                with self.subTest(floor=operand):
+                    calls, got = self.git_calls(
+                        lambda op=operand: lspec.recorded_review(
+                            d, "main.html#claim", op, set()
+                        )
+                    )
+                    self.assertIsNone(got)
+                    merges = [
+                        item
+                        for item in calls
+                        if item[0][:3] == ["merge-base", "--is-ancestor", review]
+                    ]
+                    self.assertEqual(len(merges), 1, calls)
+                    argv, kwargs = merges[0]
+                    self.assertEqual(argv[3], operand)
+                    self.assertEqual(kwargs.get("cwd"), d)
+                    self.assertIs(kwargs.get("check"), False)
+                    self.assertNotIn("capture_output", kwargs)
+                    self.assertNotIn("text", kwargs)
+            with mock.patch.object(
+                lspec,
+                "review_log",
+                return_value=[(review[:8], {"main.html#claim": "review"})],
+            ):
+                calls, got = self.git_calls(
+                    lambda: lspec.recorded_review(d, "main.html#claim", floor, set())
+                )
+        self.assertIsNone(got)
+        merges = [
+            item for item in calls if item[0][:2] == ["merge-base", "--is-ancestor"]
+        ]
+        self.assertEqual(len(merges), 1, calls)
+        self.assertEqual(merges[0][0][2], review[:8])
+        self.assertNotIn("capture_output", merges[0][1])
+        with contextlib.chdir(d):
+            lspec.flush_merges()
+            self.assertEqual(lspec.merge_store().get("ancestry", {}), {})
+
+
 # ------------------------------------------------- holds as the review event (A1)
 
 
@@ -16544,6 +16672,632 @@ class MergeLineage(unittest.TestCase):
         self.assertIn("read:extra.html", asked)
 
 
+class MergeLineageMemo(unittest.TestCase):
+    """Paused-merge lineage evidence is immutable for a full HEAD and
+    MERGE_HEAD under a known object environment, so it persists in merge.json
+    and a fresh process reuses it without merge-base or log processes while
+    computing the same answer against the current context."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "core.hooksPath=/dev/null",
+    )
+    GATED = gated("read:main.html=read-whole", "read:motor.html=read-whole")
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(part) for part in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def lineage_calls(self, calls):
+        merges = [c for c in calls if c[:1] == ["merge-base"]]
+        logs = [
+            c for c in calls if c[:1] == ["log"] and "--diff-merges=first-parent" in c
+        ]
+        return merges, logs
+
+    def merge_fixture(self, branch_msg):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "x", cwd=d)
+        edit(
+            d,
+            "main.html",
+            "Ethos: keep the fixture minimal.",
+            "Ethos: keep the fixture small.",
+        )
+        commit(d, "docs: x" + self.GATED)
+        left = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "y", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, branch_msg)
+        right = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "x", cwd=d)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "y",
+            cwd=d,
+        )
+        return d, left, right
+
+    def evaluate_snapshot(self, d):
+        with contextlib.chdir(d):
+            col = lspec.Collection(os.path.join(d, "main.html"), basis="staged")
+            ctx, items, _ = lspec.evaluate(col, "docs: merge y")
+            asked = sorted(
+                [
+                    (
+                        it["key"],
+                        it.get("kind"),
+                        it.get("status"),
+                        it.get("answer"),
+                    )
+                    for it in items
+                    if not it["mech"]
+                ],
+                key=lambda row: row[0],
+            )
+            lineage = sorted(
+                (p, None if s is None else s.raw) for p, s in ctx.lineage.items()
+            )
+            changed = sorted(ctx.changed)
+            return asked, lineage, changed
+
+    def snapshot_with_calls(self, d):
+        return self.git_calls(lambda: self.evaluate_snapshot(d))
+
+    def reset_cache(self, d):
+        lspec.forget_history()
+        state_file(d, "merge.json").unlink(missing_ok=True)
+        lspec.forget_history()
+
+    def gather_lineage(self, d):
+        with contextlib.chdir(d):
+            col = lspec.Collection(os.path.join(d, "main.html"), basis="staged")
+            ctx = lspec.gather(col, "docs: merge y", lspec.read_state("request.json"))
+            return ctx.lineage
+
+    def prime(self, d):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            return lspec._persistent_object_environment(d)
+
+    def test_fresh_process_reuse_for_gated_and_ungated_branch_commits(self):
+        for label, msg in (
+            ("gated", "docs: y" + self.GATED),
+            ("ungated", "docs: y"),
+        ):
+            with self.subTest(label):
+                d, left, right = self.merge_fixture(msg)
+                ensure_request(d)
+                self.reset_cache(d)
+                calls, cold = self.snapshot_with_calls(d)
+                merges, logs = self.lineage_calls(calls)
+                self.assertGreaterEqual(len(merges), 1, (label, calls))
+                self.assertEqual(len(logs), 1, (label, calls))
+                lspec.forget_history()
+                stored = json.loads(state_file(d, "merge.json").read_text())
+                self.assertEqual(len(stored.get(lspec._MERGE_LINEAGE_SECTION, {})), 1)
+                calls, warm = self.snapshot_with_calls(d)
+                merges, logs = self.lineage_calls(calls)
+                self.assertEqual(merges, [], (label, calls))
+                self.assertEqual(logs, [], (label, calls))
+                self.assertEqual(warm, cold, label)
+                asked = {row[0] for row in warm[0]}
+                paths = {os.path.basename(p): raw for p, raw in warm[1]}
+                self.assertIn("main.html", paths)
+                if label == "gated":
+                    self.assertIn("motor.html", paths)
+                    self.assertNotIn("described:motor.html#power", asked)
+                    self.assertNotIn("read:motor.html", asked)
+                else:
+                    self.assertNotIn("motor.html", paths)
+                    self.assertIn("described:motor.html#power", asked)
+                    self.assertIn("read:motor.html", asked)
+
+    def test_fresh_process_reuse_for_absent_and_mirrored_files(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "x", cwd=d)
+        Path(d, "extra.html").write_text(
+            '<html><body><main><h1 id="top">Extra</h1>'
+            '<p id="power">200 kW</p></main></body></html>'
+        )
+        edit(d, "main.html", "</table>", MergeLineage.SPLIT_EXTRA + "</table>")
+        commit(
+            d,
+            "docs: x extra"
+            + gated("read:main.html=read-whole", "read:extra.html=read-whole"),
+        )
+        left = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "y", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: y" + self.GATED)
+        right = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "x", cwd=d)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "y",
+            cwd=d,
+        )
+        ensure_request(d)
+        self.reset_cache(d)
+        calls, cold = self.snapshot_with_calls(d)
+        _, logs = self.lineage_calls(calls)
+        self.assertEqual(len(logs), 1, calls)
+        lspec.forget_history()
+        calls, warm = self.snapshot_with_calls(d)
+        merges, logs = self.lineage_calls(calls)
+        self.assertEqual(merges, [], calls)
+        self.assertEqual(logs, [], calls)
+        self.assertEqual(warm, cold)
+        paths = {os.path.basename(p): raw for p, raw in warm[1]}
+        self.assertIn("extra.html", paths)
+        self.assertIsNone(paths["extra.html"])
+        self.assertIn("main.html", paths)
+
+        u, m = upstream(), importer()
+        self.addCleanup(shutil.rmtree, u, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, m, ignore_errors=True)
+        rc, out = do_import(m, u)
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(m, "docs: import electrical")
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(m)
+        mbase = sh("git", "rev-parse", "HEAD", cwd=m).strip()
+        sh(*self.G, "checkout", "-q", "-b", "x", cwd=m)
+        edit(
+            m,
+            "main.html",
+            "Ethos: keep the fixture minimal.",
+            "Ethos: keep the fixture small.",
+        )
+        commit(m, "docs: x" + gated("read:main.html=read-whole"))
+        sh(*self.G, "checkout", "-q", "-b", "y", mbase, cwd=m)
+        edit(m, "main.html", "<p>Git.</p>", "<p>Git holds.</p>")
+        commit(m, "docs: y" + gated("read:main.html=read-whole"))
+        sh(*self.G, "checkout", "-q", "x", cwd=m)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "y",
+            cwd=m,
+        )
+        ensure_request(m)
+        self.reset_cache(m)
+        calls, cold = self.snapshot_with_calls(m)
+        _, logs = self.lineage_calls(calls)
+        self.assertEqual(len(logs), 1, calls)
+        lspec.forget_history()
+        calls, warm = self.snapshot_with_calls(m)
+        merges, logs = self.lineage_calls(calls)
+        self.assertEqual(merges, [], calls)
+        self.assertEqual(logs, [], calls)
+        self.assertEqual(warm, cold)
+        rels = [os.path.relpath(p, m).replace(os.sep, "/") for p, _ in warm[1]]
+        self.assertIn("main.html", rels)
+        self.assertFalse([r for r in rels if r.startswith("imports/electrical/")], rels)
+
+    def test_fresh_process_reuse_for_merge_commits(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh(*self.G, "checkout", "-q", "-b", "x", cwd=d)
+        edit(
+            d,
+            "main.html",
+            "Ethos: keep the fixture minimal.",
+            "Ethos: keep the fixture small.",
+        )
+        commit(d, "docs: x" + self.GATED)
+        sh(*self.G, "checkout", "-q", "-b", "y", base, cwd=d)
+        sh(*self.G, "checkout", "-q", "-b", "z", base, cwd=d)
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: z" + gated("read:motor.html=read-whole"))
+        sh(*self.G, "checkout", "-q", "y", cwd=d)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "docs: y merge" + gated("read:motor.html=read-whole"),
+            "z",
+            cwd=d,
+        )
+        sh(*self.G, "checkout", "-q", "x", cwd=d)
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "y",
+            cwd=d,
+        )
+        ensure_request(d)
+        self.reset_cache(d)
+        calls, cold = self.snapshot_with_calls(d)
+        _, logs = self.lineage_calls(calls)
+        self.assertEqual(len(logs), 1, calls)
+        lspec.forget_history()
+        calls, warm = self.snapshot_with_calls(d)
+        merges, logs = self.lineage_calls(calls)
+        self.assertEqual(merges, [], calls)
+        self.assertEqual(logs, [], calls)
+        self.assertEqual(warm, cold)
+        paths = {os.path.basename(p): raw for p, raw in warm[1]}
+        self.assertIn("motor.html", paths)
+        asked = {row[0] for row in warm[0]}
+        self.assertNotIn("described:motor.html#power", asked)
+
+    def test_mutable_short_and_symbolic_inputs_are_not_persisted(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        ensure_request(d)
+        self.reset_cache(d)
+        _, expected = self.snapshot_with_calls(d)
+        gitdir = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        merge_head = gitdir / "MERGE_HEAD"
+        full_text = merge_head.read_text()
+        try:
+            for label, value in (
+                ("short", right[:8]),
+                ("symbolic", "y"),
+            ):
+                with self.subTest(merge_head=label):
+                    merge_head.write_text(value + "\n")
+                    self.reset_cache(d)
+                    calls, got = self.snapshot_with_calls(d)
+                    merges, logs = self.lineage_calls(calls)
+                    self.assertTrue(
+                        any(c[:2] == ["merge-base", "HEAD"] for c in merges),
+                        (label, calls),
+                    )
+                    self.assertEqual(len(logs), 1, (label, calls))
+                    self.assertEqual(got, expected, label)
+                    with contextlib.chdir(d):
+                        lspec.flush_merges()
+                        self.assertEqual(
+                            lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}),
+                            {},
+                        )
+        finally:
+            merge_head.write_text(full_text)
+        env = self.prime(d)
+        self.assertIsNotNone(env)
+        with contextlib.chdir(d):
+            for head, other in (
+                ("HEAD", right),
+                ("x", right),
+                (left[:8], right),
+                (left, "HEAD"),
+                (left, "y"),
+                (left, right[:8]),
+            ):
+                lspec._store_merge_lineage(env, head, other, left, {"motor.html"})
+            lspec._store_merge_lineage(env, left, right, "", {"motor.html"})
+            lspec._store_merge_lineage(
+                env, left, right, "not-an-object-id", {"motor.html"}
+            )
+            self.assertEqual(
+                lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}), {}
+            )
+            self.assertIsNone(lspec._cached_merge_lineage(env, "x", right))
+            self.assertIsNone(lspec._cached_merge_lineage(env, left, right[:8]))
+
+    def test_cache_key_changes_with_head_merge_head_and_environment(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        base = sh("git", "rev-parse", left + "^", cwd=d).strip()
+        env = self.prime(d)
+        self.assertIsNotNone(env)
+        key = lspec._merge_lineage_key(env, left, right)
+        self.assertNotEqual(key, lspec._merge_lineage_key(env, base, right))
+        self.assertNotEqual(key, lspec._merge_lineage_key(env, left, base))
+        self.assertNotEqual(key, lspec._merge_lineage_key(env + "x", left, right))
+
+        ensure_request(d)
+        self.reset_cache(d)
+        _, cold = self.snapshot_with_calls(d)
+        gitdir = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        (gitdir / "MERGE_HEAD").write_text(base + "\n")
+        lspec.forget_history()
+        calls, got = self.snapshot_with_calls(d)
+        _, logs = self.lineage_calls(calls)
+        self.assertEqual(len(logs), 1, calls)
+        self.assertNotEqual(got, cold)
+        with contextlib.chdir(d):
+            self.assertEqual(
+                len(lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {})),
+                2,
+            )
+
+        other_d, other_left, other_right = self.merge_fixture(self.GATED)
+        ensure_request(other_d)
+        self.reset_cache(other_d)
+        _, other_cold = self.snapshot_with_calls(other_d)
+        lspec.forget_history()
+        sh(*self.G, "merge", "--abort", cwd=other_d)
+        sh(
+            *self.G,
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "docs: advance x",
+            cwd=other_d,
+        )
+        sh(
+            *self.G,
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-commit",
+            "y",
+            cwd=other_d,
+        )
+        calls, other_warm = self.snapshot_with_calls(other_d)
+        _, logs = self.lineage_calls(calls)
+        self.assertEqual(len(logs), 1, calls)
+        self.assertEqual(other_warm, other_cold)
+        with contextlib.chdir(other_d):
+            self.assertEqual(
+                len(lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {})),
+                2,
+            )
+
+    def test_object_environment_changes_invalidate_the_entry(self):
+        cases = ("replace", "graft", "shallow", "alternate", "env")
+        for label in cases:
+            with self.subTest(label):
+                d, left, right = self.merge_fixture(self.GATED)
+                base = sh("git", "rev-parse", left + "^", cwd=d).strip()
+                ensure_request(d)
+                self.reset_cache(d)
+                _, cold = self.snapshot_with_calls(d)
+                before = self.prime(d)
+                self.assertIsNotNone(before)
+                gitdir = Path(
+                    sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+                )
+                extra = sh(
+                    "git",
+                    "commit-tree",
+                    base + "^{tree}",
+                    "-p",
+                    base,
+                    "-m",
+                    "docs: extra",
+                    cwd=d,
+                ).strip()
+                alternate = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+                stack = contextlib.ExitStack()
+                with stack:
+                    if label == "env":
+                        stack.enter_context(
+                            mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"})
+                        )
+                    elif label == "replace":
+                        target = gitdir / "refs" / "replace" / extra
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(base + "\n")
+                    elif label == "graft":
+                        target = gitdir / "info" / "grafts"
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(extra + "\n")
+                    elif label == "shallow":
+                        (gitdir / "shallow").write_text(extra + "\n")
+                    elif label == "alternate":
+                        target = gitdir / "objects" / "info" / "alternates"
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(alternate + "\n")
+                    after = self.prime(d)
+                    self.assertNotEqual(before, after, label)
+                    calls, again = self.snapshot_with_calls(d)
+                    merges, logs = self.lineage_calls(calls)
+                    self.assertGreaterEqual(len(merges), 1, (label, calls))
+                    self.assertEqual(len(logs), 1, (label, calls))
+                    self.assertEqual(again, cold, label)
+
+    def test_unusual_environment_skips_persistence(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        ensure_request(d)
+        with mock.patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/replacement/"}):
+            self.reset_cache(d)
+            calls, cold = self.snapshot_with_calls(d)
+            _, logs = self.lineage_calls(calls)
+            self.assertEqual(len(logs), 1, calls)
+            lspec.forget_history()
+            path = state_file(d, "merge.json")
+            if path.exists():
+                self.assertEqual(
+                    json.loads(path.read_text()).get(lspec._MERGE_LINEAGE_SECTION, {}),
+                    {},
+                )
+            self.assertIsNone(self.prime(d))
+            calls, warm = self.snapshot_with_calls(d)
+            _, logs = self.lineage_calls(calls)
+            self.assertEqual(len(logs), 1, calls)
+            self.assertEqual(warm, cold)
+
+    def test_corrupt_foreign_malformed_and_oversized_entries_fall_back(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        ensure_request(d)
+        self.reset_cache(d)
+        _, cold = self.snapshot_with_calls(d)
+        lspec.forget_history()
+        path = state_file(d, "merge.json")
+        valid = path.read_text()
+        data = json.loads(valid)
+        entry_key = next(iter(data[lspec._MERGE_LINEAGE_SECTION]))
+
+        def wrong_digest(payload):
+            payload["digest"] = "0" * 64
+
+        def malformed(payload):
+            bad = {"base": "not-an-object-id", "ungated": "not-a-list"}
+            payload["data"] = bad
+            payload["digest"] = lspec._pdigest([entry_key, bad])
+
+        def foreign_tool(payload, whole):
+            whole["tool"] = "other-tool"
+
+        def oversized(payload):
+            bad = {
+                "base": payload["data"]["base"],
+                "ungated": ["x" * 512 for _ in range(400)],
+            }
+            payload["data"] = bad
+            payload["digest"] = lspec._pdigest([entry_key, bad])
+
+        for label, mutate in (
+            ("wrong digest", wrong_digest),
+            ("malformed payload", malformed),
+            ("foreign tool", foreign_tool),
+            ("oversized entry", oversized),
+        ):
+            with self.subTest(label):
+                lspec.forget_history()
+                whole = json.loads(valid)
+                entry = whole[lspec._MERGE_LINEAGE_SECTION][entry_key]
+                if label == "foreign tool":
+                    mutate(entry, whole)
+                else:
+                    mutate(entry)
+                path.write_text(json.dumps(whole))
+                calls, got = self.snapshot_with_calls(d)
+                _, logs = self.lineage_calls(calls)
+                self.assertEqual(len(logs), 1, (label, calls))
+                self.assertEqual(got, cold, label)
+        with self.subTest("corrupt json"):
+            lspec.forget_history()
+            path.write_text("{")
+            calls, got = self.snapshot_with_calls(d)
+            merges, logs = self.lineage_calls(calls)
+            self.assertGreaterEqual(len(merges), 1, calls)
+            self.assertEqual(len(logs), 1, calls)
+            self.assertEqual(got, cold)
+
+    def test_write_failure_cannot_change_answers(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        ensure_request(d)
+        self.reset_cache(d)
+        real_write = lspec.write_json
+
+        def fail_merge(path, data):
+            if os.path.basename(str(path)) == "merge.json":
+                raise OSError("no")
+            return real_write(path, data)
+
+        with mock.patch.object(lspec, "write_json", side_effect=fail_merge):
+            calls, cold = self.snapshot_with_calls(d)
+            lspec.flush_merges()
+            lspec.forget_history()
+        self.assertFalse(state_file(d, "merge.json").exists())
+        calls, warm = self.snapshot_with_calls(d)
+        merges, logs = self.lineage_calls(calls)
+        self.assertGreaterEqual(len(merges), 1, calls)
+        self.assertEqual(len(logs), 1, calls)
+        self.assertEqual(warm, cold)
+
+    def test_errors_and_unreadable_history_are_not_persisted(self):
+        d, left, right = self.merge_fixture(self.GATED)
+        ensure_request(d)
+        real = lspec.subprocess.run
+        self.reset_cache(d)
+
+        def fail_merge_base(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:2] == ["git", "merge-base"]:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=fail_merge_base):
+            self.assertEqual(self.gather_lineage(d), {})
+        with contextlib.chdir(d):
+            lspec.flush_merges()
+            self.assertEqual(
+                lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}), {}
+            )
+
+        self.reset_cache(d)
+
+        def fail_log(cmd, *a, **k):
+            if (
+                isinstance(cmd, (list, tuple))
+                and cmd[:2] == ["git", "log"]
+                and "--diff-merges=first-parent" in cmd
+            ):
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=fail_log):
+            self.assertEqual(self.gather_lineage(d), {})
+        with contextlib.chdir(d):
+            lspec.flush_merges()
+            self.assertEqual(
+                lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}), {}
+            )
+
+        self.reset_cache(d)
+
+        def empty_base(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:2] == ["git", "merge-base"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=empty_base):
+            self.gather_lineage(d)
+        with contextlib.chdir(d):
+            lspec.flush_merges()
+            self.assertEqual(
+                lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}), {}
+            )
+
+        self.reset_cache(d)
+        gitdir = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        (gitdir / "MERGE_HEAD").unlink()
+        self.assertEqual(self.gather_lineage(d), {})
+        with contextlib.chdir(d):
+            lspec.flush_merges()
+            self.assertEqual(
+                lspec.merge_store().get(lspec._MERGE_LINEAGE_SECTION, {}), {}
+            )
+
+
 class ParallelClaims(unittest.TestCase):
     """The claim gate (parallel.html#dl-par-claim) holds only obligations pending
     before the commit. One a commit reopens by changing evidence an assessment
@@ -20298,9 +21052,7 @@ lspec.flush_merges()
         )
         results = []
         for query in queries:
-            r = subprocess.run(
-                ["git", *query], cwd=d, capture_output=True, text=True
-            )
+            r = subprocess.run(["git", *query], cwd=d, capture_output=True, text=True)
             result = {
                 "returncode": r.returncode,
                 "stdout": r.stdout,
@@ -20316,8 +21068,7 @@ lspec.flush_merges()
             object_env = lspec._persistent_object_environment(d)
         self.assertIsNotNone(object_env)
         keys = [
-            lspec._ancestry_cache_key(object_env, tuple(query))
-            for query in queries
+            lspec._ancestry_cache_key(object_env, tuple(query)) for query in queries
         ]
         self.assertNotEqual(keys[0], keys[1])
 
@@ -20420,9 +21171,7 @@ lspec.flush_merges()
             self.assertIsInstance(entry, dict, key)
             self.assertEqual(set(entry), {"data", "digest"}, key)
             self.assertIsInstance(entry["data"], dict, key)
-            self.assertEqual(
-                entry["digest"], lspec._pdigest([key, entry["data"]]), key
-            )
+            self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]), key)
         present = [key for key in keys if key in ancestry]
         self.assertTrue(present)
         for key, expected in zip(keys, results):
@@ -20471,9 +21220,7 @@ lspec.flush_merges()
         rebuilt = json.loads(cache.read_text(encoding="utf-8"))
         self.assertIn(missing, rebuilt["ancestry"])
         for key, entry in rebuilt["ancestry"].items():
-            self.assertEqual(
-                entry["digest"], lspec._pdigest([key, entry["data"]]), key
-            )
+            self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]), key)
 
 
 class TreeListingBatch(unittest.TestCase):

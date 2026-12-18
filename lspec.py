@@ -17305,6 +17305,60 @@ def par_owed(sc, parents, tree):
 
 _PAR_ACTIVE_CACHE = {}  # (cwd, env, shallow fingerprint, full oid) -> bool
 _PAR_ACTIVE_LANDING_RE = re.compile(rb"(?m)^Reconciled: landing-v1 ")
+_PAR_ACTIVE_SCHEMA = "par-active-v1"
+_PAR_ACTIVE_LIMIT = 512
+_PAR_ACTIVE_BYTES = 64
+
+
+def _valid_par_active_payload(data):
+    """The stored boolean for the exact shape, else None; never guesses at
+    another type, an extra field or an oversized payload."""
+    if not isinstance(data, dict) or set(data) != {"active"}:
+        return None
+    active = data["active"]
+    if type(active) is not bool:
+        return None
+    try:
+        if _merge_payload_size(data) > _PAR_ACTIVE_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return active
+
+
+def _cached_par_active(object_env, parent):
+    if object_env is None:
+        return None
+    try:
+        data = cached_merge_part(
+            "par_active",
+            _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    return _valid_par_active_payload(data)
+
+
+def _store_par_active(object_env, parent, active):
+    if (
+        object_env is None
+        or not isinstance(parent, str)
+        or not _FULL_OID_RE.fullmatch(parent)
+        or type(active) is not bool
+    ):
+        return
+    data = {"active": active}
+    if _valid_par_active_payload(data) is None:
+        return
+    try:
+        store_merge_part(
+            "par_active",
+            _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
+            data,
+            _PAR_ACTIVE_LIMIT,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
 
 
 def _par_active_legacy(parent):
@@ -17371,13 +17425,20 @@ def par_active(parents):
     parent = parents[0]
     cwd, env = os.getcwd(), _repo_env_tag()
     cache_key = None
-    if isinstance(parent, str) and _FULL_OID_RE.fullmatch(parent):
+    object_env = None
+    full_oid = isinstance(parent, str) and bool(_FULL_OID_RE.fullmatch(parent))
+    if full_oid:
         facts = _REPO_FACTS.get((cwd, env))
         shallow_path = facts.get("shallow_path") if facts else None
         shallow = _stat_fp(shallow_path or os.path.join(cwd, ".git", "shallow"))
         cache_key = (cwd, env, shallow, parent)
         if cache_key in _PAR_ACTIVE_CACHE:
             return _PAR_ACTIVE_CACHE[cache_key]
+        object_env = _persistent_object_environment(cwd)
+        cached = _cached_par_active(object_env, parent)
+        if cached is not None:
+            _PAR_ACTIVE_CACHE[cache_key] = cached
+            return cached
     history = _par_active_history(parent)
     if history is None:
         active = _par_active_legacy(parent)
@@ -17387,6 +17448,8 @@ def par_active(parents):
         active = bool(_pgit("ls-tree", "--full-tree", parent, "--", PAR_ARCHIVE))
     if cache_key is not None:
         _PAR_ACTIVE_CACHE[cache_key] = active
+    if full_oid and history is not None:
+        _store_par_active(object_env, parent, active)
     return active
 
 

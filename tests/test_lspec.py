@@ -19439,7 +19439,7 @@ class ProcessQueryReuse(unittest.TestCase):
 class AncestryQueryMemo(unittest.TestCase):
     """Repeated merge-base queries over immutable full object ids reuse one
     process-local answer; mutable refs, short names, symbolic names and errors
-    are re-run with exact return/raise behavior."""
+    are re-run with exact return/raise behavior. Persistent answers add L2."""
 
     G = (
         "git",
@@ -19585,6 +19585,285 @@ class AncestryQueryMemo(unittest.TestCase):
                 lspec._pgit("merge-base", "--all", base, main_two, check=False)
                 lspec._pgit("merge-base", "--all", base, main_two, check=False)
             self.assertEqual(self.count(calls, "merge-base", "--all"), 2)
+
+    def cache_path(self, d):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        return Path(gd, "lspec", "merge.json")
+
+    def prime_facts(self, d):
+        """A fresh CLI process has bundled repository facts by the time a
+        merge-base query runs; establish them without counting Git calls."""
+        with contextlib.chdir(d):
+            lspec._repo_facts(d)
+
+    def merge_query(self, d, *args):
+        with contextlib.chdir(d):
+            return lspec._pgit(*args, check=False)
+
+    def test_persistent_full_oid_answers_reuse_across_fresh_processes(self):
+        d, base, _, main_two, side = self.make_repo()
+        queries = (
+            ("merge-base", "--is-ancestor", base, main_two),
+            ("merge-base", "--is-ancestor", main_two, base),
+            ("merge-base", "--all", base, side),
+            ("merge-base", base, side),
+        )
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            cold = [self.merge_query(d, *query) for query in queries]
+            self.assertEqual([r.returncode for r in cold], [0, 1, 0, 0])
+            lspec.forget_history()  # flush merge.json, then drop every memo
+            self.assertTrue(self.cache_path(d).exists())
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                warm = [self.merge_query(d, *query) for query in queries]
+        self.assertEqual(calls, [])
+        self.assertEqual(self.count(calls, "merge-base"), 0)
+        for before, after in zip(cold, warm):
+            self.assertEqual(before.args, after.args)
+            self.assertEqual(before.returncode, after.returncode)
+            self.assertEqual(before.stdout, after.stdout)
+            self.assertEqual(before.stderr, after.stderr)
+
+    def test_mutable_short_and_symbolic_names_are_not_persisted(self):
+        d, base, _, main_two, _ = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                for _ in range(2):
+                    self.merge_query(
+                        d, "merge-base", "--is-ancestor", base[:8], main_two
+                    )
+                    self.merge_query(d, "merge-base", "--is-ancestor", "HEAD", main_two)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 4)
+            self.assertEqual(lspec.merge_store().get("ancestry", {}), {})
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                self.merge_query(d, "merge-base", "--is-ancestor", base[:8], main_two)
+                self.merge_query(d, "merge-base", "--is-ancestor", "HEAD", main_two)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 2)
+        path = self.cache_path(d)
+        if path.exists():
+            self.assertEqual(json.loads(path.read_text()).get("ancestry", {}), {})
+
+    def test_error_answers_are_not_persisted_and_a_later_real_call_works(self):
+        d, base, _, main_two, _ = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            calls = []
+            real = lspec.subprocess.run
+
+            def failed(cmd, *a, **k):
+                if isinstance(cmd, (list, tuple)) and cmd[:3] == [
+                    "git",
+                    "merge-base",
+                    "--is-ancestor",
+                ]:
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+                return real(cmd, *a, **k)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=failed):
+                first = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+                second = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+            self.assertEqual((first.returncode, second.returncode), (128, 128))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(lspec.merge_store().get("ancestry", {}), {})
+            patch, calls = self.call_spy()
+            with patch:
+                real_result = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+            self.assertEqual(real_result.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                warm = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+            self.assertEqual(warm.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+
+    def test_corrupt_foreign_and_malformed_entries_fall_back(self):
+        d, base, _, main_two, _ = self.make_repo()
+        query = ("merge-base", "--is-ancestor", base, main_two)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            expected = self.merge_query(d, *query)
+            self.assertEqual(expected.returncode, 0)
+            lspec.forget_history()
+        path = self.cache_path(d)
+        valid = path.read_text()
+        entry_key = next(iter(json.loads(valid)["ancestry"]))
+
+        def wrong_digest(data):
+            data["ancestry"][entry_key]["digest"] = "0" * 64
+
+        def malformed(data):
+            payload = dict(returncode=0, stdout="not-an-object\n", stderr="")
+            data["ancestry"][entry_key]["data"] = payload
+            data["ancestry"][entry_key]["digest"] = lspec._pdigest([entry_key, payload])
+
+        def foreign_tool(data):
+            data["tool"] = "other-tool"
+
+        for label, mutate, raw in (
+            ("corrupt", None, "{"),
+            ("wrong digest", wrong_digest, None),
+            ("malformed shape", malformed, None),
+            ("foreign tool", foreign_tool, None),
+        ):
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                if raw is not None:
+                    path.write_text(raw)
+                else:
+                    data = json.loads(valid)
+                    mutate(data)
+                    path.write_text(json.dumps(data))
+                with contextlib.chdir(d):
+                    self.prime_facts(d)
+                    patch, calls = self.call_spy()
+                    with patch:
+                        result = self.merge_query(d, *query)
+                self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
+                self.assertEqual(result.returncode, expected.returncode)
+                self.assertEqual(result.stdout, expected.stdout)
+                self.assertEqual(result.stderr, expected.stderr)
+
+    def test_persistent_write_failure_cannot_change_answers(self):
+        d, base, _, main_two, _ = self.make_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                cold = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+                lspec.flush_merges()  # best effort, never raises
+            self.assertEqual(cold.returncode, 0)
+            lspec.forget_history()
+            self.prime_facts(d)
+            again = self.merge_query(d, "merge-base", "--is-ancestor", base, main_two)
+        self.assertEqual(again.returncode, cold.returncode)
+        self.assertEqual(again.stdout, cold.stdout)
+        self.assertEqual(again.stderr, cold.stderr)
+
+    def _snapshot_ancestry(self, d, base, main_two):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertEqual(
+                self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                ).returncode,
+                0,
+            )
+            lspec.forget_history()
+
+    def _invalidation_reruns(self, d, base, main_two):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            patch, calls = self.call_spy()
+            with patch:
+                result = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+        self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
+        self.assertIn(result.returncode, (0, 1))
+
+    def test_replace_ref_change_invalidates_persistent_answer(self):
+        d, base, _, main_two, _ = self.make_repo()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        path = gd / "refs" / "replace" / main_two
+        self._snapshot_ancestry(d, base, main_two)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_text(base + "\n")
+            self._invalidation_reruns(d, base, main_two)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_graft_file_change_invalidates_persistent_answer(self):
+        d, base, _, main_two, _ = self.make_repo()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        path = gd / "info" / "grafts"
+        self._snapshot_ancestry(d, base, main_two)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_text(main_two + "\n")
+            self._invalidation_reruns(d, base, main_two)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_shallow_file_change_invalidates_persistent_answer(self):
+        d, base, _, main_two, _ = self.make_repo()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        path = gd / "shallow"
+        self._snapshot_ancestry(d, base, main_two)
+        try:
+            path.write_text(main_two + "\n")
+            self._invalidation_reruns(d, base, main_two)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_alternates_change_invalidates_persistent_answer(self):
+        d, base, _, main_two, _ = self.make_repo()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        alternate = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+        path = gd / "objects" / "info" / "alternates"
+        self._snapshot_ancestry(d, base, main_two)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_text(str(alternate) + "\n")
+            self._invalidation_reruns(d, base, main_two)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_relevant_environment_change_invalidates_persistent_answer(self):
+        d, base, _, main_two, _ = self.make_repo()
+        self._snapshot_ancestry(d, base, main_two)
+        with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+            self._invalidation_reruns(d, base, main_two)
+
+    def test_unusual_replace_namespace_skips_persistence(self):
+        d, base, _, main_two, _ = self.make_repo()
+        with mock.patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/replacement/"}):
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                self.prime_facts(d)
+                result = self.merge_query(
+                    d, "merge-base", "--is-ancestor", base, main_two
+                )
+                self.assertEqual(result.returncode, 0)
+                lspec.flush_merges()
+                self.assertEqual(lspec.merge_store().get("ancestry", {}), {})
+                lspec.forget_history()
+                self.prime_facts(d)
+                patch, calls = self.call_spy()
+                with patch:
+                    again = self.merge_query(
+                        d, "merge-base", "--is-ancestor", base, main_two
+                    )
+            self.assertEqual(again.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
 
 
 class TreeListingBatch(unittest.TestCase):

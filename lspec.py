@@ -1018,6 +1018,17 @@ _IMMUTABLE_PEEL_RE = re.compile(
     r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\^\{commit\}|\^\{tree\})"
 )
 _MERGE_BASE_MEMO = {}  # (cwd, env, args) -> (rc, stdout, stderr): full OIDs only
+_ANCESTRY_OBJECT_ENV = {}  # (cwd, env) -> persistent ancestry identity
+
+_ANCESTRY_SCHEMA = "ancestry-v1"
+_ANCESTRY_LIMIT = 256
+_ANCESTRY_ALTERNATE_DEPTH = 8
+_ANCESTRY_ALTERNATE_LIMIT = 32
+
+
+class _AncestryIdentityUnknown(Exception):
+    """The object environment cannot be identified safely; persistent
+    ancestry answers are skipped for this query."""
 
 
 def _merge_base_args_cacheable(args):
@@ -1037,26 +1048,285 @@ def _merge_base_args_cacheable(args):
     )
 
 
+def _ancestry_result_valid(args, result):
+    """True only for a definitive, well-formed merge-base answer. Errors,
+    missing objects, empty output and any output that is not one full object
+    id (or a list of them for --all) are never stored; stderr must be empty so
+    a warning is re-run rather than replayed from another process."""
+    if not isinstance(result, dict):
+        return False
+    rc = result.get("returncode")
+    out = result.get("stdout")
+    err = result.get("stderr")
+    if not isinstance(rc, int) or not isinstance(out, str) or not isinstance(err, str):
+        return False
+    if err:
+        return False
+    if args[1] == "--is-ancestor":
+        return rc in (0, 1) and out == ""
+    if rc != 0:
+        return False
+    lines = out.splitlines()
+    if not lines:
+        return False
+    if args[1] == "--all":
+        return all(_FULL_OID_RE.fullmatch(line) for line in lines)
+    return len(args) == 3 and len(lines) == 1 and bool(_FULL_OID_RE.fullmatch(lines[0]))
+
+
+def _ancestry_file_fp(path):
+    """A strong identity for PATH: its bytes' sha256, None when absent. An
+    existing but unreadable file is not guessed at."""
+    try:
+        return file_sha256(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _AncestryIdentityUnknown(str(exc)) from exc
+
+
+def _ancestry_replace_identity(common):
+    """The effective replace-ref state: the namespace, whether replacements
+    are disabled, loose refs and packed-refs. A namespace other than the
+    default is refused rather than guessed at; refs/replace and packed-refs
+    are read directly, so this adds no Git process."""
+    base = os.environ.get("GIT_REPLACE_REF_BASE")
+    if base is not None:
+        base = base.strip().rstrip("/")
+        if base != "refs/replace":
+            raise _AncestryIdentityUnknown("unusual replace-ref namespace")
+    disabled = "GIT_NO_REPLACE_OBJECTS" in os.environ
+    if disabled:
+        return dict(disabled=True)
+    parts = []
+    root = os.path.join(common, "refs", "replace")
+    if os.path.lexists(root) and not os.path.isdir(root):
+        raise _AncestryIdentityUnknown("replace refs path is not a directory")
+    if os.path.isdir(root):
+
+        def _ref_walk_error(exc):
+            raise _AncestryIdentityUnknown(str(exc))
+
+        try:
+            for here, dirs, files in os.walk(root, onerror=_ref_walk_error):
+                dirs.sort()
+                files.sort()
+                for name in files:
+                    path = os.path.join(here, name)
+                    try:
+                        with open(path, "rb") as f:
+                            data = f.read()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        raise _AncestryIdentityUnknown(str(exc)) from exc
+                    text = data.decode("ascii", "surrogateescape").strip()
+                    if not _FULL_OID_RE.fullmatch(text):
+                        raise _AncestryIdentityUnknown("non-object replace ref")
+                    parts.append(
+                        (
+                            os.path.relpath(path, root),
+                            f"{_stat_fp(path)}",
+                            hashlib.sha256(data).hexdigest(),
+                        )
+                    )
+        except OSError as exc:
+            raise _AncestryIdentityUnknown(str(exc)) from exc
+    packed = _ancestry_file_fp(os.path.join(common, "packed-refs"))
+    return dict(disabled=False, loose=tuple(parts), packed=packed)
+
+
+def _ancestry_object_dir(path, depth, seen):
+    """The identity of one object directory and, recursively and within a
+    bound, every alternate it names. Cycles stop at the first repeat; the
+    walk is bounded so an unusual chain is refused, not followed forever."""
+    real = os.path.realpath(path)
+    if real in seen:
+        return dict(path=path, real=real, cycle=True)
+    if depth > _ANCESTRY_ALTERNATE_DEPTH or len(seen) >= _ANCESTRY_ALTERNATE_LIMIT:
+        raise _AncestryIdentityUnknown("alternate object-directory walk too large")
+    seen.add(real)
+    info = os.path.join(path, "info", "alternates")
+    fp = _ancestry_file_fp(info)
+    entries = []
+    if fp is not None:
+        try:
+            with open(info, encoding="utf-8", errors="surrogateescape") as f:
+                lines = f.read().splitlines()
+        except OSError as exc:
+            raise _AncestryIdentityUnknown(str(exc)) from exc
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('"'):
+                # Git's C-style quoting is not worth guessing at: an
+                # alternate we cannot resolve safely is refused.
+                raise _AncestryIdentityUnknown("quoted alternates path")
+            target = line
+            if not os.path.isabs(target):
+                target = os.path.join(path, target)
+            entries.append(_ancestry_object_dir(target, depth + 1, seen))
+    return dict(
+        path=path,
+        real=real,
+        directory=os.path.isdir(path),
+        alternates=fp,
+        entries=entries,
+    )
+
+
+def _ancestry_object_identity(common, cwd):
+    """GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES and every
+    objects/info/alternates reachable from them, read without a Git process."""
+    objdir = os.environ.get("GIT_OBJECT_DIRECTORY")
+    root = (
+        os.path.abspath(os.path.join(cwd, objdir))
+        if objdir
+        else os.path.join(common, "objects")
+    )
+    seen = set()
+    primary = _ancestry_object_dir(root, 0, seen)
+    alternates = []
+    for entry in os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "").split(
+        os.pathsep
+    ):
+        entry = entry.strip()
+        if entry:
+            alternates.append(
+                _ancestry_object_dir(os.path.abspath(os.path.join(cwd, entry)), 0, seen)
+            )
+    return dict(primary=primary, alternates=alternates)
+
+
+def _ancestry_object_environment(target):
+    """The identity a persistent full-OID merge-base answer is valid under,
+    or None when it cannot be established safely. Uses only bundled repo
+    facts, direct file reads, stat and shutil.which: the ordinary cacheable
+    path never adds a Git process."""
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    if facts is None or not facts.get("object_format") or not facts.get("common"):
+        return None
+    if os.environ.get("GIT_NAMESPACE"):
+        return None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    try:
+        common = os.path.abspath(facts["common"])
+        git_real = os.path.realpath(git_bin)
+        shallow_path = os.environ.get("GIT_SHALLOW_FILE")
+        shallow_path = (
+            os.path.abspath(os.path.join(target, shallow_path))
+            if shallow_path
+            else facts.get("shallow_path") or os.path.join(common, "shallow")
+        )
+        identity = dict(
+            schema=_ANCESTRY_SCHEMA,
+            platform=sys.platform,
+            root=(facts["root"], os.path.realpath(facts["root"])),
+            gitdir=(facts["gitdir"], os.path.realpath(facts["gitdir"])),
+            common=(
+                common,
+                os.path.realpath(common),
+            ),
+            format=facts["object_format"],
+            replace=_ancestry_replace_identity(common),
+            grafts=(
+                _ancestry_file_fp(
+                    os.path.abspath(os.path.join(target, os.environ["GIT_GRAFT_FILE"]))
+                    if os.environ.get("GIT_GRAFT_FILE")
+                    else os.path.join(facts["gitdir"], "info", "grafts")
+                ),
+                _ancestry_file_fp(os.path.join(facts["gitdir"], "info", "grafts")),
+                _ancestry_file_fp(os.path.join(common, "info", "grafts")),
+            ),
+            shallow=(
+                facts.get("shallow"),
+                _ancestry_file_fp(shallow_path),
+            ),
+            objects=_ancestry_object_identity(common, target),
+            git=(git_bin, _stat_fp(git_bin), git_real, _stat_fp(git_real)),
+            env=env,
+            extra=(
+                os.environ.get("GIT_EXEC_PATH"),
+                os.environ.get("GIT_CONFIG"),
+                os.environ.get("GIT_GRAFT_FILE"),
+                os.environ.get("GIT_REPLACE_REF_BASE"),
+                os.environ.get("GIT_SHALLOW_FILE"),
+            ),
+        )
+        return _pdigest(identity)
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return None
+
+
+def _ancestry_cache_key(object_env, args):
+    return "\0".join((_ANCESTRY_SCHEMA, object_env, *args))
+
+
 def _merge_base_run(args, cwd=None):
     """Run a cacheable merge-base query once per process for the same cwd,
     repository environment and immutable operands. Only definitive answers are
     cached: 0 or 1 for --is-ancestor, 0 for --all and plain merge-base; errors
-    are re-run and preserve their original result and stderr."""
+    are re-run and preserve their original result and stderr. L1 is this
+    process; L2 is the bounded ancestry section of merge.json, valid under the
+    full object-environment identity and skipped when that identity cannot be
+    established without a Git process."""
     if not _merge_base_args_cacheable(args):
         return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
     target = os.path.abspath(cwd) if cwd else os.getcwd()
-    key = (target, _repo_env_tag(), tuple(args))
+    env = _repo_env_tag()
+    key = (target, env, tuple(args))
     cached = _MERGE_BASE_MEMO.get(key)
     if cached is not None:
         return subprocess.CompletedProcess(
             ["git", *args], cached[0], cached[1], cached[2]
         )
+    object_env = None
+    if target == os.path.abspath(os.getcwd()):
+        # merge.json lives under the current checkout's git dir; reading it
+        # through another cwd could add a discovery process.
+        object_env = _ANCESTRY_OBJECT_ENV.get((target, env))
+        if object_env is None:
+            try:
+                object_env = _ancestry_object_environment(target)
+            except Exception:
+                # A cache identity must never break the query it describes.
+                object_env = None
+            if object_env is not None:
+                _ANCESTRY_OBJECT_ENV[(target, env)] = object_env
+    if object_env is not None:
+        try:
+            data = cached_merge_part(
+                "ancestry", _ancestry_cache_key(object_env, tuple(args))
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            data = None
+        if _ancestry_result_valid(args, data):
+            result = (data["returncode"], data["stdout"], data["stderr"])
+            _MERGE_BASE_MEMO[key] = result
+            return subprocess.CompletedProcess(["git", *args], *result)
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
-    definitive = (
-        r.returncode in (0, 1) if args[1] == "--is-ancestor" else r.returncode == 0
-    )
+    data = dict(returncode=r.returncode, stdout=r.stdout, stderr=r.stderr)
+    definitive = _ancestry_result_valid(args, data)
     if definitive:
         _MERGE_BASE_MEMO[key] = (r.returncode, r.stdout, r.stderr)
+        if object_env is not None:
+            try:
+                store_merge_part(
+                    "ancestry",
+                    _ancestry_cache_key(object_env, tuple(args)),
+                    data,
+                    _ANCESTRY_LIMIT,
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                pass
     return r
 
 
@@ -1452,6 +1722,7 @@ def forget_discovery():
         _OBJECT_EXISTS,
         _OBJECT_RESOLUTIONS,
         _MERGE_BASE_MEMO,
+        _ANCESTRY_OBJECT_ENV,
         _WRITE_TREES,
     ):
         memo.clear()
@@ -2938,20 +3209,26 @@ def merge_key(main, head, roots):
     return "\0".join((main, par_object_environment_tag(), head, *roots))
 
 
-def merge_part(section, key, limit, build):
-    """Cache a JSON history fragment independently of the candidate. Verify
-    the payload before reuse: losing an event could hide an obligation."""
+def _merge_entries(section):
     store = merge_store()
     entries = store.get(section)
     if not isinstance(entries, dict):
         entries = store[section] = {}
+    return entries
+
+
+def _verified_merge_entry(entries, key):
     entry = entries.get(key)
     if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
         if entry.get("digest") == _pdigest([key, entry["data"]]):
-            # Keep a parent used in this walk when adding the staged tree.
-            entries[key] = entries.pop(key)
-            return entry["data"]
-    data = build()
+            return entry
+    return None
+
+
+def store_merge_part(section, key, data, limit):
+    """Record DATA for SECTION/KEY, replacing any entry that did not verify.
+    Bounded to LIMIT entries; dropping one costs a rebuild, never an answer."""
+    entries = _merge_entries(section)
     entries[key] = dict(data=data, digest=_pdigest([key, data]))
     while len(entries) > limit:
         entries.pop(next(iter(entries)))
@@ -2959,16 +3236,25 @@ def merge_part(section, key, limit, build):
     return data
 
 
+def merge_part(section, key, limit, build):
+    """Cache a JSON history fragment independently of the candidate. Verify
+    the payload before reuse: losing an event could hide an obligation."""
+    entries = _merge_entries(section)
+    entry = _verified_merge_entry(entries, key)
+    if entry is not None:
+        # Keep a parent used in this walk when adding the staged tree.
+        entries[key] = entries.pop(key)
+        return entry["data"]
+    return store_merge_part(section, key, build(), limit)
+
+
 def cached_merge_part(section, key):
     """The verified payload merge_part would reuse for KEY, else None."""
     entries = merge_store().get(section)
     if not isinstance(entries, dict):
         return None
-    entry = entries.get(key)
-    if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
-        if entry.get("digest") == _pdigest([key, entry["data"]]):
-            return entry["data"]
-    return None
+    entry = _verified_merge_entry(entries, key)
+    return entry["data"] if entry is not None else None
 
 
 def cached_merge_scan(key):
@@ -17282,6 +17568,7 @@ def _invalidate_par_refs():
     global _PAR_OBJECT_ENV
     _PAR_REFS_CACHE.clear()
     _MERGE_BASE_MEMO.clear()
+    _ANCESTRY_OBJECT_ENV.clear()
     _PAR_OBJECT_ENV = None
 
 

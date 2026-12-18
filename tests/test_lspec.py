@@ -22214,6 +22214,357 @@ class TreeListingBatch(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class StagedDiffFusion(unittest.TestCase):
+    """staged_names and staged_hunks share one fused raw+U0 diff process per
+    candidate while preserving exact baseline diff and fallback behavior."""
+
+    def setUp(self):
+        needs_git()
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def make_repo(self, files=None):
+        d = tempfile.mkdtemp(prefix="lspec-staged-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", cwd=d)
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+        for name, data in (files or {}).items():
+            self.write_file(d, name, data)
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-qm", "seed", cwd=d)
+        return d
+
+    def write_file(self, d, name, data):
+        p = Path(d, name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            p.write_bytes(data)
+        else:
+            p.write_text(data, encoding="utf-8")
+
+    def gitc(self, d, *args):
+        return subprocess.run(
+            ["git", *args], cwd=d, capture_output=True, text=True, check=False
+        )
+
+    def baseline(self, d):
+        """The previous two-command staged names and hunks baseline."""
+        names = [
+            n
+            for n in lspec.git(
+                "diff", "--cached", "--name-only", "-z", "HEAD", cwd=d
+            ).split("\0")
+            if n
+        ]
+        out = (
+            lspec.git(
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-color",
+                "HEAD",
+                "--",
+                *names,
+                cwd=d,
+            )
+            if names
+            else ""
+        )
+        headers = {f"diff --git a/{n} b/{n}": n for n in names}
+        hunks, current = {}, None
+        for line in out.splitlines(keepends=True):
+            if line.startswith("diff --git "):
+                current = headers.get(line.rstrip("\n"))
+                if current is not None:
+                    hunks[current] = ""
+                continue
+            if current is not None:
+                hunks[current] += line
+        for n in names:
+            if n not in hunks:
+                hunks[n] = lspec.git(
+                    "diff", "--cached", "-U0", "--no-color", "HEAD", "--", n, cwd=d
+                )
+        return names, hunks
+
+    def assert_matches_baseline(self, d, requested=None, names_first=True):
+        names, hunks = self.baseline(d)
+        paths = list(names if requested is None else requested)
+        lspec.forget_history()
+        if names_first:
+            got_names = lspec.staged_names(d)
+            got_hunks = lspec.staged_hunks(d, paths)
+        else:
+            got_hunks = lspec.staged_hunks(d, paths)
+            got_names = lspec.staged_names(d)
+        self.assertEqual(got_names, names)
+        self.assertEqual(got_hunks, {p: hunks.get(p, "") for p in paths})
+        return got_names, got_hunks
+
+    @contextlib.contextmanager
+    def diff_spy(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *args, **kwargs):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(x) for x in a[1:]])
+            return real(a, *args, **kwargs)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def diff_calls(self, calls):
+        return [c for c in calls if "diff" in c]
+
+    def test_names_and_hunks_match_baseline_for_staged_shapes(self):
+        with self.subTest("ordinary added deleted mode binary"):
+            d = self.make_repo(
+                {
+                    "edit.txt": "one\ntwo\n",
+                    "delete.txt": "gone\n",
+                    "mode.sh": "#!/bin/sh\n",
+                    "bin.dat": b"\x00\x01\x02",
+                    "sp ace \u00e9.txt": "cold\n",
+                    "unchanged.txt": "same\n",
+                }
+            )
+            self.write_file(d, "edit.txt", "one\nTWO\n")
+            self.write_file(d, "sp ace \u00e9.txt", "cold\nhot\n")
+            self.write_file(d, "added.txt", "new\n")
+            self.write_file(d, "bin.dat", b"\x00\x01\x03")
+            os.remove(Path(d, "delete.txt"))
+            sh("git", "add", "-A", cwd=d)
+            sh("git", "update-index", "--chmod=+x", "mode.sh", cwd=d)
+            names, _ = self.baseline(d)
+            _, hunks = self.assert_matches_baseline(
+                d,
+                requested=names + ["unchanged.txt", "missing.txt"],
+                names_first=False,
+            )
+            self.assertEqual(hunks["unchanged.txt"], "")
+            self.assertEqual(hunks["missing.txt"], "")
+            self.assertIn("+TWO", hunks["edit.txt"])
+            self.assertIn("+hot", hunks["sp ace \u00e9.txt"])
+            self.assertIn("Binary files", hunks["bin.dat"])
+            self.assertIn("new mode 100755", hunks["mode.sh"])
+
+        with self.subTest("type change"):
+            d = self.make_repo({"t.txt": "target\n"})
+            oid = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=b"link-target",
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
+            sh("git", "update-index", "--cacheinfo", f"120000,{oid},t.txt", cwd=d)
+            names, hunks = self.assert_matches_baseline(d)
+            self.assertEqual(names, ["t.txt"])
+            self.assertIn("new file mode 120000", hunks["t.txt"])
+
+        with self.subTest("rename"):
+            d = self.make_repo({"old.txt": "one\ntwo\n", "old2.txt": "alpha\nbeta\n"})
+            os.rename(Path(d, "old.txt"), Path(d, "new name.txt"))
+            self.write_file(d, "new name.txt", "one\nTWO\n")
+            os.rename(Path(d, "old2.txt"), Path(d, "new2.txt"))
+            sh("git", "add", "-A", cwd=d)
+            names, hunks = self.assert_matches_baseline(d)
+            self.assertEqual(set(names), {"new name.txt", "new2.txt"})
+            self.assertIn("+TWO", hunks["new name.txt"])
+            self.assertIn("+alpha", hunks["new2.txt"])
+
+        with self.subTest("copy with diff.renames=copies"):
+            d = self.make_repo({"src.txt": "hello\nworld\nlong source line\n"})
+            sh("git", "config", "diff.renames", "copies", cwd=d)
+            shutil.copy(Path(d, "src.txt"), Path(d, "dst.txt"))
+            self.write_file(d, "src.txt", "hello\nworld\nlong source line\nchanged\n")
+            sh("git", "add", "-A", cwd=d)
+            names, hunks = self.assert_matches_baseline(d)
+            self.assertEqual(names, ["dst.txt", "src.txt"])
+            self.assertIn("+hello", hunks["dst.txt"])
+            self.assertIn("+changed", hunks["src.txt"])
+
+        for qp in ("true", "false"):
+            with self.subTest(f"unicode core.quotepath={qp}"):
+                d = self.make_repo({"old \u00e9.txt": "one\ntwo\n"})
+                sh("git", "config", "core.quotepath", qp, cwd=d)
+                os.rename(Path(d, "old \u00e9.txt"), Path(d, "new \u00e9.txt"))
+                self.write_file(d, "new \u00e9.txt", "one\nTWO\n")
+                self.write_file(d, "add \u4e2d.txt", "x\n")
+                sh("git", "add", "-A", cwd=d)
+                names, hunks = self.assert_matches_baseline(d)
+                self.assertEqual(set(names), {"new \u00e9.txt", "add \u4e2d.txt"})
+                self.assertIn("+TWO", hunks["new \u00e9.txt"])
+
+        with self.subTest("unmerged conflict"):
+            d = self.make_repo({"c.txt": "base\n", "other.txt": "o\n"})
+            sh("git", "checkout", "-qb", "side", cwd=d)
+            self.write_file(d, "c.txt", "side\n")
+            sh("git", "add", "-A", cwd=d)
+            sh("git", "commit", "-qm", "side", cwd=d)
+            sh("git", "checkout", "-q", "-", cwd=d)
+            self.write_file(d, "c.txt", "mine\n")
+            sh("git", "add", "-A", cwd=d)
+            sh("git", "commit", "-qm", "mine", cwd=d)
+            self.assertNotEqual(self.gitc(d, "merge", "side").returncode, 0)
+            self.write_file(d, "other.txt", "changed\n")
+            sh("git", "add", "other.txt", cwd=d)
+            names, hunks = self.assert_matches_baseline(d)
+            self.assertIn("c.txt", names)
+            self.assertIn("other.txt", names)
+            self.assertEqual(
+                hunks["c.txt"],
+                lspec.git(
+                    "diff",
+                    "--cached",
+                    "-U0",
+                    "--no-color",
+                    "HEAD",
+                    "--",
+                    "c.txt",
+                    cwd=d,
+                ),
+            )
+
+        with self.subTest("submodule gitlink"):
+            d = self.make_repo({"a.txt": "a\n"})
+            first = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            sh("git", "commit", "--allow-empty", "-m", "second", cwd=d)
+            second = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            sh(
+                "git",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"160000,{first},sub",
+                cwd=d,
+            )
+            sh("git", "commit", "-qm", "gitlink", cwd=d)
+            sh("git", "update-index", "--cacheinfo", f"160000,{second},sub", cwd=d)
+            names, hunks = self.assert_matches_baseline(d)
+            self.assertEqual(names, ["sub"])
+            self.assertIn("Subproject commit", hunks["sub"])
+            self.assertIn(second, hunks["sub"])
+
+        with self.subTest("no changes"):
+            d = self.make_repo({"a.txt": "a\n"})
+            names, hunks = self.assert_matches_baseline(d, requested=["a.txt"])
+            self.assertEqual(names, [])
+            self.assertEqual(hunks, {"a.txt": ""})
+
+    @unittest.skipIf(os.name == "nt", "Windows forbids quote in file names")
+    def test_unmatched_quoted_header_keeps_per_file_fallback(self):
+        d = self.make_repo({"keep.txt": "k\n"})
+        name = 'quote"name.txt'
+        self.write_file(d, name, "x\n")
+        sh("git", "add", "-A", cwd=d)
+        names, hunks = self.assert_matches_baseline(d)
+        self.assertEqual(names, [name])
+        expected = lspec.git(
+            "diff", "--cached", "-U0", "--no-color", "HEAD", "--", name, cwd=d
+        )
+        self.assertEqual(hunks[name], expected)
+        lspec.forget_history()
+        with self.diff_spy() as calls:
+            got_names = lspec.staged_names(d)
+            got_hunks = lspec.staged_hunks(d, got_names)
+        self.assertEqual(got_names, [name])
+        self.assertEqual(got_hunks[name], expected)
+        diffs = self.diff_calls(calls)
+        self.assertEqual(len(diffs), 2, diffs)
+        self.assertIn("--raw", diffs[0])
+        self.assertIn("--patch", diffs[0])
+        fallback = [c for c in diffs if "--raw" not in c]
+        self.assertEqual(len(fallback), 1, diffs)
+        self.assertEqual(fallback[0][-2:], ["--", name])
+
+    def test_one_fused_process_per_candidate_shares_names_and_hunks(self):
+        d = self.make_repo(
+            {
+                "edit.txt": "one\n",
+                "delete.txt": "gone\n",
+                "mode.sh": "#!/bin/sh\n",
+                "bin.dat": b"\x00\x01",
+            }
+        )
+        self.write_file(d, "edit.txt", "one\nTWO\n")
+        self.write_file(d, "added.txt", "new\n")
+        self.write_file(d, "bin.dat", b"\x00\x02")
+        os.remove(Path(d, "delete.txt"))
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "update-index", "--chmod=+x", "mode.sh", cwd=d)
+        lspec.forget_history()
+        with self.diff_spy() as calls:
+            names = lspec.staged_names(d)
+            hunks = lspec.staged_hunks(d, names)
+            self.assertEqual(lspec.staged_hunks(d, names), hunks)
+            self.assertEqual(lspec.staged_names(d), names)
+        diffs = self.diff_calls(calls)
+        self.assertEqual(len(diffs), 1, diffs)
+        self.assertIn("--raw", diffs[0])
+        self.assertIn("--patch", diffs[0])
+        self.assertIn("--cached", diffs[0])
+        self.assertIn("-z", diffs[0])
+        self.assertNotIn("--name-only", diffs[0])
+        self.assertEqual(
+            set(names), {"edit.txt", "added.txt", "delete.txt", "mode.sh", "bin.dat"}
+        )
+        lspec.forget_history()
+        with self.diff_spy() as calls:
+            hunks2 = lspec.staged_hunks(d, names)
+            names2 = lspec.staged_names(d)
+        diffs = self.diff_calls(calls)
+        self.assertEqual(len(diffs), 1, diffs)
+        self.assertIn("--raw", diffs[0])
+        self.assertIn("--patch", diffs[0])
+        self.assertEqual(names2, names)
+        self.assertEqual(hunks2, hunks)
+
+    def test_memo_invalidates_after_restage_and_head_change(self):
+        d = self.make_repo({"a.txt": "one\n", "b.txt": "two\n"})
+        self.write_file(d, "a.txt", "two-a\n")
+        sh("git", "add", "a.txt", cwd=d)
+        lspec.forget_history()
+        with self.diff_spy() as calls:
+            names1 = lspec.staged_names(d)
+            hunks1 = lspec.staged_hunks(d, ["a.txt"])
+        self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+        self.assertEqual(names1, ["a.txt"])
+        self.assertIn("+two-a", hunks1["a.txt"])
+        self.write_file(d, "a.txt", "changed content longer\n")
+        sh("git", "add", "a.txt", cwd=d)
+        with self.diff_spy() as calls:
+            names2 = lspec.staged_names(d)
+            hunks2 = lspec.staged_hunks(d, ["a.txt"])
+        self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+        self.assertEqual(names2, ["a.txt"])
+        self.assertIn("+changed content longer", hunks2["a.txt"])
+        self.assertNotEqual(hunks1, hunks2)
+        sh("git", "commit", "-qm", "second", cwd=d)
+        with self.diff_spy() as calls:
+            names3 = lspec.staged_names(d)
+            hunks3 = lspec.staged_hunks(d, ["a.txt"])
+        self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+        self.assertEqual(names3, [])
+        self.assertEqual(hunks3, {"a.txt": ""})
+        self.write_file(d, "b.txt", "changed b\n")
+        sh("git", "add", "b.txt", cwd=d)
+        with self.diff_spy() as calls:
+            names4 = lspec.staged_names(d)
+            hunks4 = lspec.staged_hunks(d, ["b.txt"])
+        self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+        self.assertEqual(names4, ["b.txt"])
+        self.assertIn("+changed b", hunks4["b.txt"])
+
+
 from types import SimpleNamespace as SimpleNamespaceMod
 
 if __name__ == "__main__":

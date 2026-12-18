@@ -2794,63 +2794,147 @@ def _candidate_key(root):
     return (root, _INDEX[root][0], head_commit(root))
 
 
-def staged_names(root):
-    """Repo-relative paths the index changes against HEAD, listed once per
-    (index, HEAD) in a process."""
+def _parse_staged_fused(out):
+    """Split combined `git diff --cached --raw -z --patch` output into the
+    name-only paths (raw rename/copy destinations), the patch text and each
+    rename/copy destination's source path."""
+    if not out:
+        return [], "", {}
+    raw, sep, patch = out.partition("\0\0")
+    if not sep:
+        raw, patch = out, ""
+    tokens = raw.split("\0") if raw else []
+    names, renames = [], {}
+    i = 0
+    while i < len(tokens):
+        head = tokens[i]
+        i += 1
+        if not head:
+            continue
+        status = head.split()[-1]
+        if status[:1] in ("R", "C"):
+            old, new = tokens[i], tokens[i + 1]
+            i += 2
+            names.append(new)
+            renames[new] = old
+        else:
+            names.append(tokens[i])
+            i += 1
+    return names, patch, renames
+
+
+def _staged_query(root):
+    """One combined raw+U0 patch git diff per candidate (index, HEAD) in a
+    process. The patch is parsed lazily so a names-only caller launches no
+    fallback, while a later hunks caller reuses this output."""
     key = _candidate_key(root)
     memo = _DIFFS.setdefault(key, {})
     if "names" not in memo:
-        memo["names"] = [
-            n
-            for n in git(
-                "diff", "--cached", "--name-only", "-z", "HEAD", cwd=root
-            ).split("\0")
-            if n
-        ]
-    return list(memo["names"])
-
-
-def staged_hunks(root, paths):
-    """{repo path: unified diff (-U0) of the index against HEAD} for PATHS,
-    produced by one git call per (index, HEAD) and split per file; a path
-    without changes maps to ""."""
-    key = _candidate_key(root)
-    memo = _DIFFS.setdefault(key, {})
-    if "hunks" not in memo:
-        rels = staged_names(root)
-        out = (
-            git(
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--cached",
-                "-U0",
-                "--no-color",
-                "HEAD",
-                "--",
-                *rels,
-                cwd=root,
-            )
-            if rels
-            else ""
+        out = git(
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--patch",
+            "-U0",
+            "--no-color",
+            "HEAD",
+            cwd=root,
         )
-        headers = {f"diff --git a/{n} b/{n}": n for n in rels}
-        hunks, current = {}, None
+        names, patch, renames = _parse_staged_fused(out)
+        memo["names"] = names
+        memo["patch"] = patch
+        memo["renames"] = renames
+    return memo
+
+
+def _staged_hunks(root, memo):
+    """Per-file U0 diff text from the fused patch, with the existing per-file
+    fallback for unmatched headers; memoized per candidate."""
+    if "hunks" in memo:
+        return memo["hunks"]
+    names = memo["names"]
+    patch = memo.get("patch", "")
+    renames = memo.get("renames", {})
+    headers = {f"diff --git a/{n} b/{n}": n for n in names if not n.startswith(":")}
+    hunks, current, patch_headers = {}, None, []
+    for line in patch.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            header = line.rstrip("\n")
+            patch_headers.append(header)
+            current = headers.get(header)  # a quoted name: unmatched
+            if current is not None:
+                hunks[current] = ""
+            continue
+        if current is not None:
+            hunks[current] += line
+    name_set = set(names)
+    # The baseline whole-repo pathspec holds only name-only destinations, so
+    # when a rename/copy source is absent Git describes the destination as a
+    # new file whose header matches. Reproduce those in one bounded diff.
+    rename_only = []
+    for n in names:  # unmatched headers: read that file alone
+        if n in hunks:
+            continue
+        old = renames.get(n)
+        if old is not None and old not in name_set and not n.startswith(":"):
+            if any(
+                h.startswith("diff --git ") and h.endswith(" b/" + n)
+                for h in patch_headers
+            ):
+                rename_only.append(n)
+                continue
+        hunks[n] = git(
+            "diff", "--cached", "-U0", "--no-color", "HEAD", "--", n, cwd=root
+        )
+    if rename_only:
+        out = git(
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "-U0",
+            "--no-color",
+            "HEAD",
+            "--",
+            *rename_only,
+            cwd=root,
+        )
+        new_headers = {f"diff --git a/{n} b/{n}": n for n in rename_only}
+        current = None
         for line in out.splitlines(keepends=True):
             if line.startswith("diff --git "):
-                current = headers.get(line.rstrip("\n"))  # a quoted name: unmatched
+                current = new_headers.get(line.rstrip("\n"))
                 if current is not None:
                     hunks[current] = ""
                 continue
             if current is not None:
                 hunks[current] += line
-        for n in rels:  # unmatched headers: read that file alone
+        for n in rename_only:
             if n not in hunks:
                 hunks[n] = git(
                     "diff", "--cached", "-U0", "--no-color", "HEAD", "--", n, cwd=root
                 )
-        memo["hunks"] = hunks
-    return {p: memo["hunks"].get(p, "") for p in paths}
+    memo["hunks"] = hunks
+    memo.pop("patch", None)
+    memo.pop("renames", None)
+    return hunks
+
+
+def staged_names(root):
+    """Repo-relative paths the index changes against HEAD, listed once per
+    (index, HEAD) in a process."""
+    return list(_staged_query(root)["names"])
+
+
+def staged_hunks(root, paths):
+    """{repo path: unified diff (-U0) of the index against HEAD} for PATHS,
+    produced from the one combined diff per (index, HEAD) and split per file; a
+    path without changes maps to ""."""
+    hunks = _staged_hunks(root, _staged_query(root))
+    return {p: hunks.get(p, "") for p in paths}
 
 
 def file_at(commit, path):

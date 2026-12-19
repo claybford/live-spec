@@ -776,6 +776,7 @@ def git(*args, check=True, cwd=None):
     )
     if args and args[0] in _GIT_MUTATING_COMMANDS:
         forget_status()
+        _MUTABLE_RESOLUTIONS.clear()
     if check and r.returncode:
         raise RuntimeError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout
@@ -864,6 +865,7 @@ _BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
 _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
 _OBJECT_RESOLUTIONS = {}  # (cwd, env, immutable peel expression) -> oid (hits only)
+_MUTABLE_RESOLUTIONS = {}  # (target, env, ref fingerprint, rev-parse args) -> (rc, out, err): successful full-oid hits only
 
 
 def _git_path_raw(name, cwd=None):
@@ -2457,6 +2459,253 @@ def _head_fingerprint(gitdir):
     return head, tuple(_stat_fp(w) for w in watched)
 
 
+def _fast_git_dirs_for(target):
+    """Best-effort (gitdir, common) for TARGET without spawning Git: bundled
+    facts or cached dirs first, else a cheap .git pointer walk. None when the
+    layout cannot be named without discovery, so callers skip memoizing."""
+    target = os.path.abspath(target) if target else os.getcwd()
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    if facts is not None and facts.get("gitdir") and facts.get("common"):
+        return facts["gitdir"], facts["common"]
+    gitdir = _GITDIRS.get((target, env))
+    if gitdir and os.path.isdir(gitdir):
+        return gitdir, _common_dir_for_git_dir(gitdir)
+    try:
+        env_dir = os.environ.get("GIT_DIR")
+        if env_dir:
+            d = os.path.abspath(os.path.join(target, env_dir))
+        else:
+            cur, d = target, None
+            while True:
+                candidate = os.path.join(cur, ".git")
+                if os.path.isdir(candidate):
+                    d = candidate
+                    break
+                if os.path.isfile(candidate):
+                    with open(candidate, encoding="utf-8") as f:
+                        line = f.read().strip()
+                    if not line.startswith("gitdir:"):
+                        return None
+                    d = os.path.abspath(
+                        os.path.join(cur, line[len("gitdir:") :].strip())
+                    )
+                    break
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    return None
+                cur = parent
+        if not d or not os.path.isdir(d):
+            return None
+        override = os.environ.get("GIT_COMMON_DIR")
+        common = (
+            os.path.abspath(os.path.join(target, override))
+            if override
+            else _common_dir_for_git_dir(d)
+        )
+        return d, common
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _resolution_fingerprint(target):
+    """What a per-process mutable-name resolution depends on: HEAD and its
+    branch ref, packed-refs, and every loose ref file. Reading these is a few
+    filesystem stats, never a Git process; an unreadable or reftable-backed
+    layout returns None so the caller does not memoize that answer."""
+    try:
+        dirs = _fast_git_dirs_for(target)
+        if dirs is None:
+            return None
+        gitdir, common = dirs
+        if os.path.lexists(os.path.join(common, "reftable")):
+            return None
+        head_fp = _head_fingerprint(gitdir)
+        refs_parts = []
+        for base in dict.fromkeys((common, gitdir)):
+            root = os.path.join(base, "refs")
+            entries = []
+            if os.path.lexists(root):
+                if not os.path.isdir(root):
+                    return None
+                for here, dirs_, files in os.walk(root):
+                    dirs_.sort()
+                    files.sort()
+                    for name in files:
+                        path = os.path.join(here, name)
+                        entries.append(
+                            (os.path.relpath(path, root), _stat_fp(path))
+                        )
+            refs_parts.append((base, tuple(entries)))
+        return (
+            head_fp,
+            tuple(refs_parts),
+            _stat_fp(os.path.join(common, "packed-refs")),
+        )
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None
+
+
+def _verify_expression(args):
+    """The expression of a recognized `rev-parse --verify` form, or None so
+    the caller runs the exact original command instead."""
+    if not args or args[0] != "--verify":
+        return None
+    if len(args) == 2 and args[1] and not args[1].startswith("-"):
+        return args[1]
+    if (
+        len(args) == 3
+        and args[1] in ("--quiet", "-q", "--end-of-options")
+        and args[2]
+    ):
+        return args[2]
+    return None
+
+
+def _remember_commit_peel(target, env, oid):
+    """Record an immutable full commit id's own ^{commit} peel in the existing
+    process map, so later full-oid resolution never repeats Git. Never stored
+    persistently and cleared with the discovery memos."""
+    if not isinstance(oid, str) or not _FULL_OID_RE.fullmatch(oid):
+        return
+    expr = oid + "^{commit}"
+    if _IMMUTABLE_PEEL_RE.fullmatch(expr):
+        key = (target, env, expr)
+        _OBJECT_RESOLUTIONS[key] = oid
+        _OBJECT_EXISTS[key] = True
+
+
+def _rev_parse_verify_result(args, cwd=None):
+    """`git rev-parse ARGS` for a recognized --verify form, preserving the
+    exact CompletedProcess result. Full immutable OID commit/tree peels reuse
+    _batch_resolve_objects and _OBJECT_RESOLUTIONS; mutable names, branches
+    and short hex names are memoized per process under the repository ref
+    fingerprint (never persisted). Only successful, single full-oid answers
+    are memoized; misses, errors and malformed output always re-run Git."""
+    args = tuple(args)
+    expr = _verify_expression(args)
+    argv = ["git", "rev-parse", *args]
+    if expr is not None and _IMMUTABLE_PEEL_RE.fullmatch(expr):
+        got = _batch_resolve_objects([expr], cwd=cwd)
+        if got is not None and got.get(expr) is not None:
+            return subprocess.CompletedProcess(argv, 0, got[expr] + "\n", "")
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    env = _repo_env_tag()
+    fp = _resolution_fingerprint(target) if expr is not None else None
+    key = (target, env, fp, args) if fp is not None else None
+    if key is not None:
+        cached = _MUTABLE_RESOLUTIONS.get(key)
+        if cached is not None:
+            return subprocess.CompletedProcess(argv, *cached)
+    kwargs = {"capture_output": True, "text": True}
+    if cwd is not None:
+        kwargs["cwd"] = cwd
+    r = subprocess.run(["git", "rev-parse", *args], **kwargs)
+    if key is not None and r.returncode == 0:
+        out = r.stdout.strip()
+        if (
+            _FULL_OID_RE.fullmatch(out)
+            and len(r.stdout.splitlines()) == 1
+        ):
+            cached = (r.returncode, r.stdout, r.stderr)
+            _MUTABLE_RESOLUTIONS[key] = cached
+            if expr.endswith("^{commit}"):
+                _remember_commit_peel(target, env, out)
+            return subprocess.CompletedProcess(argv, *cached)
+    return r
+
+
+def _resolve_commit_oid(expr, cwd=None):
+    """Full commit oid for commit expression EXPR, or None when it does not
+    resolve. Full immutable peels use the object batch/memo; mutable names use
+    the per-process verify memo. A miss is never cached."""
+    if not isinstance(expr, str) or not expr:
+        return None
+    target = os.path.abspath(cwd) if cwd else os.getcwd()
+    env = _repo_env_tag()
+    if _IMMUTABLE_PEEL_RE.fullmatch(expr):
+        cached = _OBJECT_RESOLUTIONS.get((target, env, expr))
+        if cached is not None:
+            return cached
+    if expr == "HEAD^{commit}":
+        try:
+            oid = head_commit(cwd if cwd is not None else os.getcwd())
+        except (RuntimeError, OSError):
+            oid = None
+        if oid is not None and _FULL_OID_RE.fullmatch(oid):
+            _remember_commit_peel(target, env, oid)
+            return oid
+    r = _rev_parse_verify_result(("--verify", "--quiet", expr), cwd=cwd)
+    # Warnings (ambiguous refs) keep the exact original Git path.
+    if r.returncode or r.stderr:
+        return None
+    oid = r.stdout.strip()
+    if not _FULL_OID_RE.fullmatch(oid):
+        return None
+    if expr.endswith("^{commit}"):
+        _remember_commit_peel(target, env, oid)
+    return oid
+
+
+def _same_commit_endpoints(a, b, cwd=None):
+    """True only when both rev-list endpoints resolve to the same existing
+    full commit id; unresolvable or missing operands fall back to Git."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
+        return False
+    a_full = bool(_FULL_OID_RE.fullmatch(a))
+    b_full = bool(_FULL_OID_RE.fullmatch(b))
+    expr_a = a if a.endswith("^{commit}") else a + "^{commit}"
+    expr_b = b if b.endswith("^{commit}") else b + "^{commit}"
+    oid_a = a if a_full else _resolve_commit_oid(expr_a, cwd=cwd)
+    oid_b = b if b_full else _resolve_commit_oid(expr_b, cwd=cwd)
+    if oid_a is None or oid_b is None or oid_a != oid_b:
+        return False
+    if a_full and b_full:
+        return _resolve_commit_oid(oid_a + "^{commit}", cwd=cwd) == oid_a
+    return True
+
+
+def _merge_base_is_ancestor(a, b, cwd=None, check=False):
+    """`git merge-base --is-ancestor A B` through _merge_base_run. Operands
+    that resolve to full commit ids route through the process/persistent
+    ancestry cache; two operands resolving to the same existing commit return
+    exit 0 without Git. Unresolvable operands fall back to the exact original
+    command, preserving missing-object and invalid-operand errors."""
+    args = ("merge-base", "--is-ancestor", a, b)
+    result = None
+    if isinstance(a, str) and isinstance(b, str) and a and b:
+        a_full = bool(_FULL_OID_RE.fullmatch(a))
+        b_full = bool(_FULL_OID_RE.fullmatch(b))
+        expr_a = a if a.endswith("^{commit}") else a + "^{commit}"
+        expr_b = b if b.endswith("^{commit}") else b + "^{commit}"
+        oid_a = a if a_full else _resolve_commit_oid(expr_a, cwd=cwd)
+        oid_b = b if b_full else _resolve_commit_oid(expr_b, cwd=cwd)
+        if oid_a is not None and oid_b is not None:
+            if oid_a == oid_b:
+                if not (a_full and b_full) or (
+                    _resolve_commit_oid(oid_a + "^{commit}", cwd=cwd) == oid_a
+                ):
+                    result = subprocess.CompletedProcess(["git", *args], 0, "", "")
+            else:
+                result = _merge_base_run(
+                    ("merge-base", "--is-ancestor", oid_a, oid_b), cwd=cwd
+                )
+    if result is None:
+        kwargs = {"capture_output": True, "text": True}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        result = subprocess.run(["git", *args], **kwargs)
+    if check and result.returncode:
+        raise ParallelError(
+            result.stderr.strip() or f"git {' '.join(args)} failed"
+        )
+    return result.stdout.strip() if check else result
+
+
 def head_commit(root):
     """HEAD's full sha, or None when unborn or unreadable. Reused from the
     bundled repository facts while the files git writes on every ref update
@@ -2510,22 +2759,27 @@ def head_tree(root):
 def commit_sha(commit, root, _resolve=False):
     """COMMIT resolved to its full sha, or None when it does not name one.
     A full 40-character hexadecimal object name is immutable and returned as
-    is. A shorter hexadecimal name can also be a moving ref name, so it is
-    resolved every call; symbolic names (HEAD, branches, @{...}) are never
-    memoized either. A miss is never cached: unknown stays unknown."""
+    is. A shorter hexadecimal name can also be a moving ref name, and symbolic
+    names (HEAD, branches, @{...}) move too, so each successful resolution is
+    memoized per process under the repository ref fingerprint; none of these
+    mutable names is ever persisted. A miss is never cached: unknown stays
+    unknown."""
     if _SHA_RE.fullmatch(commit):
         return commit
     if commit == "HEAD" and not _resolve:
         return head_commit(root)
     try:
-        sha = (
-            git(
-                "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", cwd=root
-            ).strip()
-            or None
+        r = _rev_parse_verify_result(
+            ("--verify", "--quiet", f"{commit}^{{commit}}"), cwd=root
         )
-    except (RuntimeError, OSError):
+    except OSError:
         return None
+    if r.returncode:
+        return None
+    sha = r.stdout.strip() or None
+    if sha is not None and _FULL_OID_RE.fullmatch(sha):
+        target = os.path.abspath(root) if root else os.getcwd()
+        _remember_commit_peel(target, _repo_env_tag(), sha)
     return sha
 
 
@@ -3553,11 +3807,8 @@ def stamp(staged=False):
 def require_commit(base):
     """BASE must name a real commit, or diffs silently become all-ADDED noise."""
     try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
+        r = _rev_parse_verify_result(
+            ("--verify", "--quiet", f"{base}^{{commit}}")
         )
         return r.returncode == 0
     except OSError:
@@ -3682,7 +3933,11 @@ def recorded_review(root, name, floor, boundaries, revision="HEAD"):
                 )
             if ancestor.returncode == 0:
                 continue  # a prior lineage's review: not a baseline
-        after = set(git("rev-list", revision, "^" + sha, cwd=root).split())
+        after = (
+            set()
+            if _same_commit_endpoints(revision, sha, cwd=root)
+            else set(git("rev-list", revision, "^" + sha, cwd=root).split())
+        )
         if boundaries & after:
             raise HistoryIncomplete("shallow clone")
         return sha, named[name]
@@ -17364,10 +17619,19 @@ def _pdigest(value):
 def _pgit(*args, check=True, stdin=None):
     if stdin is None and _merge_base_args_cacheable(args):
         r = _merge_base_run(args)
+    elif (
+        stdin is None
+        and args
+        and args[0] == "rev-parse"
+        and len(args) >= 2
+        and _verify_expression(args[1:]) is not None
+    ):
+        r = _rev_parse_verify_result(tuple(args[1:]))
     else:
         r = subprocess.run(["git", *args], capture_output=True, text=True, input=stdin)
     if args and args[0] in _GIT_MUTATING_COMMANDS:
         forget_status()
+        _MUTABLE_RESOLUTIONS.clear()
     if check and r.returncode:
         raise ParallelError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout.strip() if check else r
@@ -17524,6 +17788,10 @@ class MergeScanner:
             resolved = _must_resolve_objects([expr], cwd=str(self.repo))
             if resolved is not None:
                 return resolved[0]
+            return self.git("rev-parse", expr)
+        resolved = _resolve_commit_oid(expr, cwd=str(self.repo))
+        if resolved is not None:
+            return resolved
         return self.git("rev-parse", expr)
 
     def snapshot(self, sha):
@@ -18896,6 +19164,7 @@ def _invalidate_par_refs():
     _PAR_REFS_CACHE.clear()
     _MERGE_BASE_MEMO.clear()
     _ANCESTRY_OBJECT_ENV.clear()
+    _MUTABLE_RESOLUTIONS.clear()
     _PAR_OBJECT_ENV = None
 
 
@@ -20098,9 +20367,7 @@ def par_stale_repair(q, row):
     )
     if (
         revision
-        and _pgit(
-            "merge-base", "--is-ancestor", revision[1], "HEAD", check=False
-        ).returncode
+        and _merge_base_is_ancestor(revision[1], "HEAD", check=False).returncode
     ):
         return f"this repair already landed; integrate the recorded target revision {revision[1]} before reassessing"
     return None
@@ -20211,9 +20478,7 @@ def par_require_repair_clear(main, tid, row, revision, rewritten=False):
     basis = row["basis"]
     if (
         not rewritten
-        and _pgit(
-            "merge-base", "--is-ancestor", basis, revision, check=False
-        ).returncode
+        and _merge_base_is_ancestor(basis, revision, check=False).returncode
     ):
         raise ParallelError("the revision does not descend from the repair claim")
     if row["covers"].startswith("review "):
@@ -20275,7 +20540,7 @@ def par_deferred_keys(main, pending, owners, request):
     if start == head_sha():
         original = pending
     else:
-        if _pgit("merge-base", "--is-ancestor", start, "HEAD", check=False).returncode:
+        if _merge_base_is_ancestor(start, "HEAD", check=False).returncode:
             return allowed
         try:
             original = MergeScanner(main).scan(start)["additional_questions"]
@@ -20460,7 +20725,7 @@ def par_submission_status(task):
         if sub.get("integrated") and sub["integrated"] != tip:
             return f"submitted {sha[:12]}: target {target} advanced to {tip[:12]}; fetch the proposal to renew review"
         return f"submitted {sha[:12]} for {target}; fetch the proposal to check its integration basis"
-    held = not _pgit("merge-base", "--is-ancestor", tip, sha, check=False).returncode
+    held = not _merge_base_is_ancestor(tip, sha, check=False).returncode
     if held:
         return f"submitted {sha[:12]}: integrates the current {target} ({tip[:12]})"
     return (
@@ -21320,8 +21585,8 @@ def par_finish_tasks(col, pending_ids, view=None):
             basis = (r.get("basis") or "").strip()
             known = (
                 bool(basis)
-                and not _pgit(
-                    "merge-base", "--is-ancestor", basis, "HEAD", check=False
+                and not _merge_base_is_ancestor(
+                    basis, "HEAD", check=False
                 ).returncode
             )
             if not known:
@@ -21669,8 +21934,8 @@ def par_change_state(
                     raise ParallelError("finish work at a clean, reconciled commit")
                 if (
                     r["basis"] != "none"
-                    and _pgit(
-                        "merge-base", "--is-ancestor", r["basis"], sha, check=False
+                    and _merge_base_is_ancestor(
+                        r["basis"], sha, check=False
                     ).returncode
                 ):
                     raise ParallelError(
@@ -21689,8 +21954,8 @@ def par_change_state(
                 and r["state"] == "finished"
                 and (
                     not recorded
-                    or _pgit(
-                        "merge-base", "--is-ancestor", recorded[1], sha, check=False
+                    or _merge_base_is_ancestor(
+                        recorded[1], sha, check=False
                     ).returncode
                 )
             ):
@@ -21971,16 +22236,20 @@ def par_detect_landing(sha, target):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         sha = _pgit("rev-parse", "--verify", "--end-of-options", sha + "^{commit}")
     tip = _pgit("rev-parse", "--verify", "--end-of-options", target + "^{commit}")
-    if not _pgit("merge-base", "--is-ancestor", sha, tip, check=False).returncode:
-        after = _pgit("rev-list", "--first-parent", "--reverse", tip, "^" + sha).split()
+    if not _merge_base_is_ancestor(sha, tip, check=False).returncode:
+        after = (
+            []
+            if _same_commit_endpoints(tip, sha)
+            else _pgit(
+                "rev-list", "--first-parent", "--reverse", tip, "^" + sha
+            ).split()
+        )
         # The first commit on the target's first-parent line that contains sha.
         m = next(
             (
                 c
                 for c in after
-                if not _pgit(
-                    "merge-base", "--is-ancestor", sha, c, check=False
-                ).returncode
+                if not _merge_base_is_ancestor(sha, c, check=False).returncode
             ),
             None,
         )
@@ -21998,8 +22267,8 @@ def par_detect_landing(sha, target):
             review = "reviewed at the merge (its receipt names its parents and tree)"
         elif (
             _par_trees_equal(m, sha)
-            and not _pgit(
-                "merge-base", "--is-ancestor", pre, sha, check=False
+            and not _merge_base_is_ancestor(
+                pre, sha, check=False
             ).returncode
         ):
             review = "reviewed: the merge result is the submission's own reviewed tree"
@@ -22030,8 +22299,8 @@ def par_detect_landing(sha, target):
             if (
                 source == sha
                 and par_gated(record)
-                and not _pgit(
-                    "merge-base", "--is-ancestor", at, record, check=False
+                and not _merge_base_is_ancestor(
+                    at, record, check=False
                 ).returncode
             ):
                 return dict(
@@ -22395,6 +22664,7 @@ _DISCOVERY_MEMOS = [
     _SHORT_HEADS,
     _OBJECT_EXISTS,
     _OBJECT_RESOLUTIONS,
+    _MUTABLE_RESOLUTIONS,
     _MERGE_BASE_MEMO,
     _ANCESTRY_OBJECT_ENV,
     _WRITE_TREES,

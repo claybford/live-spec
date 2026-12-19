@@ -3432,7 +3432,9 @@ class DiscoveryMemo(unittest.TestCase):
         with self.in_repo(d):
             self.assertEqual(lspec.par_is_shallow(), "false")
 
-    def test_full_object_names_are_trusted_and_abbreviated_hex_is_not_cached(self):
+    def test_full_object_names_are_trusted_and_mutable_names_are_memoized_per_process(
+        self,
+    ):
         d = repo()
         full = sh("git", "rev-parse", "HEAD", cwd=d).strip()
         short = full[:8]
@@ -3443,14 +3445,16 @@ class DiscoveryMemo(unittest.TestCase):
         with self.in_repo(d):
             calls, sha = self.git_calls(lambda: lspec.commit_sha(short, d))
         self.assertEqual((sha, self.count(calls, *verify)), (full, 1))
-        with self.in_repo(d):  # abbreviated hex can name a moving ref
+        with self.in_repo(d):  # a short name resolves once per process
             calls, sha = self.git_calls(lambda: lspec.commit_sha(short, d))
-        self.assertEqual((sha, self.count(calls, *verify)), (full, 1))
+        self.assertEqual((sha, self.count(calls, *verify)), (full, 0))
         with self.in_repo(d):
             calls, _ = self.git_calls(
                 lambda: (lspec.commit_sha("HEAD~0", d), lspec.commit_sha("HEAD~0", d))
             )
-        self.assertEqual(self.count(calls, *verify), 2)  # a ref is never cached
+        self.assertEqual(
+            self.count(calls, *verify), 1
+        )  # a ref resolves once per process
         with self.in_repo(d):
             calls, miss = self.git_calls(
                 lambda: (lspec.commit_sha("deadbee", d), lspec.commit_sha("deadbee", d))
@@ -6158,8 +6162,8 @@ class ParallelActiveHistoryFusion(unittest.TestCase):
 
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per
-    Collection snapshot and once per owed_reviews call; reads reuse that sha
-    while notes keep the caller's basis label."""
+    Collection snapshot and reads reuse it from the process memo; notes keep
+    the caller's basis label."""
 
     def setUp(self):
         lspec.forget_history()
@@ -6205,7 +6209,7 @@ class BasisResolutionMemo(unittest.TestCase):
                 calls, col = self.git_calls(lambda: lspec.Collection(main, basis=ref))
                 self.assertEqual(self.basis_verifies(calls, ref), 1)
                 calls, owed = self.git_calls(lambda: lspec.owed_reviews(col, basis=ref))
-                self.assertEqual(self.basis_verifies(calls, ref), 1)
+                self.assertEqual(self.basis_verifies(calls, ref), 0)
                 self.assertEqual([r["kind"] for r in owed], [kind])
                 expected = lspec.owed_reviews(col, basis=full)
                 self.assertEqual([r["kind"] for r in expected], [kind])
@@ -7004,6 +7008,10 @@ class RevisionRegressions(unittest.TestCase):
                     return ""
 
                 def fake_run(args, **k):  # the symref read returns its own rc
+                    if args[:2] == ["git", "rev-parse"]:
+                        if head_ok:
+                            return subprocess.CompletedProcess(args, 0, "abc123\n", "")
+                        return subprocess.CompletedProcess(args, 1, "", "unresolvable")
                     assert args[:2] == ["git", "symbolic-ref"], args
                     if ref is None:
                         return subprocess.CompletedProcess(args, 1, "", "not a symref")
@@ -21611,6 +21619,384 @@ class AncestryQueryMemo(unittest.TestCase):
             self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
 
 
+class FinishResolutionConsolidation(unittest.TestCase):
+    """finish-path revision and ancestry consolidation: mutable names resolve
+    once per process under a ref fingerprint, never persist across processes,
+    merge-base self and repeated pairs avoid Git, and equal rev-list endpoints
+    short-circuit empty ranges without changing errors or output."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(part) for part in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def verify_count(self, calls, wanted):
+        return sum(
+            1
+            for c in calls
+            if c[:3] == ["rev-parse", "--verify", "--quiet"] and c[-1] == wanted
+        )
+
+    def test_mutable_name_memo_reuses_in_process_and_not_across_fresh_processes(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        short = head[:8]
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, got = self.git_calls(
+                lambda: [lspec.commit_sha(short, d) for _ in range(3)]
+            )
+            self.assertEqual(got, [head, head, head])
+            self.assertEqual(self.verify_count(calls, short + "^{commit}"), 1)
+            calls, _ = self.git_calls(
+                lambda: [lspec.commit_sha(branch, d) for _ in range(3)]
+            )
+            self.assertEqual(self.verify_count(calls, branch + "^{commit}"), 1)
+            calls, _ = self.git_calls(lambda: lspec.commit_sha(short, d))
+            self.assertEqual(self.verify_count(calls, short + "^{commit}"), 0)
+            lspec.forget_history()  # a fresh process starts cold
+            self.assertEqual(lspec._MUTABLE_RESOLUTIONS, {})
+            calls, got = self.git_calls(lambda: lspec.commit_sha(short, d))
+            self.assertEqual(
+                (got, self.verify_count(calls, short + "^{commit}")), (head, 1)
+            )
+
+    def test_mutable_ref_and_head_movement_is_never_served_stale(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: move head")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        sh("git", "branch", "side", base, cwd=d)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.assertEqual(lspec.commit_sha(branch, d), head)
+            self.assertEqual(lspec.commit_sha("side", d), base)
+            sh("git", "update-ref", "refs/heads/side", head, cwd=d)
+            self.assertEqual(lspec.commit_sha("side", d), head)
+            edit(d, "main.html", "This design needs", "This design requires")
+            commit(d, "docs: second move")
+            newer = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            self.assertEqual(lspec.commit_sha(branch, d), newer)
+            self.assertEqual(lspec.commit_sha("HEAD~0", d), newer)
+            sh("git", "checkout", "-q", "--detach", base, cwd=d)
+            self.assertEqual(lspec.head_commit(d), base)
+        self.assertNotEqual(newer, head)
+
+    def test_resolution_memos_clear_on_git_mutation_and_forget(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        ref = f"refs/heads/{branch}"
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._pgit("rev-parse", "--verify", "-q", ref)
+            self.assertTrue(lspec._MUTABLE_RESOLUTIONS)
+            lspec.forget_discovery()
+            self.assertEqual(lspec._MUTABLE_RESOLUTIONS, {})
+            lspec._pgit("rev-parse", "--verify", "-q", ref)
+            lspec.forget_history()
+            self.assertEqual(lspec._MUTABLE_RESOLUTIONS, {})
+            lspec._pgit("rev-parse", "--verify", "-q", ref)
+            head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            lspec.git("update-ref", ref, head, cwd=d)
+            self.assertEqual(lspec._MUTABLE_RESOLUTIONS, {})
+
+    def test_short_name_resolution_is_shared_by_commit_sha_and_oid_resolution(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        short = head[:8]
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, oid = self.git_calls(
+                lambda: lspec._resolve_commit_oid(short + "^{commit}", cwd=d)
+            )
+            self.assertEqual(oid, head)
+            self.assertEqual(self.verify_count(calls, short + "^{commit}"), 1)
+            calls, sha = self.git_calls(lambda: lspec.commit_sha(short, d))
+            self.assertEqual(sha, head)
+            self.assertEqual(self.verify_count(calls, short + "^{commit}"), 0)
+            calls, oid = self.git_calls(
+                lambda: lspec._resolve_commit_oid(short + "^{commit}", cwd=d)
+            )
+            self.assertEqual(oid, head)
+            self.assertEqual(calls, [])
+
+    def test_batch_fallback_and_missing_object_error_parity(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        expr = head + "^{commit}"
+        for mode in ("failed", "malformed"):
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(cmd, *a, **k):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    calls.append([str(part) for part in cmd[1:]])
+                    if cmd[1:3] == ["cat-file", "--batch-check"]:
+                        if mode == "failed":
+                            return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+                        return subprocess.CompletedProcess(cmd, 0, b"bad\n", b"")
+                return real(cmd, *a, **k)
+
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                    got = lspec._rev_parse_verify_result(
+                        ("--verify", "--end-of-options", expr), cwd=d
+                    )
+            self.assertEqual((got.returncode, got.stdout.strip()), (0, head), mode)
+            self.assertEqual(self.count(calls, "cat-file", "--batch-check"), 1)
+            self.assertEqual(
+                self.count(calls, "rev-parse", "--verify", "--end-of-options", expr),
+                1,
+            )
+        missing = "0" * 40 + "^{commit}"
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            expected = subprocess.run(
+                ["git", "rev-parse", "--verify", "--end-of-options", missing],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            )
+            got = lspec._rev_parse_verify_result(
+                ("--verify", "--end-of-options", missing), cwd=d
+            )
+        self.assertEqual(
+            (got.returncode, got.stdout, got.stderr),
+            (expected.returncode, expected.stdout, expected.stderr),
+        )
+
+    def test_merge_base_self_skips_git_and_repeated_pairs_are_deduplicated(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: advance")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, results = self.git_calls(
+                lambda: [
+                    lspec._merge_base_is_ancestor(head, head, check=False).returncode,
+                    lspec._merge_base_is_ancestor(
+                        head[:8], "HEAD", check=False
+                    ).returncode,
+                    lspec._merge_base_is_ancestor("HEAD", head, check=False).returncode,
+                ]
+            )
+            self.assertEqual(results, [0, 0, 0])
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+            calls, results = self.git_calls(
+                lambda: [
+                    lspec._merge_base_is_ancestor(
+                        head[:8], "HEAD", check=False
+                    ).returncode,
+                    lspec._merge_base_is_ancestor("HEAD", head, check=False).returncode,
+                ]
+            )
+            self.assertEqual(results, [0, 0])
+            self.assertEqual(calls, [])
+            calls, results = self.git_calls(
+                lambda: [
+                    lspec._merge_base_is_ancestor(
+                        base[:8], "HEAD", check=False
+                    ).returncode,
+                    lspec._merge_base_is_ancestor(
+                        base[:8], "HEAD", check=False
+                    ).returncode,
+                    lspec._merge_base_is_ancestor(
+                        "HEAD", base[:8], check=False
+                    ).returncode,
+                    lspec._merge_base_is_ancestor(
+                        "HEAD", base[:8], check=False
+                    ).returncode,
+                ]
+            )
+            self.assertEqual(results, [0, 0, 1, 1])
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 2)
+            self.assertEqual(self.verify_count(calls, base[:8] + "^{commit}"), 1)
+        for a, b in (("nosuchref", "HEAD"), ("0" * 40, "0" * 40)):
+            expected = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", a, b],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            )
+            got = lspec._merge_base_is_ancestor(a, b, cwd=d, check=False)
+            self.assertEqual(
+                (got.returncode, got.stdout, got.stderr),
+                (expected.returncode, expected.stdout, expected.stderr),
+            )
+
+    def test_ancestry_cache_reuses_full_oids_and_never_persists_names(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: advance")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, first = self.git_calls(
+                lambda: lspec._merge_base_is_ancestor(base, head, check=False)
+            )
+            self.assertEqual(first.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 1)
+            calls, again = self.git_calls(
+                lambda: lspec._merge_base_is_ancestor(base, head, check=False)
+            )
+            self.assertEqual(again.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+            lspec.forget_history()  # flush merge.json, then drop process memos
+            lspec._repo_facts(d)
+            calls, persisted = self.git_calls(
+                lambda: lspec._merge_base_is_ancestor(base, head, check=False)
+            )
+            self.assertEqual(persisted.returncode, 0)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, resolved = self.git_calls(
+                lambda: lspec._merge_base_is_ancestor(base[:8], "HEAD", check=False)
+            )
+            self.assertEqual(resolved.returncode, 0)
+            lspec.flush_merges()
+            data = json.loads(state_file(d, "merge.json").read_text())
+            keys = list(data.get("ancestry", {}))
+            self.assertTrue(keys)
+            for key in keys:
+                parts = key.split("\0")
+                self.assertNotIn(base[:8], parts)
+                self.assertNotIn("HEAD", parts)
+                self.assertIn(base, parts)
+                self.assertIn(head, parts)
+            before = set(keys)
+            lspec._merge_base_is_ancestor("nosuchref", head, check=False)
+            lspec.flush_merges()
+            after = json.loads(state_file(d, "merge.json").read_text()).get(
+                "ancestry", {}
+            )
+            self.assertEqual(set(after), before)
+
+    def test_empty_rev_list_ranges_short_circuit(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: advance")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.assertTrue(lspec._same_commit_endpoints("HEAD", head, cwd=d))
+            self.assertFalse(lspec._same_commit_endpoints(base, head, cwd=d))
+            with mock.patch.object(
+                lspec,
+                "review_log",
+                return_value=[(head, {"main.html#claim": "review"})],
+            ):
+                calls, got = self.git_calls(
+                    lambda: lspec.recorded_review(
+                        d, "main.html#claim", None, set(), revision="HEAD"
+                    )
+                )
+            self.assertEqual(got, (head, "review"))
+            self.assertEqual(self.count(calls, "rev-list"), 0)
+            with mock.patch.object(
+                lspec,
+                "review_log",
+                return_value=[(base, {"main.html#claim": "review"})],
+            ):
+                calls, got = self.git_calls(
+                    lambda: lspec.recorded_review(
+                        d, "main.html#claim", None, set(), revision=head
+                    )
+                )
+            self.assertEqual(got, (base, "review"))
+            self.assertEqual(self.count(calls, "rev-list"), 1)
+            calls, landing = self.git_calls(
+                lambda: lspec.par_detect_landing(head, head)
+            )
+            self.assertTrue(landing["landed"])
+            self.assertEqual(landing["method"], "fast-forward")
+            self.assertEqual(landing["at"], head)
+            self.assertEqual(self.count(calls, "merge-base", "--is-ancestor"), 0)
+            self.assertEqual(self.count(calls, "rev-list"), 0)
+
+    def test_finish_output_parity_and_single_resolution_calls(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with mock.patch.dict(os.environ, LSPEC_SESSION="finishtester"):
+            rc, out = cli(d, "start")
+            self.assertEqual(rc, 0, out)
+            tasks = []
+            for i in range(5):
+                rc, out = cli(
+                    d,
+                    "announce",
+                    "--intent",
+                    f"work {i}",
+                    "--scope",
+                    "main.html",
+                    "--done",
+                    "done",
+                )
+                self.assertEqual(rc, 0, out)
+                tasks.append(re.search(r"announced (task-\w+)", out)[1])
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d, "finish"))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count("stays active: announced work"), 5, out)
+            self.assertIn("HANDOFF", out)
+            for task in tasks:
+                self.assertIn(task, out)
+            self.assertLessEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    "refs/heads/main",
+                ),
+                1,
+            )
+            self.assertLessEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "HEAD^{commit}",
+                ),
+                1,
+            )
+            self.assertEqual(self.count(calls, "rev-parse", "--short=12", "HEAD"), 1)
+
+
 class MergeCacheConcurrency(unittest.TestCase):
     """Concurrent processes flushing merge.json replace it atomically and
     preserve existing state; a lost entry is a later clean miss, never
@@ -23102,6 +23488,7 @@ class MemoRegistries(unittest.TestCase):
             "_SHORT_HEADS",
             "_OBJECT_EXISTS",
             "_OBJECT_RESOLUTIONS",
+            "_MUTABLE_RESOLUTIONS",
             "_MERGE_BASE_MEMO",
             "_ANCESTRY_OBJECT_ENV",
             "_WRITE_TREES",
@@ -23267,14 +23654,8 @@ class PersistentCacheHelpers(unittest.TestCase):
             + "\0"
             + head
             + "^{tree}",
-            "par_active": lspec._PAR_ACTIVE_SCHEMA
-            + "\0"
-            + object_env
-            + "\0"
-            + head,
-            "par_refs": lspec._PAR_REFS_SCHEMA
-            + "\0"
-            + lspec._pdigest(identity),
+            "par_active": lspec._PAR_ACTIVE_SCHEMA + "\0" + object_env + "\0" + head,
+            "par_refs": lspec._PAR_REFS_SCHEMA + "\0" + lspec._pdigest(identity),
             "merge_lineage": lspec._MERGE_LINEAGE_SCHEMA
             + "\0"
             + object_env
@@ -23286,17 +23667,13 @@ class PersistentCacheHelpers(unittest.TestCase):
 
     def test_key_builder_preserves_existing_formats(self):
         self.assertEqual(lspec._persistent_merge_key("s", "a", "b"), "s\0a\0b")
-        self.assertEqual(
-            lspec._persistent_merge_key("s", "a", "b", "c"), "s\0a\0b\0c"
-        )
+        self.assertEqual(lspec._persistent_merge_key("s", "a", "b", "c"), "s\0a\0b\0c")
         self.assertEqual(lspec._persistent_merge_key("s", "a"), "s\0a")
         self.assertEqual(
             lspec._ancestry_cache_key("e", ("merge-base", "--all", "a", "b")),
             "ancestry-v1\0e\0merge-base\0--all\0a\0b",
         )
-        self.assertEqual(
-            lspec._merge_lineage_key("e", "h", "o"), "lineage-v1\0e\0h\0o"
-        )
+        self.assertEqual(lspec._merge_lineage_key("e", "h", "o"), "lineage-v1\0e\0h\0o")
 
     def test_helpers_swallow_cache_errors_and_validate(self):
         for exc in (OSError, RuntimeError, TypeError, ValueError, KeyError):
@@ -23307,9 +23684,7 @@ class PersistentCacheHelpers(unittest.TestCase):
                     lspec._persistent_store("s", "k", {"x": 1}, 5, lambda d: d)
                 )
         with mock.patch.object(lspec, "cached_merge_part", return_value={"x": 1}):
-            self.assertEqual(
-                lspec._persistent_get("s", "k", lambda d: d), {"x": 1}
-            )
+            self.assertEqual(lspec._persistent_get("s", "k", lambda d: d), {"x": 1})
             self.assertIsNone(lspec._persistent_get("s", "k", lambda d: None))
         with mock.patch.object(lspec, "store_merge_part") as store:
             self.assertIsNone(
@@ -23404,9 +23779,7 @@ class PersistentCacheHelpers(unittest.TestCase):
                     tree,
                 )
                 self.assertIs(lspec._cached_par_active(object_env, head), False)
-                self.assertEqual(
-                    lspec._cached_par_refs(keys["par_refs"]), (0, "", "")
-                )
+                self.assertEqual(lspec._cached_par_refs(keys["par_refs"]), (0, "", ""))
                 self.assertEqual(
                     lspec._cached_merge_lineage(object_env, head, base),
                     (base, set()),
@@ -23444,9 +23817,7 @@ class PersistentCacheHelpers(unittest.TestCase):
             lspec._store_par_active(object_env, head, False)
             lspec._store_par_refs(keys["par_refs"], (0, "", ""))
             lspec._store_merge_lineage(object_env, head, base, base, set())
-            result = lspec._pgit(
-                "merge-base", "--is-ancestor", base, head, check=False
-            )
+            result = lspec._pgit("merge-base", "--is-ancestor", base, head, check=False)
             self.assertEqual(result.returncode, 0)
             store = lspec.merge_store()
             expected = {
@@ -23464,9 +23835,7 @@ class PersistentCacheHelpers(unittest.TestCase):
                 entry = store[section][key]
                 self.assertEqual(set(entry), {"data", "digest"}, section)
                 self.assertEqual(entry["data"], data, section)
-                self.assertEqual(
-                    entry["digest"], lspec._pdigest([key, data]), section
-                )
+                self.assertEqual(entry["digest"], lspec._pdigest([key, data]), section)
 
     def test_malformed_payloads_miss_for_every_migrated_section(self):
         d, base, head, tree, main_oid, motor_oid = self.fixture()
@@ -23517,9 +23886,9 @@ class PersistentCacheHelpers(unittest.TestCase):
                 lspec._persistent_get(
                     "ancestry",
                     keys["ancestry"],
-                    lambda data: data
-                    if lspec._ancestry_result_valid(query, data)
-                    else None,
+                    lambda data: (
+                        data if lspec._ancestry_result_valid(query, data) else None
+                    ),
                 )
             )
 
@@ -23593,7 +23962,9 @@ class BundledHooksDiscovery(unittest.TestCase):
         self.assertEqual(bundle[-2:], ["--short", "HEAD"])
         lines = out.splitlines()
         self.assertEqual(len(lines), 9)
-        self.assertIsNone(lspec._geometry_facts("\n".join(lines[:5] + [""] + lines[6:])))
+        self.assertIsNone(
+            lspec._geometry_facts("\n".join(lines[:5] + [""] + lines[6:]))
+        )
 
     def test_hooks_lookup_reuses_bundle_without_git_path_process(self):
         d = repo()
@@ -23609,9 +23980,7 @@ class BundledHooksDiscovery(unittest.TestCase):
             self.assertEqual(root, d)
             self.assertEqual(hooks, expected)
             self.assertEqual(self.hooks_query(calls), 0)
-            self.assertEqual(
-                sum(1 for c in calls if c[:1] == ["rev-parse"]), 1, calls
-            )
+            self.assertEqual(sum(1 for c in calls if c[:1] == ["rev-parse"]), 1, calls)
             calls, again = self.git_calls(lambda: lspec.git_abs_path("hooks"))
             self.assertEqual(again, expected)
             self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
@@ -23622,12 +23991,7 @@ class BundledHooksDiscovery(unittest.TestCase):
             self.assertEqual(hooks, changed)
             self.assertEqual(self.hooks_query(calls), 1)
             self.assertEqual(
-                [
-                    c
-                    for c in calls
-                    if c[:1] == ["rev-parse"]
-                    and "--show-toplevel" in c
-                ],
+                [c for c in calls if c[:1] == ["rev-parse"] and "--show-toplevel" in c],
                 [],
             )
             calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
@@ -23740,9 +24104,7 @@ class ConfigSnapshotPersistence(unittest.TestCase):
             self.assertEqual(warm["remotes"], cold["remotes"])
             self.assertEqual(warm["gen"], gen_before + 1)
             self.assertEqual(lspec._CONFIG_GEN, warm["gen"])
-            calls, value = self.git_calls(
-                lambda: lspec.config_get("lspec.claimremote")
-            )
+            calls, value = self.git_calls(lambda: lspec.config_get("lspec.claimremote"))
             self.assertEqual((value, calls), ("origin", []))
 
     def test_includes_are_refused_and_stale_persisted_snapshot_not_served(self):
@@ -23755,9 +24117,7 @@ class ConfigSnapshotPersistence(unittest.TestCase):
             self.assertIsNotNone(cold)
             lspec.forget_history()
         extra = os.path.join(d, "extra.gitconfig")
-        Path(extra).write_text(
-            "[lspec]\n\tclaimremote = included\n", encoding="utf-8"
-        )
+        Path(extra).write_text("[lspec]\n\tclaimremote = included\n", encoding="utf-8")
         with open(os.path.join(d, ".git", "config"), "a", encoding="utf-8") as f:
             f.write("[include]\n\tpath = " + Path(extra).as_posix() + "\n")
         with contextlib.chdir(d):
@@ -23774,9 +24134,7 @@ class ConfigSnapshotPersistence(unittest.TestCase):
             self.assertIsNotNone(lspec._config_snapshot())
             lspec.forget_history()
         extra2 = os.path.join(d2, "extra.gitconfig")
-        Path(extra2).write_text(
-            "[lspec]\n\tclaimremote = included\n", encoding="utf-8"
-        )
+        Path(extra2).write_text("[lspec]\n\tclaimremote = included\n", encoding="utf-8")
         with open(os.path.join(d2, ".git", "config"), "a", encoding="utf-8") as f:
             f.write("[include]\n\tpath = " + Path(extra2).as_posix() + "\n")
         with contextlib.chdir(d2):
@@ -24039,7 +24397,9 @@ class StatusSnapshotConsolidation(unittest.TestCase):
                 text=True,
             ).stdout.strip()
         )
-        return f"basis {head} + uncommitted changes" if dirty else f"basis {head}", dirty
+        return (
+            f"basis {head} + uncommitted changes" if dirty else f"basis {head}"
+        ), dirty
 
     def ref_working_changes(self, d):
         out = subprocess.run(
@@ -24308,9 +24668,7 @@ class StatusSnapshotConsolidation(unittest.TestCase):
             self.assertEqual((changes, self.status_count(calls)), ([], 1))
             calls, changes = self.git_calls(lambda: lspec.working_changes(d))
             self.assertEqual((changes, calls), ([], []))
-            n = lspec.rewrite(
-                os.path.join(d, "motor.html"), [(r"120 kW", "105 kW")]
-            )
+            n = lspec.rewrite(os.path.join(d, "motor.html"), [(r"120 kW", "105 kW")])
             self.assertEqual(n, 1)
             self.assertEqual(lspec._STATUS_MEMO, {})
             calls, changes = self.git_calls(lambda: lspec.working_changes(d))
@@ -24387,7 +24745,6 @@ class StatusSnapshotConsolidation(unittest.TestCase):
             ):
                 fp = lspec._status_fingerprint(d)
             self.assertIsNotNone(fp)
-
 
 
 from types import SimpleNamespace as SimpleNamespaceMod

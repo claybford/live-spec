@@ -18200,6 +18200,169 @@ class ArchivedRecordsMemo(unittest.TestCase):
             self.assertEqual(again, first)
             self.assertEqual(len(self.archive_trees(calls)), 1, calls)
 
+    def warm_tree_files(self, *commits):
+        specs = [commit + "^{tree}" for commit in commits]
+        for commit in (self.c1, self.c2, self.c3, self.c4):
+            spec = commit + "^{tree}"
+            if spec not in specs:
+                specs.append(spec)
+            if len(specs) >= 3:
+                break
+        with contextlib.chdir(self.d):
+            lspec._repo_facts(self.d)
+            self.assertTrue(lspec._prefetch_tree_listings(specs, cwd=self.d))
+
+    def test_cached_canonical_tree_files_avoid_archive_ls_tree(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            expected, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(len(expected), 1)
+            ls_trees = [c for c in calls if c[:2] == ("git", "ls-tree")]
+            self.assertEqual(len(ls_trees), 1, calls)
+            self.assertEqual(
+                ls_trees[0][1:],
+                ("ls-tree", "-r", "--full-tree", self.c4, "--", lspec.PAR_ARCHIVE),
+            )
+            lspec.forget_history()
+            self.warm_tree_files(self.c4, self.c2, self.c3)
+            self.assertIsNotNone(
+                lspec._par_tree_files_from_raw(self.d, self.c4 + "^{tree}")
+            )
+            warm, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(warm, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+            empty, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(empty, [])
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            fresh, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(fresh, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+
+    def test_cached_archive_records_preserve_order_and_no_archive_trees(self):
+        d = self.d
+        archive = Path(d, ".lspec", "landings")
+        tree = sh("git", "rev-parse", self.c3 + "^{tree}", cwd=d).strip()
+        source = "0" * 40
+        message = (
+            "review: landing task-zero\n\n"
+            f"Reconciled: candidate {self.c3} {tree}\n"
+            f"Reconciled: landing-v1 {source} {self.c2} {self.c1} squash\n"
+            'Reconciled: landing-source-v1 {"target":"origin/main"}\n'
+        )
+        raw = (
+            f"tree {tree}\n"
+            f"parent {self.c3}\n"
+            "author t <t@t> 0 +0000\n"
+            "committer t <t@t> 0 +0000\n\n" + message
+        ).encode()
+        archive.joinpath(f"{source}-{self.c2}.commit").write_bytes(raw)
+        commit(d, "docs: second archive")
+        c5 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            expected, calls = self.launches(
+                lambda: lspec.par_archived_records(c5, [c5])
+            )
+            self.assertEqual(len(expected), 2)
+            self.assertNotEqual(expected[0], expected[1])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            self.warm_tree_files(c5, self.c2, self.c3)
+            got, calls = self.launches(lambda: lspec.par_archived_records(c5, [c5]))
+            self.assertEqual(got, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            fresh, calls = self.launches(lambda: lspec.par_archived_records(c5, [c5]))
+            self.assertEqual(fresh, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+            empty, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(empty, [])
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+
+    def test_invalid_archive_errors_match_cached_and_git_paths(self):
+        d = self.d
+        archive = Path(d, ".lspec", "landings")
+        malformed = archive.joinpath(f"{'b' * 40}-{self.c2}.commit")
+        malformed.write_bytes(b"not a commit")
+        commit(d, "docs: malformed archive")
+        c5 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+
+        def error_message(commit_sha):
+            try:
+                lspec.par_archived_records(commit_sha, [commit_sha])
+            except lspec.ParallelError as exc:
+                return str(exc)
+            return None
+
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            expected, calls = self.launches(lambda: error_message(c5))
+            self.assertIn("invalid landing receipt", expected)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            self.warm_tree_files(c5, self.c1, self.c2)
+            got, calls = self.launches(lambda: error_message(c5))
+            self.assertEqual(got, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+
+            os.remove(malformed)
+            sh("git", "add", "-A", cwd=d)
+            oid = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    cwd=d,
+                    input=b"archive bytes",
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
+            bad_path = f"{lspec.PAR_ARCHIVE}/{'c' * 40}-{self.c2}.commit"
+            sh(
+                "git",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"100755,{oid},{bad_path}",
+                cwd=d,
+            )
+            sh(
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "docs: bad archive mode",
+                cwd=d,
+            )
+            c6 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            lspec.forget_history()
+            expected, calls = self.launches(lambda: error_message(c6))
+            self.assertIn("invalid landing archive", expected)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            self.warm_tree_files(c6, self.c4, self.c3)
+            got, calls = self.launches(lambda: error_message(c6))
+            self.assertEqual(got, expected)
+            self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+
 
 def gated(*answers):
     """A digest-valid gate receipt naming ANSWERS, as a commit-body suffix."""
@@ -25589,6 +25752,259 @@ class StagedDiffFusion(unittest.TestCase):
         self.assertEqual(len(self.diff_calls(calls)), 1, calls)
         self.assertEqual(names4, ["b.txt"])
         self.assertIn("+changed b", hunks4["b.txt"])
+
+
+class HtmlFilesStatusDerivation(unittest.TestCase):
+    """Worktree HTML discovery reuses the cached index and repo-wide status
+    snapshot instead of a redundant ls-files query, with exact parity against
+    the original query and its fallback paths."""
+
+    def fixture(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+    @contextlib.contextmanager
+    def git_calls(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append(tuple(str(p) for p in cmd))
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def old_result(self, cwd, root):
+        r = subprocess.run(
+            [
+                "git",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "-z",
+                "--",
+                root,
+            ],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode == 0:
+            top = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            return sorted(
+                lspec.canon(os.path.join(top, y))
+                for y in r.stdout.split("\0")
+                if y and y.endswith(".html")
+            )
+        walk_root = root if os.path.isabs(root) else os.path.join(cwd, root)
+        out = []
+        for d, dirs, files in os.walk(walk_root):
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            out += [
+                lspec.canon(os.path.join(d, f)) for f in files if f.endswith(".html")
+            ]
+        return sorted(out)
+
+    def assert_parity(self, cwd, root):
+        expected = self.old_result(cwd, root)
+        with contextlib.chdir(cwd):
+            lspec.forget_history()
+            got = lspec.html_files(root)
+        self.assertEqual(got, expected)
+        return got
+
+    def test_worktree_derivation_matches_ls_files_across_states(self):
+        d = self.fixture()
+        sub = os.path.join(d, "sub dir")
+        os.makedirs(os.path.join(sub, "nested"))
+        for rel, text in {
+            "clean.html": "clean",
+            "tracked.html": "tracked ignored",
+            ".gitignore": "tracked.html\nignored.html\n",
+            "sub dir/ü.html": "unicode",
+            "sub dir/nested/deep.html": "deep",
+            "notes.txt": "not html",
+        }.items():
+            Path(d, rel).parent.mkdir(parents=True, exist_ok=True)
+            Path(d, rel).write_text(text, encoding="utf-8")
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "add", "-f", "tracked.html", cwd=d)
+        commit(d, "docs: fixture files")
+        self.assert_parity(d, d)
+        self.assert_parity(d, sub)
+        self.assert_parity(d, "sub dir")
+        self.assert_parity(sub, ".")
+
+        Path(d, "untracked.html").write_text("u", encoding="utf-8")
+        Path(sub, "untracked two.html").write_text("u", encoding="utf-8")
+        Path(d, "ignored.html").write_text("i", encoding="utf-8")
+        self.assert_parity(d, d)
+        self.assert_parity(d, sub)
+        self.assert_parity(sub, ".")
+        self.assert_parity(sub, os.pardir)
+
+        edit(d, "clean.html", "clean", "changed")
+        os.remove(os.path.join(sub, "nested", "deep.html"))
+        Path(d, "added.html").write_text("a", encoding="utf-8")
+        sh("git", "add", "added.html", cwd=d)
+        sh("git", "mv", "notes.txt", "renamed.txt", cwd=d)
+        self.assert_parity(d, d)
+        self.assert_parity(d, sub)
+        self.assert_parity(sub, ".")
+
+    def test_conflict_stages_match_ls_files_and_keep_duplicates(self):
+        d = self.fixture()
+        for name in ("clash.html", "other.html"):
+            Path(d, name).write_text("base\n", encoding="utf-8")
+        commit(d, "docs: base")
+        base = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        sh("git", "checkout", "-q", "-b", "side", cwd=d)
+        for name in ("clash.html", "other.html"):
+            Path(d, name).write_text("side\n", encoding="utf-8")
+        commit(d, "docs: side")
+        sh("git", "checkout", "-q", base, cwd=d)
+        for name in ("clash.html", "other.html"):
+            Path(d, name).write_text("main\n", encoding="utf-8")
+        commit(d, "docs: main")
+        merge = subprocess.run(
+            ["git", "merge", "side"], cwd=d, capture_output=True, text=True
+        )
+        self.assertNotEqual(merge.returncode, 0, merge.stdout)
+        got = self.assert_parity(d, d)
+        for name in ("clash.html", "other.html"):
+            self.assertEqual(got.count(lspec.canon(os.path.join(d, name))), 3, got)
+
+    def test_linked_worktree_parity(self):
+        d = self.fixture()
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        shutil.rmtree(wt)
+        sh("git", "worktree", "add", "-q", wt, "-b", "wtbranch", cwd=d)
+        nested = os.path.join(wt, "nested dir")
+        os.makedirs(nested)
+        Path(wt, "new.html").write_text("n", encoding="utf-8")
+        Path(nested, "日本語.html").write_text("u", encoding="utf-8")
+        Path(wt, ".gitignore").write_text("skip.html\n", encoding="utf-8")
+        Path(wt, "skip.html").write_text("i", encoding="utf-8")
+        sh(
+            "git",
+            "add",
+            "new.html",
+            "nested dir/日本語.html",
+            ".gitignore",
+            cwd=wt,
+        )
+        self.assert_parity(wt, wt)
+        self.assert_parity(wt, nested)
+        self.assert_parity(wt, ".")
+
+    def test_non_git_walk_and_outside_repo_fallbacks(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        os.makedirs(os.path.join(d, "nested"))
+        os.makedirs(os.path.join(d, ".hidden"))
+        for rel in ("a.html", "nested/b.html", ".hidden/c.html"):
+            Path(d, rel).write_text("x", encoding="utf-8")
+        got = self.assert_parity(d, d)
+        self.assertEqual(
+            got,
+            sorted(
+                (
+                    lspec.canon(os.path.join(d, "a.html")),
+                    lspec.canon(os.path.join(d, "nested", "b.html")),
+                )
+            ),
+        )
+        rd = self.fixture()
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        Path(outside, "out.html").write_text("o", encoding="utf-8")
+        self.assert_parity(rd, outside)
+
+    def test_derivation_reuses_status_snapshot_without_ls_files(self):
+        d = self.fixture()
+        Path(d, "extra.html").write_text("x", encoding="utf-8")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            with self.git_calls() as calls:
+                files = lspec.html_files(d)
+                changes = lspec.working_changes(lspec.repo_root())
+            self.assertIn(lspec.canon(os.path.join(d, "extra.html")), files)
+            self.assertEqual(
+                [c for c in calls if c[:2] == ("git", "ls-files")], [], calls
+            )
+            statuses = [
+                c for c in calls if c[:3] == ("git", "status", "--porcelain=v1")
+            ]
+            self.assertEqual(len(statuses), 1, calls)
+            self.assertIn(("untracked", "extra.html", None), changes)
+            with self.git_calls() as warm_calls:
+                again = lspec.html_files(d)
+            self.assertEqual(again, files)
+            self.assertEqual(warm_calls, [])
+
+    def test_unavailable_status_or_index_keeps_ls_files_without_extra_status(self):
+        d = self.fixture()
+        Path(d, "extra.html").write_text("x", encoding="utf-8")
+        expected = self.old_result(d, d)
+        with contextlib.chdir(d):
+            for kind in ("status", "index"):
+                lspec.forget_history()
+                with self.git_calls() as calls:
+                    if kind == "status":
+                        with mock.patch.object(
+                            lspec, "_status_snapshot", return_value=None
+                        ):
+                            got = lspec.html_files(d)
+                    else:
+                        with mock.patch.object(
+                            lspec, "_parse_index_cached_paths", return_value=None
+                        ):
+                            got = lspec.html_files(d)
+                self.assertEqual(got, expected)
+                ls = [c for c in calls if c[:2] == ("git", "ls-files")]
+                self.assertEqual(len(ls), 1, (kind, calls))
+                self.assertEqual(
+                    ls[0][1:],
+                    (
+                        "ls-files",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--full-name",
+                        "-z",
+                        "--",
+                        d,
+                    ),
+                )
+                statuses = [
+                    c for c in calls if c[:3] == ("git", "status", "--porcelain=v1")
+                ]
+                self.assertEqual(statuses, [], (kind, calls))
+
+    def test_staged_and_commit_basis_unchanged(self):
+        d = self.fixture()
+        Path(d, "staged.html").write_text("s", encoding="utf-8")
+        sh("git", "add", "staged.html", cwd=d)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            staged = lspec.html_files(d, "staged")
+            head = lspec.html_files(d, "HEAD")
+        self.assertIn(lspec.canon(os.path.join(d, "staged.html")), staged)
+        self.assertNotIn(lspec.canon(os.path.join(d, "staged.html")), head)
+        self.assertIn(lspec.canon(os.path.join(d, "main.html")), head)
 
 
 class MemoRegistries(unittest.TestCase):

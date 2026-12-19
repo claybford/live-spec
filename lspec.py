@@ -5216,6 +5216,185 @@ def under_imports(path, root):
     return canon(path).startswith(base + os.sep)
 
 
+def _parse_index_cached_paths(data):
+    """Every cached path in one Git index file, one per entry in index order
+    (conflict stages included), or None when the format cannot be read safely
+    (split or sparse index, unknown version, malformed or checksum mismatch)."""
+    if len(data) < 12 or data[:4] != b"DIRC":
+        return None
+    version = int.from_bytes(data[4:8], "big")
+    count = int.from_bytes(data[8:12], "big")
+    if version not in (2, 3, 4):
+        return None
+    for oid_len in (20, 32):
+        digest = hashlib.sha256 if oid_len == 32 else hashlib.sha1
+        end = len(data) - oid_len
+        if end < 12 or digest(data[:end]).digest() != data[end:]:
+            continue
+        pos, names, prev = 12, [], b""
+        ok = True
+        for _ in range(count):
+            start = pos
+            if pos + 40 + oid_len + 2 > end:
+                ok = False
+                break
+            mode = int.from_bytes(data[pos + 24 : pos + 28], "big")
+            if (mode & 0o170000) == 0o040000:
+                ok = False  # sparse directory entry: full names unavailable
+                break
+            pos += 40 + oid_len
+            flags = int.from_bytes(data[pos : pos + 2], "big")
+            pos += 2
+            header = 40 + oid_len + 2
+            if flags & 0x4000:
+                if version < 3 or pos + 2 > end:
+                    ok = False
+                    break
+                pos += 2
+                header += 2
+            if version == 4:
+                if pos >= end:
+                    ok = False
+                    break
+                c = data[pos]
+                pos += 1
+                strip = c & 0x7F
+                while c & 0x80:
+                    if pos >= end:
+                        ok = False
+                        break
+                    c = data[pos]
+                    pos += 1
+                    strip = ((strip + 1) << 7) | (c & 0x7F)
+                if not ok or strip > len(prev):
+                    ok = False
+                    break
+                nul = data.find(b"\0", pos, end)
+                if nul < 0:
+                    ok = False
+                    break
+                name = prev[: len(prev) - strip] + data[pos:nul]
+                prev = name
+                pos = nul + 1
+            else:
+                nlen = flags & 0x0FFF
+                if nlen < 0x0FFF:
+                    if pos + nlen >= end or data[pos + nlen] != 0:
+                        ok = False
+                        break
+                    name = data[pos : pos + nlen]
+                else:
+                    nul = data.find(b"\0", pos, end)
+                    if nul < 0:
+                        ok = False
+                        break
+                    name = data[pos:nul]
+                total = header + len(name) + 1
+                nxt = start + ((total + 7) // 8) * 8
+                if nxt > end or any(data[start + total : nxt]):
+                    ok = False
+                    break
+                pos = nxt
+            if not name or b"\0" in name:
+                ok = False
+                break
+            names.append(name)
+        if not ok or pos > end:
+            continue
+        while pos < end:
+            if pos + 8 > end:
+                ok = False
+                break
+            sig = data[pos : pos + 4]
+            size = int.from_bytes(data[pos + 4 : pos + 8], "big")
+            pos += 8
+            if sig in (b"link", b"sdir") or pos + size > end:
+                ok = False
+                break
+            pos += size
+        if ok and pos == end:
+            return names
+    return None
+
+
+def _index_cached_names(top):
+    """Repo-root-relative cached names read from the index file without a Git
+    process, or None when the location or format is unsupported so callers
+    keep the ls-files query."""
+    try:
+        info = _status_git_info(os.path.abspath(top))
+        if info is None:
+            return None
+        gitdir, _ = info
+        cwd = os.path.abspath(os.getcwd())
+        env_index = os.environ.get("GIT_INDEX_FILE")
+        if env_index is not None:
+            if not env_index:
+                return None
+            index = (
+                os.path.abspath(env_index)
+                if os.path.isabs(env_index)
+                else os.path.abspath(os.path.join(cwd, env_index))
+            )
+        else:
+            index = os.path.join(gitdir, "index")
+        fingerprint = _stat_fp(index)
+        if fingerprint is None:
+            return None
+        with open(index, "rb") as f:
+            data = f.read()
+        if _stat_fp(index) != fingerprint:
+            return None
+        paths = _parse_index_cached_paths(data)
+        if paths is None:
+            return None
+        return [_git_text_decode(path) for path in paths]
+    except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
+        return None
+
+
+def _worktree_html_names(root, top):
+    """Names of .html under ROOT from cached index names plus the untracked
+    entries of the repo-wide status snapshot, or None when either is unsafe
+    and callers keep the ls-files query."""
+    try:
+        target = os.path.abspath(
+            root if os.path.isabs(root) else os.path.join(os.getcwd(), root)
+        )
+        rel_native = os.path.relpath(canon(target), canon(top))
+    except (OSError, ValueError):
+        return None
+    if (
+        rel_native == os.pardir
+        or rel_native.startswith(os.pardir + os.sep)
+        or os.path.isabs(rel_native)
+    ):
+        return None
+    rel_root = posix(rel_native)
+    prefix = "" if rel_root in ("", ".") else rel_root.rstrip("/") + "/"
+    exact = None if not prefix else rel_root
+
+    def selected(name):
+        return not prefix or name == exact or name.startswith(prefix)
+
+    names = _index_cached_names(top)
+    if names is None:
+        return None
+    try:
+        snap = _status_snapshot(top)
+    except (OSError, RuntimeError):
+        return None
+    if snap is None:
+        return None
+    out = [name for name in names if selected(name) and name.endswith(".html")]
+    out.extend(
+        path
+        for x, _, path, _ in snap["raw"]
+        if x == "?" and selected(path) and path.endswith(".html")
+    )
+    return out
+
+
 def html_files(root, basis="worktree"):
     """All .html under root, at BASIS ('worktree', 'staged', or a commit ref).
     Worktree: tracked plus untracked files that .gitignore does not exclude
@@ -5243,6 +5422,11 @@ def html_files(root, basis="worktree"):
             for y in names
             if y.endswith(".html") and y.startswith(prefix)
         )
+    top = repo_root()
+    if top is not None:
+        names = _worktree_html_names(root, top)
+        if names is not None:
+            return sorted(canon(os.path.join(top, y)) for y in names)
     r = subprocess.run(
         [
             "git",
@@ -22473,6 +22657,26 @@ PAR_ARCHIVE = ".lspec/landings"
 _PAR_ARCHIVE_MEMO = {}  # (tree, roots, cwd/env/object identity) -> successful (record, parent) pairs
 
 
+def _par_cached_archive_files(cwd, tree):
+    """Canonical full-tree file map for TREE from cached raw or persistent tree
+    data, without launching Git; None on a cache miss."""
+    if not isinstance(tree, str):
+        return None
+    cached = _PAR_TREE_FILES.get((cwd, tree))
+    if cached is not None:
+        return cached
+    raw = _par_tree_files_from_raw(cwd, tree)
+    if raw is not None:
+        return raw
+    if _FULL_OID_RE.fullmatch(tree):
+        expr = tree + "^{tree}"
+        cached = _PAR_TREE_FILES.get((cwd, expr))
+        if cached is not None:
+            return cached
+        return _par_tree_files_from_raw(cwd, expr)
+    return None
+
+
 def par_archived_records(tree, roots):
     """Read immutable review commits carried as files through host history rewrites."""
     roots = tuple(roots)
@@ -22480,16 +22684,33 @@ def par_archived_records(tree, roots):
     cached = _PAR_ARCHIVE_MEMO.get(key)
     if cached is not None:
         return list(cached)
-    entries = _pgit("ls-tree", "-r", "--full-tree", tree, "--", PAR_ARCHIVE)
+    candidates = []
+    files = _par_cached_archive_files(os.getcwd(), tree)
+    if files is not None:
+        for path in sorted(files):
+            name = re.fullmatch(
+                re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit",
+                path,
+            )
+            if not name:
+                continue
+            mode, oid = files[path]
+            kind = "commit" if mode == "160000" else "blob"
+            candidates.append((path, name, mode, kind, oid))
+    else:
+        entries = _pgit("ls-tree", "-r", "--full-tree", tree, "--", PAR_ARCHIVE)
+        for line in entries.splitlines():
+            meta, _, path = line.partition("\t")
+            name = re.fullmatch(
+                re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit",
+                path,
+            )
+            if not name:
+                continue
+            mode, kind, oid = meta.split()
+            candidates.append((path, name, mode, kind, oid))
     records = []
-    for line in entries.splitlines():
-        meta, _, path = line.partition("\t")
-        name = re.fullmatch(
-            re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit", path
-        )
-        if not name:
-            continue
-        mode, kind, oid = meta.split()
+    for path, name, mode, kind, oid in candidates:
         if mode != "100644" or kind != "blob":
             raise ParallelError(f"invalid landing archive {path}")
         raw = _par_blob(oid)

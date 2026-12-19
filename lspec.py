@@ -1280,7 +1280,7 @@ def _ancestry_object_environment(target):
 
 
 def _ancestry_cache_key(object_env, args):
-    return "\0".join((_ANCESTRY_SCHEMA, object_env, *args))
+    return _persistent_merge_key(_ANCESTRY_SCHEMA, object_env, *args)
 
 
 def _persistent_object_environment(target):
@@ -1326,14 +1326,16 @@ def _merge_base_run(args, cwd=None):
     # merge.json lives under the current checkout's git dir; reading it
     # through another cwd could add a discovery process.
     object_env = _persistent_object_environment(target)
-    if object_env is not None:
-        try:
-            data = cached_merge_part(
-                "ancestry", _ancestry_cache_key(object_env, tuple(args))
-            )
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-            data = None
-        if _ancestry_result_valid(args, data):
+    persist_key = (
+        _ancestry_cache_key(object_env, tuple(args)) if object_env is not None else None
+    )
+
+    def valid_ancestry(data):
+        return data if _ancestry_result_valid(args, data) else None
+
+    if persist_key is not None:
+        data = _persistent_get("ancestry", persist_key, valid_ancestry)
+        if data is not None:
             result = (data["returncode"], data["stdout"], data["stderr"])
             _MERGE_BASE_MEMO[key] = result
             return subprocess.CompletedProcess(["git", *args], *result)
@@ -1342,16 +1344,10 @@ def _merge_base_run(args, cwd=None):
     definitive = _ancestry_result_valid(args, data)
     if definitive:
         _MERGE_BASE_MEMO[key] = (r.returncode, r.stdout, r.stderr)
-        if object_env is not None:
-            try:
-                store_merge_part(
-                    "ancestry",
-                    _ancestry_cache_key(object_env, tuple(args)),
-                    data,
-                    _ANCESTRY_LIMIT,
-                )
-            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-                pass
+        if persist_key is not None:
+            _persistent_store(
+                "ancestry", persist_key, data, _ANCESTRY_LIMIT, valid_ancestry
+            )
     return r
 
 
@@ -1757,26 +1753,8 @@ def forget_discovery():
     _CONFIG_SNAP = None
     _CONFIG_GEN += 1
     _PAR_OBJECT_ENV = None
-    for memo in (
-        _ROOTS,
-        _GIT_PATHS,
-        _GIT_COMMON_DIRS,
-        _GITDIRS,
-        _REPO_FACTS,
-        _BRANCHES,
-        _SHALLOW_PROBES,
-        _SHALLOW,
-        _HEADS,
-        _HEAD_TREES,
-        _SHORT_HEADS,
-        _OBJECT_EXISTS,
-        _OBJECT_RESOLUTIONS,
-        _MERGE_BASE_MEMO,
-        _ANCESTRY_OBJECT_ENV,
-        _WRITE_TREES,
-    ):
+    for memo in _DISCOVERY_MEMOS:
         memo.clear()
-    _PAR_REFS_CACHE.clear()
 
 
 def repo_root():
@@ -2025,35 +2003,8 @@ def forget_history():
     flush_specs()
     flush_baselines()
     flush_merges()
-    _SPECS.clear()
-    _SPECS_USED.clear()
     _BASELINES_DIRTY.clear()
-    _BASELINE_PATHS.clear()
-    for memo in (
-        _FILES,
-        _BLOBS,
-        _LOGS,
-        _FLOORS,
-        _BASELINES,
-        _MERGE_SCANS,
-        _PAR_DISP_MEMO,
-        _PAR_TREE_FILES,
-        _PAR_BLOBS,
-        _PAR_ACTIVE_CACHE,
-        _SHALLOW,
-        _HEADS,
-        _HEAD_TREES,
-        _TREES,
-        _TREE_OBJECTS,
-        _TREE_LISTINGS,
-        _INDEX,
-        _INDEX_RAW,
-        _DIFFS,
-        _COMMIT_BODIES,
-        _CANON,
-        _RELS,
-        _REPO_RELS,
-    ):
+    for memo in _HISTORY_MEMOS:
         memo.clear()
 
 
@@ -3443,8 +3394,45 @@ _TREE_LISTING_KINDS = frozenset(("blob", "tree", "commit"))
 _TREE_MODE_TEXT_RE = re.compile(r"[0-7]{6}")
 
 
-def _persistent_merge_key(schema, object_env, oid):
-    return "\0".join((schema, object_env, oid))
+# Every process memo declares its layer, its clear registry
+# (_DISCOVERY_MEMOS or _HISTORY_MEMOS), schema/key identity, hit policy,
+# validator and bounds, invalidation path, fallback, and the process-count
+# test that protects it. Every persistent merge.json section declares its
+# layer, schema/key identity built by _persistent_merge_key, hit policy
+# (definitive answers only), section validator and bounds, invalidation path
+# (forget_history flushes then clears), best-effort fallback on unavailable
+# or malformed storage, and a warm fresh-process zero-subprocess test.
+_CACHE_ERROR_EXCEPTIONS = (OSError, RuntimeError, TypeError, ValueError, KeyError)
+
+
+def _persistent_merge_key(schema, *parts):
+    return "\0".join((schema, *parts))
+
+
+def _persistent_get(section, key, validate):
+    """Read and validate SECTION/KEY from merge.json, or return None on a
+    miss, corrupt entry or unavailable cache. Never raises for cache errors."""
+    try:
+        data = cached_merge_part(section, key)
+    except _CACHE_ERROR_EXCEPTIONS:
+        return None
+    if data is None:
+        return None
+    try:
+        return validate(data)
+    except _CACHE_ERROR_EXCEPTIONS:
+        return None
+
+
+def _persistent_store(section, key, data, limit, validate):
+    """Validate DATA and record it for SECTION/KEY, best effort. An invalid
+    payload or unavailable cache leaves the memo unchanged."""
+    try:
+        if validate(data) is None:
+            return
+        store_merge_part(section, key, data, limit)
+    except _CACHE_ERROR_EXCEPTIONS:
+        pass
 
 
 def _merge_payload_size(data):
@@ -3544,14 +3532,11 @@ def _valid_peel_payload(data, expr):
 def _cached_tree_listing(object_env, oid):
     if object_env is None:
         return None
-    try:
-        data = cached_merge_part(
-            "tree_listings",
-            _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    return _valid_tree_listing_payload(data)
+    return _persistent_get(
+        "tree_listings",
+        _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
+        _valid_tree_listing_payload,
+    )
 
 
 def _store_tree_listing(object_env, oid, listing):
@@ -3559,29 +3544,25 @@ def _store_tree_listing(object_env, oid, listing):
         return
     try:
         data = {path: [kind, child] for path, (kind, child) in listing.items()}
-        if _valid_tree_listing_payload(data) is None:
-            return
-        store_merge_part(
-            "tree_listings",
-            _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
-            data,
-            _TREE_LISTING_LIMIT,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    except _CACHE_ERROR_EXCEPTIONS:
+        return
+    _persistent_store(
+        "tree_listings",
+        _persistent_merge_key(_TREE_LISTING_SCHEMA, object_env, oid),
+        data,
+        _TREE_LISTING_LIMIT,
+        _valid_tree_listing_payload,
+    )
 
 
 def _cached_tree_pair(object_env, tree_oid):
     if object_env is None:
         return None
-    try:
-        data = cached_merge_part(
-            "tree_pairs",
-            _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    return _valid_tree_pair_payload(data)
+    return _persistent_get(
+        "tree_pairs",
+        _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
+        _valid_tree_pair_payload,
+    )
 
 
 def _store_tree_pair(object_env, tree_oid, pair):
@@ -3595,16 +3576,15 @@ def _store_tree_pair(object_env, tree_oid, pair):
             "full": {path: [kind, child] for path, (kind, child) in full.items()},
             "files": {path: [mode, child] for path, (mode, child) in files.items()},
         }
-        if _valid_tree_pair_payload(data) is None:
-            return
-        store_merge_part(
-            "tree_pairs",
-            _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
-            data,
-            _TREE_PAIR_LIMIT,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    except _CACHE_ERROR_EXCEPTIONS:
+        return
+    _persistent_store(
+        "tree_pairs",
+        _persistent_merge_key(_TREE_PAIR_SCHEMA, object_env, tree_oid),
+        data,
+        _TREE_PAIR_LIMIT,
+        _valid_tree_pair_payload,
+    )
 
 
 def _remember_tree_pair(object_env, base, env, tree_oid, pair, persist=True):
@@ -3621,14 +3601,11 @@ def _cached_object_peel(object_env, env, target, expr):
         or not _IMMUTABLE_PEEL_RE.fullmatch(expr)
     ):
         return None
-    try:
-        data = cached_merge_part(
-            "object_peels",
-            _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    oid = _valid_peel_payload(data, expr)
+    oid = _persistent_get(
+        "object_peels",
+        _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
+        lambda data: _valid_peel_payload(data, expr),
+    )
     if oid is None:
         return None
     for lookup in dict.fromkeys((target, _tree_cache_base(target))):
@@ -3649,21 +3626,17 @@ def _store_object_peel(object_env, expr, oid):
     if len(oid) != len(expr.rsplit("^{", 1)[0]):
         return
     data = {"oid": oid}
-    if _valid_peel_payload(data, expr) is None:
-        return
-    try:
-        store_merge_part(
-            "object_peels",
-            _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
-            data,
-            _PEEL_LIMIT,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    _persistent_store(
+        "object_peels",
+        _persistent_merge_key(_PEEL_SCHEMA, object_env, expr),
+        data,
+        _PEEL_LIMIT,
+        lambda data: _valid_peel_payload(data, expr),
+    )
 
 
 def _merge_lineage_key(object_env, head, other):
-    return "\0".join((_MERGE_LINEAGE_SCHEMA, object_env, head, other))
+    return _persistent_merge_key(_MERGE_LINEAGE_SCHEMA, object_env, head, other)
 
 
 def _valid_merge_lineage_payload(data):
@@ -3702,14 +3675,11 @@ def _cached_merge_lineage(object_env, head, other):
         or not _FULL_OID_RE.fullmatch(other)
     ):
         return None
-    try:
-        data = cached_merge_part(
-            _MERGE_LINEAGE_SECTION,
-            _merge_lineage_key(object_env, head, other),
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    return _valid_merge_lineage_payload(data)
+    return _persistent_get(
+        _MERGE_LINEAGE_SECTION,
+        _merge_lineage_key(object_env, head, other),
+        _valid_merge_lineage_payload,
+    )
 
 
 def _store_merge_lineage(object_env, head, other, base, ungated):
@@ -3730,17 +3700,13 @@ def _store_merge_lineage(object_env, head, other, base, ungated):
             return
         paths.append(path)
     data = {"base": base, "ungated": sorted(set(paths))}
-    if _valid_merge_lineage_payload(data) is None:
-        return
-    try:
-        store_merge_part(
-            _MERGE_LINEAGE_SECTION,
-            _merge_lineage_key(object_env, head, other),
-            data,
-            _MERGE_LINEAGE_LIMIT,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    _persistent_store(
+        _MERGE_LINEAGE_SECTION,
+        _merge_lineage_key(object_env, head, other),
+        data,
+        _MERGE_LINEAGE_LIMIT,
+        _valid_merge_lineage_payload,
+    )
 
 
 def cached_merge_scan(key):
@@ -17557,14 +17523,11 @@ def _valid_par_active_payload(data):
 def _cached_par_active(object_env, parent):
     if object_env is None:
         return None
-    try:
-        data = cached_merge_part(
-            "par_active",
-            _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    return _valid_par_active_payload(data)
+    return _persistent_get(
+        "par_active",
+        _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
+        _valid_par_active_payload,
+    )
 
 
 def _store_par_active(object_env, parent, active):
@@ -17575,18 +17538,13 @@ def _store_par_active(object_env, parent, active):
         or type(active) is not bool
     ):
         return
-    data = {"active": active}
-    if _valid_par_active_payload(data) is None:
-        return
-    try:
-        store_merge_part(
-            "par_active",
-            _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
-            data,
-            _PAR_ACTIVE_LIMIT,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    _persistent_store(
+        "par_active",
+        _persistent_merge_key(_PAR_ACTIVE_SCHEMA, object_env, parent),
+        {"active": active},
+        _PAR_ACTIVE_LIMIT,
+        _valid_par_active_payload,
+    )
 
 
 def _par_active_legacy(parent):
@@ -18245,7 +18203,7 @@ def _par_refs_cache_key(object_env, common, env, fingerprint):
         env=env,
         refs=fingerprint,
     )
-    return "\0".join((_PAR_REFS_SCHEMA, _pdigest(identity)))
+    return _persistent_merge_key(_PAR_REFS_SCHEMA, _pdigest(identity))
 
 
 def _par_refs_persist_key(common):
@@ -18331,11 +18289,7 @@ def _valid_par_refs_payload(data):
 def _cached_par_refs(persist_key):
     if persist_key is None:
         return None
-    try:
-        data = cached_merge_part(_PAR_REFS_SECTION, persist_key)
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        return None
-    return _valid_par_refs_payload(data)
+    return _persistent_get(_PAR_REFS_SECTION, persist_key, _valid_par_refs_payload)
 
 
 def _store_par_refs(persist_key, result):
@@ -18343,12 +18297,13 @@ def _store_par_refs(persist_key, result):
         return
     rc, out, err = result
     data = {"returncode": rc, "stdout": out, "stderr": err}
-    if _valid_par_refs_payload(data) is None:
-        return
-    try:
-        store_merge_part(_PAR_REFS_SECTION, persist_key, data, _PAR_REFS_LIMIT)
-    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
-        pass
+    _persistent_store(
+        _PAR_REFS_SECTION,
+        persist_key,
+        data,
+        _PAR_REFS_LIMIT,
+        _valid_par_refs_payload,
+    )
 
 
 def _par_ref_reads():
@@ -21878,6 +21833,58 @@ def par_inherited_dispositions(sc, sha, parents, body=None):
 _PAR_DISP_MEMO = (
     {}
 )  # merge sha -> its inherited dispositions: a commit's content never changes
+
+# Process-memo registries: clear every process memo through the right list.
+# Every future memo declares its layer, registry (one of these), schema/key
+# identity, hit policy, validator and bounds, invalidation path, fallback, and
+# the process-count test that holds it.
+_DISCOVERY_MEMOS = [
+    _ROOTS,
+    _GIT_PATHS,
+    _GIT_COMMON_DIRS,
+    _GITDIRS,
+    _REPO_FACTS,
+    _BRANCHES,
+    _SHALLOW_PROBES,
+    _SHALLOW,
+    _HEADS,
+    _HEAD_TREES,
+    _SHORT_HEADS,
+    _OBJECT_EXISTS,
+    _OBJECT_RESOLUTIONS,
+    _MERGE_BASE_MEMO,
+    _ANCESTRY_OBJECT_ENV,
+    _WRITE_TREES,
+    _PAR_REFS_CACHE,
+]
+_HISTORY_MEMOS = [
+    _FILES,
+    _BLOBS,
+    _LOGS,
+    _FLOORS,
+    _BASELINES,
+    _MERGE_SCANS,
+    _PAR_DISP_MEMO,
+    _PAR_TREE_FILES,
+    _PAR_BLOBS,
+    _PAR_ACTIVE_CACHE,
+    _SHALLOW,
+    _HEADS,
+    _HEAD_TREES,
+    _TREES,
+    _TREE_OBJECTS,
+    _TREE_LISTINGS,
+    _INDEX,
+    _INDEX_RAW,
+    _DIFFS,
+    _COMMIT_BODIES,
+    _CANON,
+    _RELS,
+    _REPO_RELS,
+    _SPECS,
+    _SPECS_USED,
+    _BASELINE_PATHS,
+]
 
 
 def _par_restored(sc, head, q):

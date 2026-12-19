@@ -23062,6 +23062,451 @@ class StagedDiffFusion(unittest.TestCase):
         self.assertIn("+changed b", hunks4["b.txt"])
 
 
+class MemoRegistries(unittest.TestCase):
+    """Process memos clear through the discovery/history registries; registry
+    operations preserve config state and never touch on-disk cache files."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def test_registries_cover_every_current_memo(self):
+        discovery = (
+            "_ROOTS",
+            "_GIT_PATHS",
+            "_GIT_COMMON_DIRS",
+            "_GITDIRS",
+            "_REPO_FACTS",
+            "_BRANCHES",
+            "_SHALLOW_PROBES",
+            "_SHALLOW",
+            "_HEADS",
+            "_HEAD_TREES",
+            "_SHORT_HEADS",
+            "_OBJECT_EXISTS",
+            "_OBJECT_RESOLUTIONS",
+            "_MERGE_BASE_MEMO",
+            "_ANCESTRY_OBJECT_ENV",
+            "_WRITE_TREES",
+            "_PAR_REFS_CACHE",
+        )
+        history = (
+            "_FILES",
+            "_BLOBS",
+            "_LOGS",
+            "_FLOORS",
+            "_BASELINES",
+            "_MERGE_SCANS",
+            "_PAR_DISP_MEMO",
+            "_PAR_TREE_FILES",
+            "_PAR_BLOBS",
+            "_PAR_ACTIVE_CACHE",
+            "_SHALLOW",
+            "_HEADS",
+            "_HEAD_TREES",
+            "_TREES",
+            "_TREE_OBJECTS",
+            "_TREE_LISTINGS",
+            "_INDEX",
+            "_INDEX_RAW",
+            "_DIFFS",
+            "_COMMIT_BODIES",
+            "_CANON",
+            "_RELS",
+            "_REPO_RELS",
+            "_SPECS",
+            "_SPECS_USED",
+            "_BASELINE_PATHS",
+        )
+        self.assertEqual(
+            {id(m) for m in lspec._DISCOVERY_MEMOS},
+            {id(getattr(lspec, name)) for name in discovery},
+        )
+        self.assertEqual(
+            {id(m) for m in lspec._HISTORY_MEMOS},
+            {id(getattr(lspec, name)) for name in history},
+        )
+
+    def test_dummy_registered_memo_is_cleared_by_the_right_function(self):
+        discovery_dummy, history_dummy = {"d": 1}, {"h": 2}
+        lspec._DISCOVERY_MEMOS.append(discovery_dummy)
+        lspec._HISTORY_MEMOS.append(history_dummy)
+
+        def cleanup():
+            for registry, dummy in (
+                (lspec._DISCOVERY_MEMOS, discovery_dummy),
+                (lspec._HISTORY_MEMOS, history_dummy),
+            ):
+                for i, memo in enumerate(registry):
+                    if memo is dummy:
+                        del registry[i]
+                        break
+
+        self.addCleanup(cleanup)
+        lspec.forget_discovery()
+        self.assertEqual(discovery_dummy, {})
+        self.assertEqual(history_dummy, {"h": 2})
+        discovery_dummy["d"] = 1
+        lspec.forget_history()
+        self.assertEqual(discovery_dummy, {})
+        self.assertEqual(history_dummy, {})
+
+    def test_forget_preserves_config_and_par_object_environment(self):
+        lspec._CONFIG_SNAP = {"sentinel": True}
+        before = lspec._CONFIG_GEN
+        lspec._PAR_OBJECT_ENV = "sentinel"
+        lspec.forget_discovery()
+        self.assertIsNone(lspec._CONFIG_SNAP)
+        self.assertEqual(lspec._CONFIG_GEN, before + 1)
+        self.assertIsNone(lspec._PAR_OBJECT_ENV)
+        lspec._CONFIG_SNAP = {"sentinel": True}
+        before = lspec._CONFIG_GEN
+        lspec._PAR_OBJECT_ENV = "sentinel"
+        lspec.forget_history()
+        self.assertIsNone(lspec._CONFIG_SNAP)
+        self.assertEqual(lspec._CONFIG_GEN, before + 1)
+        self.assertIsNone(lspec._PAR_OBJECT_ENV)
+
+    def test_registry_clear_leaves_disk_cache_files_untouched(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            cache = state_file(d, "merge.json")
+            history = state_file(d, "history.json")
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text('{"sentinel": true}\n', encoding="utf-8")
+            history.write_text('{"sentinel": true}\n', encoding="utf-8")
+            before = (cache.read_bytes(), history.read_bytes())
+            lspec.forget_discovery()
+            lspec.forget_history()
+            self.assertEqual((cache.read_bytes(), history.read_bytes()), before)
+
+    def test_forget_flushes_dirty_merge_memo_before_clearing(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            key = "sentinel-key"
+            data = {"returncode": 0, "stdout": "", "stderr": ""}
+            lspec.store_merge_part("ancestry", key, data, lspec._ANCESTRY_LIMIT)
+            self.assertIn("ancestry", lspec.merge_store())
+            lspec.forget_history()
+            self.assertEqual(lspec._MERGE_SCANS, {})
+            stored = json.loads(state_file(d, "merge.json").read_text())
+            self.assertEqual(stored["ancestry"][key]["data"], data)
+            self.assertEqual(
+                stored["ancestry"][key]["digest"], lspec._pdigest([key, data])
+            )
+
+
+class PersistentCacheHelpers(unittest.TestCase):
+    """The shared merge.json helpers preserve legacy section keys, payload
+    shapes and validators, miss/fallback rather than raise, and add no Git
+    process on warm use."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def fixture(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        base = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: second")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        main_oid = sh("git", "rev-parse", "HEAD:main.html", cwd=d).strip()
+        motor_oid = sh("git", "rev-parse", "HEAD:motor.html", cwd=d).strip()
+        return d, base, head, tree, main_oid, motor_oid
+
+    def legacy_keys(self, d, base, head, tree, object_env, env):
+        common = lspec._par_common_dir_fast()
+        fingerprint = lspec._par_ref_fingerprint_safe(common)
+        identity = dict(
+            schema=lspec._PAR_REFS_SCHEMA,
+            object_env=object_env,
+            common=(common, os.path.realpath(common)),
+            env=env,
+            refs=fingerprint,
+        )
+        return {
+            "ancestry": lspec._ANCESTRY_SCHEMA
+            + "\0"
+            + object_env
+            + "\0merge-base\0--is-ancestor\0"
+            + base
+            + "\0"
+            + head,
+            "tree_listings": lspec._TREE_LISTING_SCHEMA
+            + "\0"
+            + object_env
+            + "\0"
+            + tree,
+            "tree_pairs": lspec._TREE_PAIR_SCHEMA + "\0" + object_env + "\0" + tree,
+            "object_peels": lspec._PEEL_SCHEMA
+            + "\0"
+            + object_env
+            + "\0"
+            + head
+            + "^{tree}",
+            "par_active": lspec._PAR_ACTIVE_SCHEMA
+            + "\0"
+            + object_env
+            + "\0"
+            + head,
+            "par_refs": lspec._PAR_REFS_SCHEMA
+            + "\0"
+            + lspec._pdigest(identity),
+            "merge_lineage": lspec._MERGE_LINEAGE_SCHEMA
+            + "\0"
+            + object_env
+            + "\0"
+            + head
+            + "\0"
+            + base,
+        }
+
+    def test_key_builder_preserves_existing_formats(self):
+        self.assertEqual(lspec._persistent_merge_key("s", "a", "b"), "s\0a\0b")
+        self.assertEqual(
+            lspec._persistent_merge_key("s", "a", "b", "c"), "s\0a\0b\0c"
+        )
+        self.assertEqual(lspec._persistent_merge_key("s", "a"), "s\0a")
+        self.assertEqual(
+            lspec._ancestry_cache_key("e", ("merge-base", "--all", "a", "b")),
+            "ancestry-v1\0e\0merge-base\0--all\0a\0b",
+        )
+        self.assertEqual(
+            lspec._merge_lineage_key("e", "h", "o"), "lineage-v1\0e\0h\0o"
+        )
+
+    def test_helpers_swallow_cache_errors_and_validate(self):
+        for exc in (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            with mock.patch.object(lspec, "cached_merge_part", side_effect=exc("x")):
+                self.assertIsNone(lspec._persistent_get("s", "k", lambda d: d))
+            with mock.patch.object(lspec, "store_merge_part", side_effect=exc("x")):
+                self.assertIsNone(
+                    lspec._persistent_store("s", "k", {"x": 1}, 5, lambda d: d)
+                )
+        with mock.patch.object(lspec, "cached_merge_part", return_value={"x": 1}):
+            self.assertEqual(
+                lspec._persistent_get("s", "k", lambda d: d), {"x": 1}
+            )
+            self.assertIsNone(lspec._persistent_get("s", "k", lambda d: None))
+        with mock.patch.object(lspec, "store_merge_part") as store:
+            self.assertIsNone(
+                lspec._persistent_store("s", "k", {"x": 1}, 5, lambda d: None)
+            )
+            store.assert_not_called()
+            self.assertIsNone(
+                lspec._persistent_store("s", "k", {"x": 1}, 5, lambda d: d)
+            )
+            store.assert_called_once_with("s", "k", {"x": 1}, 5)
+
+    def test_object_env_none_helpers_noop_without_cache_calls(self):
+        with mock.patch.object(lspec, "cached_merge_part") as get, mock.patch.object(
+            lspec, "store_merge_part"
+        ) as store:
+            oid = "a" * 40
+            expr = oid + "^{tree}"
+            self.assertIsNone(lspec._cached_tree_listing(None, oid))
+            lspec._store_tree_listing(None, oid, {})
+            self.assertIsNone(lspec._cached_tree_pair(None, oid))
+            lspec._store_tree_pair(None, oid, ({}, {}))
+            self.assertIsNone(lspec._cached_object_peel(None, "env", "target", expr))
+            lspec._store_object_peel(None, expr, oid)
+            self.assertIsNone(lspec._cached_par_active(None, oid))
+            lspec._store_par_active(None, oid, True)
+            self.assertIsNone(lspec._cached_par_refs(None))
+            lspec._store_par_refs(None, (0, "", ""))
+            self.assertIsNone(lspec._cached_merge_lineage(None, oid, oid))
+            lspec._store_merge_lineage(None, oid, oid, oid, [])
+            get.assert_not_called()
+            store.assert_not_called()
+
+    def test_preseeded_old_format_entries_reuse_without_git(self):
+        d, base, head, tree, main_oid, motor_oid = self.fixture()
+        full = {"main.html": ["blob", main_oid], "motor.html": ["blob", motor_oid]}
+        files = {
+            "main.html": ["100644", main_oid],
+            "motor.html": ["100644", motor_oid],
+        }
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+            env = lspec._repo_env_tag()
+            keys = self.legacy_keys(d, base, head, tree, object_env, env)
+            payloads = {
+                "ancestry": {"returncode": 0, "stdout": "", "stderr": ""},
+                "tree_listings": full,
+                "tree_pairs": {"full": full, "files": files},
+                "object_peels": {"oid": tree},
+                "par_active": {"active": False},
+                "par_refs": {"returncode": 0, "stdout": "", "stderr": ""},
+                "merge_lineage": {"base": base, "ungated": []},
+            }
+            store = {"tool": lspec.parser_tag(), "scans": {}}
+            for section, data in payloads.items():
+                key = keys[section]
+                store[section] = {
+                    key: {"data": data, "digest": lspec._pdigest([key, data])}
+                }
+            cache = state_file(d, "merge.json")
+            lspec.write_json(str(cache), store)
+            before = cache.read_bytes()
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(command, *args, **kwargs):
+                if isinstance(command, (list, tuple)) and command[:1] == ["git"]:
+                    calls.append([str(part) for part in command[1:]])
+                return real(command, *args, **kwargs)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                result = lspec._pgit(
+                    "merge-base", "--is-ancestor", base, head, check=False
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(
+                    lspec._cached_tree_listing(object_env, tree),
+                    {path: tuple(value) for path, value in full.items()},
+                )
+                self.assertEqual(
+                    lspec._cached_tree_pair(object_env, tree),
+                    (
+                        {path: tuple(value) for path, value in full.items()},
+                        {path: tuple(value) for path, value in files.items()},
+                    ),
+                )
+                self.assertEqual(
+                    lspec._cached_object_peel(object_env, env, d, head + "^{tree}"),
+                    tree,
+                )
+                self.assertIs(lspec._cached_par_active(object_env, head), False)
+                self.assertEqual(
+                    lspec._cached_par_refs(keys["par_refs"]), (0, "", "")
+                )
+                self.assertEqual(
+                    lspec._cached_merge_lineage(object_env, head, base),
+                    (base, set()),
+                )
+                self.assertEqual(lspec._par_ref_reads(), (0, "", ""))
+                self.assertIs(lspec.par_active([head]), False)
+                self.assertEqual(
+                    lspec._par_tree_files(head + "^{tree}"),
+                    {path: tuple(value) for path, value in files.items()},
+                )
+            self.assertEqual(calls, [])
+            self.assertEqual(cache.read_bytes(), before)
+
+    def test_store_helpers_write_legacy_key_and_payload_shapes(self):
+        d, base, head, tree, main_oid, motor_oid = self.fixture()
+        full_tuples = {
+            "main.html": ("blob", main_oid),
+            "motor.html": ("blob", motor_oid),
+        }
+        files_tuples = {
+            "main.html": ("100644", main_oid),
+            "motor.html": ("100644", motor_oid),
+        }
+        full = {path: list(value) for path, value in full_tuples.items()}
+        files = {path: list(value) for path, value in files_tuples.items()}
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+            env = lspec._repo_env_tag()
+            keys = self.legacy_keys(d, base, head, tree, object_env, env)
+            lspec._store_tree_listing(object_env, tree, full_tuples)
+            lspec._store_tree_pair(object_env, tree, (full_tuples, files_tuples))
+            lspec._store_object_peel(object_env, head + "^{tree}", tree)
+            lspec._store_par_active(object_env, head, False)
+            lspec._store_par_refs(keys["par_refs"], (0, "", ""))
+            lspec._store_merge_lineage(object_env, head, base, base, set())
+            result = lspec._pgit(
+                "merge-base", "--is-ancestor", base, head, check=False
+            )
+            self.assertEqual(result.returncode, 0)
+            store = lspec.merge_store()
+            expected = {
+                "ancestry": {"returncode": 0, "stdout": "", "stderr": ""},
+                "tree_listings": full,
+                "tree_pairs": {"full": full, "files": files},
+                "object_peels": {"oid": tree},
+                "par_active": {"active": False},
+                "par_refs": {"returncode": 0, "stdout": "", "stderr": ""},
+                "merge_lineage": {"base": base, "ungated": []},
+            }
+            for section, data in expected.items():
+                key = keys[section]
+                self.assertEqual(set(store.get(section, {})), {key}, section)
+                entry = store[section][key]
+                self.assertEqual(set(entry), {"data", "digest"}, section)
+                self.assertEqual(entry["data"], data, section)
+                self.assertEqual(
+                    entry["digest"], lspec._pdigest([key, data]), section
+                )
+
+    def test_malformed_payloads_miss_for_every_migrated_section(self):
+        d, base, head, tree, main_oid, motor_oid = self.fixture()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+            env = lspec._repo_env_tag()
+            keys = self.legacy_keys(d, base, head, tree, object_env, env)
+            bad = {
+                "ancestry": {
+                    "returncode": 0,
+                    "stdout": "not-an-object\n",
+                    "stderr": "",
+                },
+                "tree_listings": {"bad": ["not-a-kind", "0" * 40]},
+                "tree_pairs": {
+                    "full": {"x": ["blob", "0" * 40]},
+                    "files": {"x": ["999999", "0" * 40]},
+                },
+                "object_peels": {"oid": "not-an-object-id"},
+                "par_active": {"active": 1},
+                "par_refs": {
+                    "returncode": 0,
+                    "stdout": "bad-line\n",
+                    "stderr": "",
+                },
+                "merge_lineage": {"base": "not-an-object-id", "ungated": []},
+            }
+            store = {"tool": lspec.parser_tag(), "scans": {}}
+            for section, data in bad.items():
+                key = keys[section]
+                store[section] = {
+                    key: {"data": data, "digest": lspec._pdigest([key, data])}
+                }
+            lspec.write_json(str(state_file(d, "merge.json")), store)
+            lspec.forget_history()
+            self.assertIsNone(lspec._cached_tree_listing(object_env, tree))
+            self.assertIsNone(lspec._cached_tree_pair(object_env, tree))
+            self.assertIsNone(
+                lspec._cached_object_peel(object_env, env, d, head + "^{tree}")
+            )
+            self.assertIsNone(lspec._cached_par_active(object_env, head))
+            self.assertIsNone(lspec._cached_par_refs(keys["par_refs"]))
+            self.assertIsNone(lspec._cached_merge_lineage(object_env, head, base))
+            query = ("merge-base", "--is-ancestor", base, head)
+            self.assertIsNone(
+                lspec._persistent_get(
+                    "ancestry",
+                    keys["ancestry"],
+                    lambda data: data
+                    if lspec._ancestry_result_valid(query, data)
+                    else None,
+                )
+            )
+
+
 from types import SimpleNamespace as SimpleNamespaceMod
 
 if __name__ == "__main__":

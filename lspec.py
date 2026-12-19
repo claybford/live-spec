@@ -740,11 +740,42 @@ def _trace_install():
 
 # =================================================================== git
 
+_GIT_MUTATING_COMMANDS = frozenset(
+    (
+        "add",
+        "apply",
+        "branch",
+        "checkout",
+        "clean",
+        "clone",
+        "commit",
+        "config",
+        "fetch",
+        "init",
+        "merge",
+        "mv",
+        "pull",
+        "push",
+        "read-tree",
+        "rebase",
+        "reset",
+        "restore",
+        "rm",
+        "stash",
+        "switch",
+        "tag",
+        "update-ref",
+        "worktree",
+    )
+)
+
 
 def git(*args, check=True, cwd=None):
     r = subprocess.run(
         ["git", *args], capture_output=True, text=True, cwd=cwd, check=False
     )
+    if args and args[0] in _GIT_MUTATING_COMMANDS:
+        forget_status()
     if check and r.returncode:
         raise RuntimeError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout
@@ -822,6 +853,7 @@ def _stat_fp(path):
 
 
 _GIT_PATHS = {}  # (cwd, env, name) -> (returncode, stdout, stderr)
+_STATUS_MEMO = {}  # (root, env) -> status snapshot under its state fingerprint
 _GIT_COMMON_DIRS = {}  # (cwd, env) -> absolute common dir
 _GITDIRS = {}  # (absolute target, env) -> absolute git dir
 _ROOTS = {}  # (cwd, repository env) -> repo root; a found root stays found
@@ -837,12 +869,29 @@ _OBJECT_RESOLUTIONS = {}  # (cwd, env, immutable peel expression) -> oid (hits o
 def _git_path_raw(name, cwd=None):
     """One resolved `--git-path NAME` as (returncode, stdout, stderr), memoized
     per cwd, environment and current config generation. A failed resolution or
-    an unreadable config listing is never cached."""
+    an unreadable config listing is never cached. The hooks path is reused from
+    the bundled repository facts while the same config files are unchanged; a
+    bare, unborn or partial discovery falls back to the single-purpose query."""
     gen = _config_generation()
     target = os.path.abspath(cwd) if cwd else os.getcwd()
-    key = (target, _repo_env_tag(), name, gen)
+    env = _repo_env_tag()
+    key = (target, env, name, gen)
     cached = _GIT_PATHS.get(key)
     if cached is None or cached[0] != 0:
+        snap = _CONFIG_SNAP if gen is not None else None
+        facts = _REPO_FACTS.get((target, env))
+        if (
+            name == "hooks"
+            and isinstance(snap, dict)
+            and "files" in snap
+            and facts is not None
+            and facts.get("hooks")
+            and facts.get("hooks_config_fp") is not None
+            and facts.get("hooks_config_fp") == tuple(snap["files"])
+        ):
+            cached = (0, facts["hooks"] + "\n", "")
+            _GIT_PATHS[key] = cached
+            return cached
         r = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-path", name],
             capture_output=True,
@@ -1458,11 +1507,11 @@ def _prefetch_commit_trees(refs, cwd=None):
 
 def _git_geometry(target):
     """One rev-parse query for TARGET's worktree top level, absolute git dir
-    and common dir, shallow state, object format and, when HEAD resolves,
-    HEAD's commit, tree and abbreviated name. An ordinary checkout answers
-    every fact in one process; a bare repository has no top level and an
-    unborn HEAD cannot resolve, so the combined query fails and callers fall
-    back to the single-purpose answers they need."""
+    and common dir, shallow state, object format, hooks path and, when HEAD
+    resolves, HEAD's commit, tree and abbreviated name. An ordinary checkout
+    answers every fact in one process; a bare repository has no top level and
+    an unborn HEAD cannot resolve, so the combined query fails and callers
+    fall back to the single-purpose answers they need."""
     return git(
         "rev-parse",
         "--is-shallow-repository",
@@ -1471,6 +1520,8 @@ def _git_geometry(target):
         "--absolute-git-dir",
         "--git-common-dir",
         "--show-object-format",
+        "--git-path",
+        "hooks",
         "HEAD^{commit}",
         "HEAD^{tree}",
         "--short",
@@ -1487,14 +1538,14 @@ def _geometry_facts(out):
     """Parsed bundled facts, or None unless the query printed every expected
     line with a usable value. Partial output is never accepted as success."""
     lines = out.splitlines()
-    if len(lines) != 8:
+    if len(lines) != 9:
         return None
-    shallow, root, gitdir, common, objfmt, head, tree, short = (
+    shallow, root, gitdir, common, objfmt, hooks, head, tree, short = (
         line.strip() for line in lines
     )
     if shallow not in ("true", "false"):
         return None
-    if not all((root, gitdir, common, objfmt)):
+    if not all((root, gitdir, common, objfmt, hooks)):
         return None
     if not (
         _FACTS_HEAD_RE.fullmatch(head)
@@ -1510,6 +1561,7 @@ def _geometry_facts(out):
         "shallow_path": os.path.join(common, "shallow"),
         "shallow": shallow,
         "object_format": objfmt,
+        "hooks": hooks,
         "head": head,
         "head_tree": tree,
         "short": short,
@@ -1583,6 +1635,9 @@ def _repo_facts(target):
         facts["head_fp"] = _head_fingerprint(facts["gitdir"])
     except (OSError, RuntimeError):
         facts["head_fp"] = None
+    facts["hooks_config_fp"] = _config_watch_fingerprint(
+        facts["gitdir"], facts["common"]
+    )
     _remember_repo_facts(target, env, facts)
     return facts
 
@@ -1611,21 +1666,25 @@ def git_dir_for(path=None):
     return gitdir
 
 
-def _config_watch_paths(origins):
+def _config_watch_paths(origins=(), gitdir=None, common=None):
     """Every config file whose edit could change a read: the origins Git
     reported, the local and worktree config paths (even when absent), and the
     default global and system files. Missing files are watched too, so creating
-    one invalidates the snapshot."""
+    one invalidates the snapshot. GITDIR and COMMON let bundled repository
+    facts name the local paths without another Git process."""
     paths = set(origins)
-    try:
-        gitdir = git_dir_for()
-    except (OSError, RuntimeError):
-        gitdir = None
+    if gitdir is None:
+        try:
+            gitdir = git_dir_for()
+        except (OSError, RuntimeError):
+            gitdir = None
     if gitdir:
+        if common is None:
+            common = session_common_dir()
         # The common config names every worktree's values; config.worktree is
         # the per-worktree file Git reads when extensions.worktreeConfig is on.
         paths.add(os.path.join(gitdir, "config.worktree"))
-        paths.add(os.path.join(session_common_dir(), "config"))
+        paths.add(os.path.join(common, "config"))
     home = os.path.expanduser("~")
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
     paths.update(
@@ -1638,6 +1697,17 @@ def _config_watch_paths(origins):
     return sorted(p for p in (os.path.abspath(p) for p in paths if p))
 
 
+def _config_watch_fingerprint(gitdir, common):
+    """The stat fingerprint of the config files Git could read for GITDIR and
+    COMMON, computed without spawning Git. None when the paths cannot be named."""
+    try:
+        return tuple(
+            (p, _stat_fp(p)) for p in _config_watch_paths((), gitdir, common)
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def _config_key(key):
     """Git config's key identity: section and variable names are
     case-insensitive, the subsection between them is case-sensitive."""
@@ -1648,6 +1718,207 @@ def _config_key(key):
         subsection, _, variable = rest.rpartition(".")
         return section.lower(), subsection, variable.lower()
     return section.lower(), "", rest.lower()
+
+
+_CONFIG_SNAPSHOT_SECTION = "config_snapshot"
+_CONFIG_SNAPSHOT_SCHEMA = "config-snapshot-v1"
+_CONFIG_SNAPSHOT_LIMIT = 16
+_CONFIG_SNAPSHOT_BYTES = 512 * 1024
+_CONFIG_SNAPSHOT_MAX_FILES = 256
+
+
+def _config_cache_ready(target, env):
+    """True when existing discovery already names this checkout's git dir, so
+    reading or writing merge.json adds no Git process. Never discovers."""
+    if (target, env) not in _GITDIRS and (target, env) not in _REPO_FACTS:
+        return False
+    try:
+        return bool(git_dir_for(target))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _config_env_payload(env):
+    return [list(x) if isinstance(x, tuple) else x for x in env]
+
+
+def _config_env_from_payload(raw):
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw:
+        if item is None or isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, list) and len(item) == 2 and all(
+            x is None or isinstance(x, str) for x in item
+        ):
+            out.append(tuple(item))
+        else:
+            return None
+    return tuple(out)
+
+
+def _config_snapshot_key(cwd, env):
+    return _persistent_merge_key(
+        _CONFIG_SNAPSHOT_SCHEMA, _pdigest([cwd, _config_env_payload(env)])
+    )
+
+
+def _valid_config_snapshot_payload(data, cwd, env, required_paths=None):
+    """The validated config snapshot, or None. Requires the complete shape,
+    matching cwd/env identity, every watched file still at its recorded stat
+    fingerprint and no include/includeIf entry."""
+    if not isinstance(data, dict) or set(data) != {
+        "cwd",
+        "env",
+        "files",
+        "values",
+        "remotes",
+    }:
+        return None
+    if data.get("cwd") != cwd:
+        return None
+    stored_env = _config_env_from_payload(data.get("env"))
+    if stored_env is None or stored_env != env:
+        return None
+    try:
+        if _merge_payload_size(data) > _CONFIG_SNAPSHOT_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    files = data.get("files")
+    if (
+        not isinstance(files, list)
+        or not files
+        or len(files) > _CONFIG_SNAPSHOT_MAX_FILES
+    ):
+        return None
+    out_files = []
+    seen_paths = set()
+    for item in files:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None
+        path, fp = item
+        if (
+            not isinstance(path, str)
+            or not path
+            or not os.path.isabs(path)
+            or path in seen_paths
+        ):
+            return None
+        seen_paths.add(path)
+        if fp is None:
+            norm_fp = None
+        elif isinstance(fp, (list, tuple)) and len(fp) == 3 and all(
+            type(x) is int for x in fp
+        ):
+            norm_fp = tuple(fp)
+        else:
+            return None
+        if _stat_fp(path) != norm_fp:
+            return None
+        out_files.append((path, norm_fp))
+    if required_paths is not None and not set(required_paths) <= seen_paths:
+        return None
+    values = data.get("values")
+    if not isinstance(values, list):
+        return None
+    parsed_values = {}
+    for item in values:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            return None
+        section, subsection, variable, value = item
+        if not all(isinstance(x, str) for x in item):
+            return None
+        if section != section.lower() or variable != variable.lower():
+            return None
+        if section.lower() in ("include", "includeif"):
+            return None
+        key = (section, subsection, variable)
+        if key in parsed_values:
+            return None
+        parsed_values[key] = value
+    remotes = data.get("remotes")
+    if remotes is None:
+        parsed_remotes = None
+    elif isinstance(remotes, list) and all(
+        isinstance(r, str) and r for r in remotes
+    ):
+        if remotes != sorted(set(remotes)):
+            return None
+        parsed_remotes = list(remotes)
+    else:
+        return None
+    return {
+        "cwd": cwd,
+        "env": env,
+        "files": out_files,
+        "values": parsed_values,
+        "remotes": parsed_remotes,
+    }
+
+
+def _config_required_watch_paths():
+    """The default watched config paths, named from existing discovery only."""
+    try:
+        return set(_config_watch_paths(()))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _load_persisted_config_snapshot(cwd, env):
+    """The validated persisted snapshot for CWD/ENV, or None; never adds a Git
+    process (it only reads merge.json when discovery already knows the git dir)."""
+    if not _config_cache_ready(cwd, env):
+        return None
+    required = _config_required_watch_paths()
+    if required is None:
+        return None
+    return _persistent_get(
+        _CONFIG_SNAPSHOT_SECTION,
+        _config_snapshot_key(cwd, env),
+        lambda data: _valid_config_snapshot_payload(data, cwd, env, required),
+    )
+
+
+def _store_persisted_config_snapshot(snap):
+    """Best-effort persisted copy of a complete, non-include SNAP."""
+    try:
+        cwd, env = snap["cwd"], snap["env"]
+        if not _config_cache_ready(cwd, env):
+            return
+        values = []
+        for (section, subsection, variable), value in sorted(
+            snap["values"].items()
+        ):
+            if section in ("include", "includeif"):
+                return
+            if not isinstance(value, str):
+                return
+            values.append([section, subsection, variable, value])
+        files = [
+            [path, None if fp is None else list(fp)]
+            for path, fp in snap["files"]
+        ]
+        data = {
+            "cwd": cwd,
+            "env": _config_env_payload(env),
+            "files": files,
+            "values": values,
+            "remotes": snap.get("remotes"),
+        }
+        required = _config_required_watch_paths()
+        _persistent_store(
+            _CONFIG_SNAPSHOT_SECTION,
+            _config_snapshot_key(cwd, env),
+            data,
+            _CONFIG_SNAPSHOT_LIMIT,
+            lambda payload: _valid_config_snapshot_payload(
+                payload, cwd, env, required
+            ),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        pass
 
 
 def _config_snapshot():
@@ -1670,6 +1941,12 @@ def _config_snapshot():
     ):
         return snap
     _CONFIG_SNAP = None
+    cached = _load_persisted_config_snapshot(cwd, env)
+    if cached is not None:
+        _CONFIG_GEN += 1
+        cached["gen"] = _CONFIG_GEN
+        _CONFIG_SNAP = cached
+        return _CONFIG_SNAP
     try:
         r = subprocess.run(
             ["git", "config", "--list", "--show-origin", "--null"],
@@ -1725,6 +2002,7 @@ def _config_snapshot():
         values=values,
         remotes=sorted(remotes) if remotes_ok else None,
     )
+    _store_persisted_config_snapshot(_CONFIG_SNAP)
     return _CONFIG_SNAP
 
 
@@ -1744,6 +2022,12 @@ def _config_generation():
     unreadable (callers must then not memoize a config-derived path)."""
     snap = _config_snapshot()
     return None if snap is None else snap["gen"]
+
+
+def forget_status():
+    """Drop the per-process status snapshot (lspec writes and git mutations;
+    forget_discovery clears it through the registry as well)."""
+    _STATUS_MEMO.clear()
 
 
 def forget_discovery():
@@ -2989,6 +3273,256 @@ def short_head(root=None):
     return head
 
 
+def _status_git_info(root):
+    """(gitdir, common) for ROOT's status fingerprint without a Git process:
+    existing discovery facts first, then the worktree's own .git entry. None
+    when no safe answer is available (callers keep their direct status query)."""
+    target = os.path.abspath(root)
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is not None and facts.get("gitdir") and facts.get("common"):
+        return facts["gitdir"], facts["common"]
+    gitdir = _GITDIRS.get((target, env))
+    if gitdir:
+        return gitdir, _common_dir_for_git_dir(gitdir)
+    env_gitdir = os.environ.get("GIT_DIR")
+    if env_gitdir:
+        if not os.path.isabs(env_gitdir):
+            return None
+        gitdir = os.path.abspath(env_gitdir)
+        return gitdir, _common_dir_for_git_dir(gitdir)
+    dotgit = os.path.join(target, ".git")
+    if os.path.isdir(dotgit):
+        gitdir = os.path.abspath(dotgit)
+    elif os.path.isfile(dotgit):
+        try:
+            with open(dotgit, encoding="utf-8") as f:
+                marker = f.read().strip()
+        except OSError:
+            return None
+        if not marker.startswith("gitdir:"):
+            return None
+        value = marker[len("gitdir:") :].strip()
+        if not value:
+            return None
+        gitdir = os.path.abspath(os.path.join(target, value))
+    else:
+        return None
+    return gitdir, _common_dir_for_git_dir(gitdir)
+
+
+def _status_fingerprint(root):
+    """What a status snapshot is valid under: env, HEAD, index stat and
+    watched config files. None when any piece cannot be named without a Git
+    process (callers then query directly). Worktree changes are covered by
+    explicit forget_status() calls from lspec writes and git mutations."""
+    target = os.path.abspath(root)
+    cwd = os.path.abspath(os.getcwd())
+    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        value = os.environ.get(name)
+        if value and not os.path.isabs(value) and cwd != target:
+            return None
+    info = _status_git_info(target)
+    if info is None:
+        return None
+    gitdir, common = info
+    try:
+        head_fp = _head_fingerprint(gitdir)
+    except (OSError, RuntimeError):
+        return None
+    env_index = os.environ.get("GIT_INDEX_FILE")
+    if env_index is not None:
+        if not env_index:
+            return None
+        if os.path.isabs(env_index):
+            index = os.path.abspath(env_index)
+        else:
+            if cwd != target:
+                return None
+            index = os.path.abspath(os.path.join(target, env_index))
+    else:
+        index = os.path.join(gitdir, "index")
+    config_fp = _config_watch_fingerprint(gitdir, common)
+    if config_fp is None:
+        return None
+    return (_repo_env_tag(), head_fp, index, _stat_fp(index), config_fp)
+
+
+def _parse_status_z(out):
+    """Raw porcelain v1 -z entries as (x, y, path, old-or-None)."""
+    tokens = out.split("\0")
+    raw = []
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if not entry:
+            continue
+        x = entry[0]
+        y = entry[1] if len(entry) > 1 else " "
+        path = entry[3:] if len(entry) > 3 else ""
+        old = None
+        if (x in "RC" or y in "RC") and i < len(tokens):
+            old = tokens[i]
+            i += 1
+        raw.append((x, y, path, old))
+    return raw
+
+
+def _status_changes(raw):
+    """working_changes() view from parsed raw entries, preserving exactly the
+    old parser's category/order/original-path semantics."""
+    changes = []
+    for x, y, path, old in raw:
+        if x == "?":
+            changes.append(("untracked", path, None))
+            continue
+        if x != " ":
+            changes.append(("staged", path, old))
+        if y != " ":
+            changes.append(("unstaged", path, old))
+    return changes
+
+
+def _status_untracked_hidden():
+    """True/False when the existing in-process config snapshot can answer
+    whether status.showUntrackedFiles=no withholds untracked entries from the
+    default status view; None when no current snapshot is available so callers
+    fall back to the direct git status query instead of starting a config
+    process. The explicit --untracked-files=all view keeps untracked entries."""
+    snap = _CONFIG_SNAP
+    if snap is None:
+        return None
+    try:
+        if (
+            snap.get("cwd") != os.getcwd()
+            or snap.get("env") != _repo_env_tag()
+            or not all(
+                _stat_fp(path) == fp for path, fp in snap.get("files", ())
+            )
+        ):
+            return None
+        value = snap["values"].get(_config_key("status.showUntrackedFiles"), "")
+    except (OSError, RuntimeError, TypeError, KeyError, AttributeError):
+        return None
+    if not isinstance(value, str):
+        return None
+    return value.strip().lower() == "no"
+
+
+def _status_dirty(raw):
+    if not raw:
+        return False
+    if any(x != "?" for x, _, _, _ in raw):
+        return True
+    hidden = _status_untracked_hidden()
+    if hidden is None:
+        return None
+    return not hidden
+
+
+def _status_run(args, cwd=None, check=True):
+    """Run a read-only status query without letting Git write back the index
+    read-only; the arguments and output match git() exactly."""
+    r = subprocess.run(
+        ["git", "status", *args],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+        cwd=cwd,
+        check=False,
+    )
+    if check and r.returncode:
+        raise RuntimeError(r.stderr.strip() or f"git status {' '.join(args)} failed")
+    return r.stdout
+
+
+def _status_snapshot(root):
+    """One repo-wide `status --porcelain=v1 --untracked-files=all -z` per root,
+    env and state fingerprint; None when a safe fingerprint cannot be built so
+    callers keep their direct query. Explicit invalidation after lspec writes,
+    git mutations and forget_discovery/history clears it, as do HEAD, index,
+    config or environment changes."""
+    target = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+    env = _repo_env_tag()
+    key = (target, env)
+    fp = _status_fingerprint(target)
+    if fp is None:
+        return None
+    cached = _STATUS_MEMO.get(key)
+    if cached is not None and cached.get("fp") == fp:
+        return cached
+    out = _status_run(
+        ("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root
+    )
+    raw = _parse_status_z(out)
+    post = _status_fingerprint(target)
+    if post == fp:
+        _STATUS_MEMO[key] = {"fp": fp, "raw": raw}
+    else:
+        _STATUS_MEMO.pop(key, None)
+    return {"fp": fp, "raw": raw}
+
+
+def _scoped_status_paths(raw, root, rels):
+    """Root-relative paths the scoped porcelain query would report for RELS,
+    derived from RAW; None when an exact derivation is unsafe (then callers run
+    the scoped query)."""
+    if not rels:
+        return None
+    if any("C" in (x + y) for x, y, _, _ in raw):
+        return None
+    cwd_abs = os.path.abspath(os.getcwd())
+    root_abs = os.path.abspath(root)
+    targets = []
+    for rel_path in rels:
+        if not isinstance(rel_path, str) or not rel_path:
+            return None
+        if (
+            rel_path.startswith(":")
+            or any(ch in rel_path for ch in "*?[\\\0\n")
+            or os.path.isabs(rel_path)
+            or rel_path in (".", "..")
+            or rel_path.startswith("../")
+        ):
+            return None
+        abs_target = os.path.normpath(
+            os.path.join(cwd_abs, rel_path.replace("/", os.sep))
+        )
+        if os.path.isdir(abs_target):
+            return None
+        try:
+            rel_root = os.path.relpath(abs_target, root_abs)
+        except ValueError:
+            return None
+        if rel_root in (".", os.pardir) or rel_root.startswith(os.pardir + os.sep):
+            return None
+        targets.append(rel_root.replace(os.sep, "/"))
+
+    def matches(path):
+        return any(path == t or path.startswith(t + "/") for t in targets)
+
+    hide_untracked = None
+    out = set()
+    for x, y, path, old in raw:
+        if x == "?":
+            if not matches(path):
+                continue
+            if hide_untracked is None:
+                hide_untracked = _status_untracked_hidden()
+                if hide_untracked is None:
+                    return None
+            if hide_untracked:
+                continue
+            out.add(path)
+            continue
+        if matches(path):
+            out.add(path)
+        if "R" in (x, y) and old and matches(old):
+            out.add(old)
+    return out
+
+
 def stamp(staged=False):
     root = repo_root()
     if root is None:
@@ -3005,10 +3539,13 @@ def stamp(staged=False):
         # Repo-wide: unfinished implementation work anywhere is part of the
         # basis story. Dependency-dirty tracking stays collection-scoped
         # (uncommitted()); an unrelated dirty file never manufactures debt.
-        dirty = git("status", "--porcelain").strip()
-        return f"basis {head}" + (" + uncommitted changes" if dirty else ""), bool(
-            dirty
-        )
+        snap = _status_snapshot(root)
+        dirty = None
+        if snap is not None:
+            dirty = _status_dirty(snap["raw"])
+        if dirty is None:
+            dirty = bool(_status_run(("--porcelain",)).strip())
+        return f"basis {head}" + (" + uncommitted changes" if dirty else ""), dirty
     except (RuntimeError, OSError):
         return f"basis {head}", False
 
@@ -3037,17 +3574,29 @@ def uncommitted(rels):
     paths = set()
     if dirty:
         root = repo_root() or os.getcwd()
-        entries = iter(
-            git("status", "--porcelain=v1", "-z", "--", *rels, check=False).split("\0")
+        snap = _status_snapshot(root)
+        derived = (
+            _scoped_status_paths(snap["raw"], root, rels)
+            if snap is not None
+            else None
         )
-        for entry in entries:
-            if not entry:
-                continue
-            paths.add(canon(os.path.join(root, entry[3:])))
-            if "R" in entry[:2] or "C" in entry[:2]:
-                old = next(entries, "")
-                if old:
-                    paths.add(canon(os.path.join(root, old)))
+        if derived is not None:
+            for path in derived:
+                paths.add(canon(os.path.join(root, path)))
+        else:
+            entries = iter(
+                _status_run(
+                    ("--porcelain=v1", "-z", "--", *rels), check=False
+                ).split("\0")
+            )
+            for entry in entries:
+                if not entry:
+                    continue
+                paths.add(canon(os.path.join(root, entry[3:])))
+                if "R" in entry[:2] or "C" in entry[:2]:
+                    old = next(entries, "")
+                    if old:
+                        paths.add(canon(os.path.join(root, old)))
     return line, paths
 
 
@@ -10052,28 +10601,13 @@ def message_problem(receipt, text):
 
 def working_changes(root):
     """Repo-wide porcelain inventory: (category, destination, original or None)."""
-    r = git("status", "--porcelain=v1", "--untracked-files=all", "-z", cwd=root)
-    changes = []
-    entries = r.split("\0")
-    i = 0
-    while i < len(entries):
-        e = entries[i]
-        i += 1
-        if not e:
-            continue
-        x, y, path = e[0], e[1], e[3:]
-        old = None
-        if x in "RC" or y in "RC":
-            old = entries[i]
-            i += 1  # rename/copy: the original path follows
-        if x == "?":
-            changes.append(("untracked", path, None))
-            continue
-        if x != " ":
-            changes.append(("staged", path, old))
-        if y != " ":
-            changes.append(("unstaged", path, old))
-    return changes
+    snap = _status_snapshot(root)
+    if snap is not None:
+        return _status_changes(snap["raw"])
+    out = _status_run(
+        ("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root
+    )
+    return _status_changes(_parse_status_z(out))
 
 
 def unfinished_notice():
@@ -11642,6 +12176,7 @@ def rewrite(path, pairs):
     if n:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(t)
+        forget_status()
     return n
 
 
@@ -11738,6 +12273,7 @@ def mv_file(col, old, new):
         git("mv", repo_rel(op), repo_rel(np_), cwd=repo_root())
     else:
         os.rename(op, np_)
+        forget_status()
     touched = {}
     # inbound references from every other file (split rows included)
     for q in col.specs:
@@ -13475,6 +14011,7 @@ def import_new(col, args):
     text = insert_row(col.main, row)
     with open(col.main, "w", encoding="utf-8") as fh:
         fh.write(text)
+    forget_status()
     manifest = read_state("imports.json") or {}
     manifest[name] = {
         "source": source,
@@ -13532,6 +14069,7 @@ def rewrite_import_decl(main_path, rid, sha, edits=None, version=None, source=No
         raise ImportRefused(f"{rid}: no data-import declaration to update")
     with open(main_path, "w", encoding="utf-8") as fh:
         fh.write(text[:a] + new_row + text[b:])
+    forget_status()
 
 
 def branches_containing(tmp, source, rev):
@@ -14300,6 +14838,7 @@ def graduate_replace(col, args):
     ptext = ptext[:a] + ptext[b:].lstrip("\n")
     with open(parent, "w", encoding="utf-8") as fh:
         fh.write(ptext)
+    forget_status()
     # 2. the file goes
     git("rm", "-q", "--", repo_rel(old), cwd=root)
     # 3. every parent-owned link into it is re-pointed at the import
@@ -14498,6 +15037,7 @@ def cmd_export(args):
     out += ["</main></body></html>", ""]
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out))
+    forget_status()
     print(
         f"exported {len(chosen)} item(s) to {args.out} from {rel(col.main)} @ {sha[:12]}; "
         "this repository records nothing"
@@ -16826,6 +17366,8 @@ def _pgit(*args, check=True, stdin=None):
         r = _merge_base_run(args)
     else:
         r = subprocess.run(["git", *args], capture_output=True, text=True, input=stdin)
+    if args and args[0] in _GIT_MUTATING_COMMANDS:
+        forget_status()
     if check and r.returncode:
         raise ParallelError(r.stderr.strip() or f"git {' '.join(args)} failed")
     return r.stdout.strip() if check else r
@@ -21841,6 +22383,7 @@ _PAR_DISP_MEMO = (
 _DISCOVERY_MEMOS = [
     _ROOTS,
     _GIT_PATHS,
+    _STATUS_MEMO,
     _GIT_COMMON_DIRS,
     _GITDIRS,
     _REPO_FACTS,
@@ -23249,6 +23792,9 @@ def cmd_board(args):
 def main(argv):
     configure_output_encoding()
     configure_native_git()
+    # Each CLI invocation is its own logical process; tests and embedders may
+    # call main() repeatedly in one interpreter after editing the checkout.
+    forget_status()
     if _trace_enabled():
         _trace_install()  # opt-in; never installed on an ordinary run
     raw = argparse.RawDescriptionHelpFormatter
@@ -23809,6 +24355,7 @@ def main(argv):
         print(f"lspec {args.verb}: {e}", file=sys.stderr)
         return 2
     finally:
+        forget_status()  # no status snapshot leaks to a later embedder call
         _COLOR, _COLOR_MODE = (
             False,
             "auto",

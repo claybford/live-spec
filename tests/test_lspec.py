@@ -3729,6 +3729,8 @@ class DiscoveryMemo(unittest.TestCase):
             "--git-common-dir",
             "--is-shallow-repository",
             "--show-object-format",
+            "--git-path",
+            "hooks",
             "HEAD^{commit}",
             "HEAD^{tree}",
             "--short",
@@ -3949,19 +3951,29 @@ class DiscoveryMemo(unittest.TestCase):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         expected = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        hooks = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
         with self.in_repo(d):
             lspec.forget_discovery()
             calls, facts = self.git_calls(lambda: lspec._repo_facts(d))
         self.assertEqual(facts["short"], expected)
+        self.assertEqual(facts["hooks"], hooks)
         bundle = self.assert_one_bundle(calls)
         self.assertEqual(bundle[-2:], ["--short", "HEAD"])
+        self.assertIn("--git-path", bundle)
+        self.assertIn("hooks", bundle)
         out = lspec._git_geometry(d)
         self.assertEqual(lspec._geometry_facts(out)["short"], expected)
+        self.assertEqual(lspec._geometry_facts(out)["hooks"], hooks)
         lines = out.splitlines()
         self.assertIsNone(lspec._geometry_facts("\n".join(lines[:-1])))
         lines[-1] = "not-hex"
         self.assertIsNone(lspec._geometry_facts("\n".join(lines)))
-        lines[-1] = ("0" if lines[5][0] != "0" else "1") * 7
+        lines[-1] = ("0" if lines[6][0] != "0" else "1") * 7
+        self.assertIsNone(lspec._geometry_facts("\n".join(lines)))
+        lines[-1] = expected
+        lines[5] = ""
         self.assertIsNone(lspec._geometry_facts("\n".join(lines)))
 
     def test_short_head_and_stamp_reuse_bundled_geometry(self):
@@ -4203,6 +4215,10 @@ class DiscoveryMemo(unittest.TestCase):
         self.assertEqual(root, d)
         bundles = self.bundle_calls(calls)
         self.assertEqual(len(bundles), 1, calls)
+        expected_hooks = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        self.assertEqual(hooks, expected_hooks)
         self.assertEqual(
             self.count(
                 calls,
@@ -4211,9 +4227,9 @@ class DiscoveryMemo(unittest.TestCase):
                 "--git-path",
                 "hooks",
             ),
-            1,
+            0,
         )
-        self.assertEqual(sum(1 for c in calls if c[:1] == ["rev-parse"]), 2, calls)
+        self.assertEqual(sum(1 for c in calls if c[:1] == ["rev-parse"]), 1, calls)
         with self.in_repo(d):
             calls, again = self.git_calls(
                 lambda: lspec._git_path_raw("hooks")[1].strip()
@@ -23074,6 +23090,7 @@ class MemoRegistries(unittest.TestCase):
         discovery = (
             "_ROOTS",
             "_GIT_PATHS",
+            "_STATUS_MEMO",
             "_GIT_COMMON_DIRS",
             "_GITDIRS",
             "_REPO_FACTS",
@@ -23505,6 +23522,872 @@ class PersistentCacheHelpers(unittest.TestCase):
                     else None,
                 )
             )
+
+
+class BundledHooksDiscovery(unittest.TestCase):
+    """The bundled repository geometry includes the hooks path, and hooks
+    lookups reuse it while the config state is fresh."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def hooks_query(self, calls):
+        return self.count(
+            calls,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks",
+        )
+
+    def test_combined_query_includes_hooks_with_bundle(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        out = lspec._git_geometry(d)
+        facts = lspec._geometry_facts(out)
+        self.assertEqual(facts["hooks"], expected)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, again = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertEqual(again["hooks"], expected)
+        bundles = [
+            c
+            for c in calls
+            if c[:1] == ["rev-parse"]
+            and "--show-toplevel" in c
+            and "--absolute-git-dir" in c
+        ]
+        self.assertEqual(len(bundles), 1, calls)
+        bundle = bundles[0]
+        self.assertIn("--git-path", bundle)
+        self.assertIn("hooks", bundle)
+        self.assertEqual(bundle[-2:], ["--short", "HEAD"])
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 9)
+        self.assertIsNone(lspec._geometry_facts("\n".join(lines[:5] + [""] + lines[6:])))
+
+    def test_hooks_lookup_reuses_bundle_without_git_path_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, (root, hooks) = self.git_calls(
+                lambda: (lspec.repo_root(), lspec.git_abs_path("hooks"))
+            )
+            self.assertEqual(root, d)
+            self.assertEqual(hooks, expected)
+            self.assertEqual(self.hooks_query(calls), 0)
+            self.assertEqual(
+                sum(1 for c in calls if c[:1] == ["rev-parse"]), 1, calls
+            )
+            calls, again = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+            self.assertEqual(again, expected)
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
+        sh("git", "config", "core.hooksPath", "custom-hooks", cwd=d)
+        changed = os.path.abspath(os.path.join(d, "custom-hooks"))
+        with self.in_repo(d):
+            calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+            self.assertEqual(hooks, changed)
+            self.assertEqual(self.hooks_query(calls), 1)
+            self.assertEqual(
+                [
+                    c
+                    for c in calls
+                    if c[:1] == ["rev-parse"]
+                    and "--show-toplevel" in c
+                ],
+                [],
+            )
+            calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+            self.assertEqual(hooks, changed)
+            self.assertEqual(self.hooks_query(calls), 0)
+
+    def test_hooks_lookup_falls_back_for_bare_unborn_and_partial(self):
+        bare = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        sh("git", "init", "-q", "--bare", cwd=bare)
+        expected_bare = sh(
+            "git",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks",
+            cwd=bare,
+        ).strip()
+        with self.in_repo(bare):
+            lspec.forget_discovery()
+            calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+        self.assertEqual(hooks, expected_bare)
+        self.assertEqual(self.hooks_query(calls), 1)
+
+        unborn = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, unborn, ignore_errors=True)
+        sh("git", "init", "-q", cwd=unborn)
+        expected_unborn = sh(
+            "git",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks",
+            cwd=unborn,
+        ).strip()
+        with self.in_repo(unborn):
+            lspec.forget_discovery()
+            calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+            self.assertEqual(lspec._REPO_FACTS, {})
+        self.assertEqual(hooks, expected_unborn)
+        self.assertEqual(self.hooks_query(calls), 1)
+
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        out = lspec._git_geometry(d)
+        partial = "\n".join(out.splitlines()[:-1])
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            with mock.patch.object(lspec, "_git_geometry", return_value=partial):
+                calls, hooks = self.git_calls(lambda: lspec.git_abs_path("hooks"))
+            self.assertEqual(lspec._REPO_FACTS, {})
+        self.assertEqual(hooks, expected)
+        self.assertEqual(self.hooks_query(calls), 1)
+
+
+class ConfigSnapshotPersistence(unittest.TestCase):
+    """Validated config snapshots persist in merge.json under the existing
+    cache helpers without adding Git processes, and miss safely on any change."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def prime(self, d):
+        lspec._repo_facts(d)
+
+    def test_persisted_snapshot_reuses_across_fresh_process_without_git(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "config", "lspec.claimremote", "origin", cwd=d)
+        key = lspec._config_key("lspec.claimremote")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime(d)
+            cold = lspec._config_snapshot()
+            self.assertIsNotNone(cold)
+            self.assertEqual(cold["values"][key], "origin")
+            self.assertEqual(cold["remotes"], [])
+            lspec.forget_history()
+            path = state_file(d, "merge.json")
+            self.assertTrue(path.exists())
+            stored = json.loads(path.read_text())
+            self.assertIn(lspec._CONFIG_SNAPSHOT_SECTION, stored)
+            self.assertEqual(len(stored[lspec._CONFIG_SNAPSHOT_SECTION]), 1)
+            self.prime(d)
+            gen_before = lspec._CONFIG_GEN
+            calls, warm = self.git_calls(lspec._config_snapshot)
+            self.assertEqual(calls, [])
+            self.assertEqual(warm["values"], cold["values"])
+            self.assertEqual(warm["files"], cold["files"])
+            self.assertEqual(warm["remotes"], cold["remotes"])
+            self.assertEqual(warm["gen"], gen_before + 1)
+            self.assertEqual(lspec._CONFIG_GEN, warm["gen"])
+            calls, value = self.git_calls(
+                lambda: lspec.config_get("lspec.claimremote")
+            )
+            self.assertEqual((value, calls), ("origin", []))
+
+    def test_includes_are_refused_and_stale_persisted_snapshot_not_served(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime(d)
+            cold = lspec._config_snapshot()
+            self.assertIsNotNone(cold)
+            lspec.forget_history()
+        extra = os.path.join(d, "extra.gitconfig")
+        Path(extra).write_text(
+            "[lspec]\n\tclaimremote = included\n", encoding="utf-8"
+        )
+        with open(os.path.join(d, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[include]\n\tpath = " + Path(extra).as_posix() + "\n")
+        with contextlib.chdir(d):
+            self.prime(d)
+            calls, snap = self.git_calls(lspec._config_snapshot)
+            self.assertIsNone(snap)
+            self.assertEqual(self.count(calls, "config"), 1)
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "included")
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        with contextlib.chdir(d2):
+            lspec.forget_history()
+            self.prime(d2)
+            self.assertIsNotNone(lspec._config_snapshot())
+            lspec.forget_history()
+        extra2 = os.path.join(d2, "extra.gitconfig")
+        Path(extra2).write_text(
+            "[lspec]\n\tclaimremote = included\n", encoding="utf-8"
+        )
+        with open(os.path.join(d2, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[include]\n\tpath = " + Path(extra2).as_posix() + "\n")
+        with contextlib.chdir(d2):
+            self.prime(d2)
+            calls, snap = self.git_calls(lspec._config_snapshot)
+            self.assertIsNone(snap)
+            self.assertEqual(self.count(calls, "config"), 1)
+
+    def test_malformed_oversized_and_corrupt_payloads_fall_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "config", "lspec.claimremote", "origin", cwd=d)
+        key = lspec._config_key("lspec.claimremote")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime(d)
+            cold = lspec._config_snapshot()
+            self.assertIsNotNone(cold)
+            lspec.forget_history()
+            path = state_file(d, "merge.json")
+            base = json.loads(path.read_text())
+            store_key = next(iter(base[lspec._CONFIG_SNAPSHOT_SECTION]))
+            payload0 = json.loads(
+                json.dumps(base[lspec._CONFIG_SNAPSHOT_SECTION][store_key]["data"])
+            )
+
+            def write_corrupt():
+                path.write_text("{", encoding="utf-8")
+
+            def write_payload(mutate):
+                store = json.loads(json.dumps(base))
+                payload = json.loads(json.dumps(payload0))
+                mutate(payload)
+                store[lspec._CONFIG_SNAPSHOT_SECTION][store_key]["data"] = payload
+                store[lspec._CONFIG_SNAPSHOT_SECTION][store_key]["digest"] = (
+                    lspec._pdigest([store_key, payload])
+                )
+                path.write_text(json.dumps(store), encoding="utf-8")
+
+            def wrong_digest():
+                store = json.loads(json.dumps(base))
+                store[lspec._CONFIG_SNAPSHOT_SECTION][store_key]["digest"] = "0" * 64
+                path.write_text(json.dumps(store), encoding="utf-8")
+
+            def malformed(payload):
+                payload.pop("remotes")
+
+            def oversized(payload):
+                payload["values"].append(
+                    [
+                        "lspec",
+                        "",
+                        "pad",
+                        "x" * (lspec._CONFIG_SNAPSHOT_BYTES + 100),
+                    ]
+                )
+
+            def include_value(payload):
+                payload["values"].append(["include", "", "path", "other.cfg"])
+
+            def wrong_identity(payload):
+                payload["cwd"] = payload["cwd"] + "-elsewhere"
+
+            def bad_fingerprint(payload):
+                payload["files"][0][1] = [0, 0, 0]
+
+            def partial_files(payload):
+                payload["files"] = payload["files"][1:]
+
+            cases = [
+                ("corrupt", write_corrupt),
+                ("wrong digest", wrong_digest),
+                ("malformed", lambda: write_payload(malformed)),
+                ("oversized", lambda: write_payload(oversized)),
+                ("include", lambda: write_payload(include_value)),
+                ("identity", lambda: write_payload(wrong_identity)),
+                ("fingerprint", lambda: write_payload(bad_fingerprint)),
+                ("partial", lambda: write_payload(partial_files)),
+            ]
+            for label, writer in cases:
+                with self.subTest(label):
+                    lspec.forget_history()
+                    writer()
+                    self.prime(d)
+                    calls, snap = self.git_calls(lspec._config_snapshot)
+                    self.assertEqual(self.count(calls, "config"), 1, label)
+                    self.assertIsNotNone(snap, label)
+                    self.assertEqual(snap["values"][key], "origin", label)
+
+    def test_config_edit_and_missing_watched_file_creation_invalidate(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        global_cfg = os.path.join(home, "global.cfg")
+        key = lspec._config_key("lspec.claimremote")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": global_cfg}):
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                self.prime(d)
+                snap1 = lspec._config_snapshot()
+                self.assertIsNotNone(snap1)
+                self.assertEqual(snap1["values"].get(key, ""), "")
+                Path(global_cfg).write_text(
+                    "[lspec]\n\tclaimremote = late\n", encoding="utf-8"
+                )
+                calls, snap2 = self.git_calls(lspec._config_snapshot)
+                self.assertEqual(self.count(calls, "config"), 1)
+                self.assertEqual(lspec.config_get("lspec.claimremote"), "late")
+                self.assertGreater(snap2["gen"], snap1["gen"])
+                lspec.forget_history()
+                self.prime(d)
+                calls, warm = self.git_calls(lspec._config_snapshot)
+                self.assertEqual(calls, [])
+                self.assertEqual(warm["values"][key], "late")
+                lspec.forget_history()
+                Path(global_cfg).write_text(
+                    "[lspec]\n\tclaimremote = edited\n", encoding="utf-8"
+                )
+                self.prime(d)
+                calls, snap3 = self.git_calls(lspec._config_snapshot)
+                self.assertEqual(self.count(calls, "config"), 1)
+                self.assertEqual(lspec.config_get("lspec.claimremote"), "edited")
+
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        with contextlib.chdir(d2):
+            lspec.forget_history()
+            self.prime(d2)
+            cold = lspec._config_snapshot()
+            self.assertEqual(cold["values"].get(key, ""), "")
+            lspec.forget_history()
+            sh("git", "config", "lspec.claimremote", "local-edit", cwd=d2)
+            self.prime(d2)
+            calls, snap = self.git_calls(lspec._config_snapshot)
+            self.assertEqual(self.count(calls, "config"), 1)
+            self.assertEqual(lspec.config_get("lspec.claimremote"), "local-edit")
+
+    def test_global_and_system_env_changes_invalidate(self):
+        key_name = "lspec.persisttest"
+        key = lspec._config_key(key_name)
+        for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            with self.subTest(var):
+                d = repo()
+                self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+                home = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+                one, two = os.path.join(home, "one"), os.path.join(home, "two")
+                for path, value in ((one, "one"), (two, "two")):
+                    Path(path).write_text(
+                        f"[lspec]\n\tpersisttest = {value}\n", encoding="utf-8"
+                    )
+                with mock.patch.dict(os.environ, {var: one}):
+                    with contextlib.chdir(d):
+                        lspec.forget_history()
+                        self.prime(d)
+                        s1 = lspec._config_snapshot()
+                        self.assertEqual(s1["values"][key], "one")
+                        lspec.forget_history()
+                with mock.patch.dict(os.environ, {var: two}):
+                    with contextlib.chdir(d):
+                        self.prime(d)
+                        calls, s2 = self.git_calls(lspec._config_snapshot)
+                        self.assertEqual(self.count(calls, "config"), 1)
+                        self.assertEqual(s2["values"][key], "two")
+                        self.assertEqual(lspec.config_get(key_name), "two")
+                        self.assertGreater(s2["gen"], s1["gen"])
+
+    def test_persistent_write_failure_cannot_change_answers(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "config", "lspec.claimremote", "origin", cwd=d)
+        key = lspec._config_key("lspec.claimremote")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime(d)
+            with mock.patch.object(
+                lspec, "store_merge_part", side_effect=OSError("disk full")
+            ):
+                snap = lspec._config_snapshot()
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap["values"][key], "origin")
+            lspec.forget_history()
+            self.prime(d)
+            with mock.patch.object(
+                lspec, "write_json", side_effect=OSError("disk full")
+            ):
+                lspec.forget_history()
+            self.prime(d)
+            calls, snap2 = self.git_calls(lspec._config_snapshot)
+            self.assertIsNotNone(snap2)
+            self.assertEqual(snap2["values"][key], "origin")
+
+    def test_config_generation_and_forget_discovery_behavior_preserved(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime(d)
+            cold = lspec._config_snapshot()
+            self.assertIsNotNone(cold)
+            cold_gen = cold["gen"]
+            lspec.forget_discovery()
+            self.assertIsNone(lspec._CONFIG_SNAP)
+            self.assertEqual(lspec._CONFIG_GEN, cold_gen + 1)
+            self.prime(d)
+            before = lspec._CONFIG_GEN
+            calls, warm = self.git_calls(lspec._config_snapshot)
+            self.assertEqual(calls, [])
+            self.assertEqual(warm["gen"], before + 1)
+            self.assertEqual(lspec._CONFIG_GEN, before + 1)
+            lspec.forget_history()
+            self.assertTrue(state_file(d, "merge.json").exists())
+            self.prime(d)
+            calls, warm2 = self.git_calls(lspec._config_snapshot)
+            self.assertEqual(calls, [])
+            self.assertEqual(warm2["gen"], warm["gen"] + 2)
+
+
+class StatusSnapshotConsolidation(unittest.TestCase):
+    """One status snapshot supplies stamp, uncommitted and working_changes
+    views, matches the direct Git queries on tricky states, and clears on
+    explicit invalidation after lspec writes, git mutations and forget calls."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def status_count(self, calls):
+        return self.count(calls, "status")
+
+    def ref_stamp(self, d):
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=d,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+        return f"basis {head} + uncommitted changes" if dirty else f"basis {head}", dirty
+
+    def ref_working_changes(self, d):
+        out = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all", "-z"],
+            cwd=d,
+            capture_output=True,
+            text=True,
+        ).stdout
+        changes = []
+        entries = out.split("\0")
+        i = 0
+        while i < len(entries):
+            e = entries[i]
+            i += 1
+            if not e:
+                continue
+            x, y, path = e[0], e[1], e[3:]
+            old = None
+            if x in "RC" or y in "RC":
+                old = entries[i]
+                i += 1
+            if x == "?":
+                changes.append(("untracked", path, None))
+                continue
+            if x != " ":
+                changes.append(("staged", path, old))
+            if y != " ":
+                changes.append(("unstaged", path, old))
+        return changes
+
+    def ref_uncommitted(self, d, rels):
+        line, dirty = self.ref_stamp(d)
+        paths = set()
+        if dirty:
+            out = subprocess.run(
+                ["git", "status", "--porcelain=v1", "-z", "--", *rels],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            ).stdout
+            entries = out.split("\0")
+            i = 0
+            while i < len(entries):
+                entry = entries[i]
+                i += 1
+                if not entry:
+                    continue
+                paths.add(lspec.canon(os.path.join(d, entry[3:])))
+                if "R" in entry[:2] or "C" in entry[:2]:
+                    old = entries[i] if i < len(entries) else ""
+                    i += 1
+                    if old:
+                        paths.add(lspec.canon(os.path.join(d, old)))
+        return line, paths
+
+    def assert_views_parity(self, d, rel_lists):
+        with contextlib.chdir(d):
+            want_changes = self.ref_working_changes(d)
+            want_stamp = self.ref_stamp(d)
+            want_uncommitted = {
+                tuple(rels): self.ref_uncommitted(d, rels) for rels in rel_lists
+            }
+            lspec.forget_discovery()
+            # Make the existing config snapshot available so untracked entries
+            # derive from the one status snapshot instead of the scoped fallback;
+            # the fallback path itself is covered by dedicated tests below.
+            lspec.config_get("status.showUntrackedFiles")
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1, calls)
+            self.assertEqual(changes, want_changes)
+            calls, stamp = self.git_calls(lspec.stamp)
+            self.assertEqual(self.status_count(calls), 0, calls)
+            self.assertEqual(stamp, want_stamp)
+            for rels in rel_lists:
+                calls, got = self.git_calls(lambda rels=rels: lspec.uncommitted(rels))
+                self.assertEqual(self.status_count(calls), 0, (rels, calls))
+                self.assertEqual(got, want_uncommitted[tuple(rels)], rels)
+
+    def test_parses_staged_unstaged_untracked_renamed_copied_deleted_conflicted(self):
+        out = (
+            "R  new.txt\0old.txt\0"
+            "C  copied.txt\0source.txt\0"
+            " M modified.txt\0"
+            "?? untracked.txt\0"
+            "UU conflict.txt\0"
+            " D deleted.txt\0"
+        )
+        raw = lspec._parse_status_z(out)
+        self.assertEqual(
+            lspec._status_changes(raw),
+            [
+                ("staged", "new.txt", "old.txt"),
+                ("staged", "copied.txt", "source.txt"),
+                ("unstaged", "modified.txt", None),
+                ("untracked", "untracked.txt", None),
+                ("staged", "conflict.txt", None),
+                ("unstaged", "conflict.txt", None),
+                ("unstaged", "deleted.txt", None),
+            ],
+        )
+
+    def test_one_status_process_supplies_all_views_for_start_and_finish(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d, "start"))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.status_count(calls), 1, calls)
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d, "finish"))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.status_count(calls), 1, calls)
+
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        edit(d2, "motor.html", "120 kW", "105 kW")
+        with contextlib.chdir(d2):
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d2, "start"))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.status_count(calls), 1, calls)
+            self.assertIn("+ uncommitted changes", out)
+            self.assertIn("uncommitted unstaged before this request: motor.html", out)
+            lspec.forget_history()
+            calls, (rc, out) = self.git_calls(lambda: cli(d2, "finish"))
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(self.status_count(calls), 1, calls)
+            self.assertIn("NOT HANDED OFF", out)
+            self.assertIn("unstaged: motor.html", out)
+
+    def test_mixed_state_parity(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "gone.txt").write_text("gone\n")
+        commit(d, "docs: base files")
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        edit(d, "main.html", "Main", "Main heading")
+        os.remove(os.path.join(d, "gone.txt"))
+        Path(d, "notes.txt").write_text("note\n")
+        os.makedirs(os.path.join(d, "ud"))
+        Path(d, "ud", "a.txt").write_text("a\n")
+        Path(d, "ud", "b.txt").write_text("b\n")
+        self.assert_views_parity(
+            d,
+            [
+                ["motor.html"],
+                ["motor.html", "main.html", "gone.txt", "notes.txt"],
+                ["ud/a.txt"],
+                ["motor.html", "untracked-not-here"],
+            ],
+        )
+        with contextlib.chdir(d):
+            self.assertEqual(
+                lspec.uncommitted(["ud"])[1], self.ref_uncommitted(d, ["ud"])[1]
+            )
+
+    def test_staged_rename_and_path_scoping_parity(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "mv", "main.html", "renamed.html", cwd=d)
+        Path(d, "other.txt").write_text("other\n")
+        self.assert_views_parity(
+            d,
+            [
+                ["renamed.html"],
+                ["main.html"],
+                ["renamed.html", "main.html"],
+                ["motor.html"],
+                ["other.txt"],
+            ],
+        )
+
+    def test_conflicted_state_parity(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "checkout", "-q", "-b", "side", cwd=d)
+        edit(d, "motor.html", "120 kW", "150 kW")
+        commit(d, "docs: side")
+        sh("git", "checkout", "-q", "-", cwd=d)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: main")
+        r = subprocess.run(
+            ["git", "merge", "side"], cwd=d, capture_output=True, text=True
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assert_views_parity(d, [["motor.html"], ["main.html"]])
+
+    def test_show_untracked_files_no_preserves_default_view(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "notes.txt").write_text("note\n")
+        sh("git", "config", "status.showUntrackedFiles", "no", cwd=d)
+        with contextlib.chdir(d):
+            want_changes = self.ref_working_changes(d)
+            want_stamp = self.ref_stamp(d)
+            want_uncommitted = self.ref_uncommitted(d, ["notes.txt"])
+            # With no config snapshot available, the untracked-only snapshot
+            # falls back to the direct status query, never a config process.
+            lspec.forget_discovery()
+            calls, stamp = self.git_calls(lspec.stamp)
+            self.assertEqual(stamp, want_stamp)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec.uncommitted(["notes.txt"]))
+            self.assertEqual(got, want_uncommitted)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+            # With the existing config snapshot available, hidden untracked
+            # entries are decided from it without another config process.
+            lspec.forget_discovery()
+            self.assertEqual(lspec.config_get("status.showUntrackedFiles"), "no")
+            lspec.forget_status()
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(changes, want_changes)
+            self.assertEqual(self.status_count(calls), 1, calls)
+            calls, stamp = self.git_calls(lspec.stamp)
+            self.assertEqual(stamp, want_stamp)
+            self.assertEqual(self.status_count(calls), 0, calls)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+            calls, got = self.git_calls(lambda: lspec.uncommitted(["notes.txt"]))
+            self.assertEqual(got, want_uncommitted)
+            self.assertEqual(self.status_count(calls), 0, calls)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+
+    def test_scoped_untracked_fallback_adds_no_config_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        Path(d, "notes.txt").write_text("note\n")
+        sh("git", "config", "status.showUntrackedFiles", "no", cwd=d)
+        with contextlib.chdir(d):
+            want = self.ref_uncommitted(d, ["motor.html", "notes.txt"])
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: lspec.uncommitted(["motor.html", "notes.txt"])
+            )
+            self.assertEqual(got, want)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+            self.assertGreaterEqual(self.status_count(calls), 1, calls)
+
+    def test_include_config_untracked_fallback_keeps_view_without_config_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        extra = os.path.join(d, "extra.cfg")
+        Path(extra).write_text("[status]\n\tshowUntrackedFiles = no\n")
+        sh("git", "config", "include.path", extra, cwd=d)
+        Path(d, "notes.txt").write_text("note\n")
+        with contextlib.chdir(d):
+            want_stamp = self.ref_stamp(d)
+            self.assertFalse(want_stamp[1])
+            lspec.forget_discovery()
+            calls, stamp = self.git_calls(lspec.stamp)
+            self.assertEqual(stamp, want_stamp)
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+            calls, got = self.git_calls(lambda: lspec.uncommitted(["notes.txt"]))
+            self.assertEqual(got, self.ref_uncommitted(d, ["notes.txt"]))
+            self.assertEqual(self.count(calls, "config"), 0, calls)
+
+    def test_explicit_invalidation_after_rewrite_and_git_mutations(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual((changes, self.status_count(calls)), ([], 1))
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual((changes, calls), ([], []))
+            n = lspec.rewrite(
+                os.path.join(d, "motor.html"), [(r"120 kW", "105 kW")]
+            )
+            self.assertEqual(n, 1)
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertIn(("unstaged", "motor.html", None), changes)
+            lspec.forget_status()
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            edit(d, "motor.html", "105 kW", "90 kW")
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertIn(("unstaged", "motor.html", None), changes)
+            lspec.git("add", "motor.html", cwd=d)
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertIn(("staged", "motor.html", None), changes)
+            lspec.git("commit", "-qm", "docs: status test", cwd=d)
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertEqual(changes, [])
+            edit(d, "motor.html", "90 kW", "80 kW")
+            lspec.forget_status()
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertIn(("unstaged", "motor.html", None), changes)
+            lspec.git("reset", "--hard", "HEAD", cwd=d)
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+            self.assertEqual(self.status_count(calls), 1)
+            self.assertEqual(changes, [])
+
+    def test_forget_discovery_and_history_clear_status_snapshot(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            for forget in (lspec.forget_discovery, lspec.forget_history):
+                lspec.forget_history()
+                calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+                self.assertEqual((changes, self.status_count(calls)), ([], 1))
+                calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+                self.assertEqual((changes, calls), ([], []))
+                forget()
+                self.assertEqual(lspec._STATUS_MEMO, {})
+                calls, changes = self.git_calls(lambda: lspec.working_changes(d))
+                self.assertEqual(self.status_count(calls), 1)
+                self.assertEqual(changes, [])
+
+    def test_mv_file_clears_status_snapshot(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "main.html").write_text(MAIN.format(extra=""))
+        Path(d, "motor.html").write_text(MOTOR.format(extra=""))
+        with contextlib.chdir(d):
+            lspec.forget_discovery()
+            col = lspec.Collection("main.html")
+            lspec._STATUS_MEMO[("sentinel", "env")] = {"fp": (), "raw": []}
+            with mock.patch.object(lspec, "rewrite", return_value=0), mock.patch.object(
+                lspec, "after_mv", return_value=0
+            ), contextlib.redirect_stdout(io.StringIO()):
+                rc = lspec.mv_file(col, "motor.html", "drive.html")
+            self.assertEqual(rc, 0)
+            self.assertEqual(lspec._STATUS_MEMO, {})
+            self.assertTrue(os.path.exists(os.path.join(d, "drive.html")))
+            self.assertFalse(os.path.exists(os.path.join(d, "motor.html")))
+
+    def test_cheap_fingerprint_has_no_worktree_walk(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            lspec.forget_discovery()
+            with mock.patch.object(
+                lspec.os, "scandir", side_effect=AssertionError("tree walk")
+            ):
+                fp = lspec._status_fingerprint(d)
+            self.assertIsNotNone(fp)
+
 
 
 from types import SimpleNamespace as SimpleNamespaceMod

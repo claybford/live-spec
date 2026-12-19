@@ -3233,9 +3233,11 @@ def index_listing(root):
 
 def prefetch_blobs(root, wanted):
     """Parse every (oid, path) in WANTED not yet parsed, reading the blobs
-    through one `git cat-file --batch`. Decoded as git() decodes: the
-    platform text codec with universal newlines, so a spec's text is the
-    same bytes-to-str whichever path read it."""
+    through one `git cat-file --batch`, or reusing raw bytes already read for
+    the same repository and object environment by the parallel disposition
+    path. Decoded as git() decodes: the platform text codec with universal
+    newlines, so a spec's text is the same bytes-to-str whichever path read it."""
+    base = _blob_cache_base(root)
     todo = []
     for oid, path in wanted:
         key = (root, oid, repo_rel(path))
@@ -3244,8 +3246,14 @@ def prefetch_blobs(root, wanted):
         spec = cached_spec(root, oid, path)
         if spec is not None:
             _BLOBS[key] = spec
-        else:
-            todo.append((oid, path))
+            continue
+        raw = _PAR_BLOBS.get(_blob_cache_key(base, oid))
+        if raw is not None:
+            text = io.TextIOWrapper(io.BytesIO(raw)).read()
+            spec = _BLOBS[key] = Spec(path, text)
+            store_spec(root, oid, spec)
+            continue
+        todo.append((oid, path))
     if not todo:
         return
     r = subprocess.run(
@@ -3267,8 +3275,11 @@ def prefetch_blobs(root, wanted):
         if len(header) < 3:
             raise RuntimeError(f"cannot read blob {oid}: {' '.join(header)}")
         size = int(header[2])
-        text = io.TextIOWrapper(io.BytesIO(out[pos : pos + size])).read()
+        data = out[pos : pos + size]
+        text = io.TextIOWrapper(io.BytesIO(data)).read()
         pos += size + 1
+        if len(data) == size:
+            _PAR_BLOBS[_blob_cache_key(base, oid)] = data
         spec = _BLOBS[(root, oid, repo_rel(path))] = Spec(path, text)
         store_spec(root, oid, spec)
 
@@ -18664,8 +18675,8 @@ def _par_tree_files(tree):
 def _par_blob(oid):
     if oid is None:
         return None
-    cwd = os.getcwd()
-    key = (cwd, oid)
+    base = _blob_cache_base(os.getcwd())
+    key = _blob_cache_key(base, oid)
     cached = _PAR_BLOBS.get(key)
     if cached is not None:
         return cached
@@ -18677,16 +18688,18 @@ def _par_blob(oid):
 
 
 _PAR_TREE_FILES = {}  # (cwd, tree argument) -> {path: (mode, oid)}
-_PAR_BLOBS = {}  # (cwd, blob oid) -> raw bytes
+_PAR_BLOBS = {}  # (cwd/repo/object-env identity, blob oid) -> raw bytes, shared with prefetch_blobs
 
 
 def _par_blob_batch(oids):
     """Read OIDS through one `cat-file --batch`, strictly parsing every
     record. Any malformed response raises ParallelError so the caller can
-    fall back to the exact individual reads."""
+    fall back to the exact individual reads. A fully valid batch is recorded
+    in the shared raw-blob cache for the current cwd and object environment."""
     wanted = list(dict.fromkeys(oids))
     if not wanted:
         return {}
+    base = _blob_cache_base(os.getcwd())
     r = subprocess.run(
         ["git", "cat-file", "--batch"],
         input="".join(oid + "\n" for oid in wanted).encode("ascii"),
@@ -18721,6 +18734,8 @@ def _par_blob_batch(oids):
         got[oid] = data
     if out[pos:].strip():
         raise ParallelError("git cat-file --batch returned extra data")
+    for oid, data in got.items():
+        _PAR_BLOBS[_blob_cache_key(base, oid)] = data
     return got
 
 
@@ -18752,8 +18767,8 @@ def _par_prefetch_blobs(T):
             for side in sides:
                 add(side, path)
     wanted = list(dict.fromkeys(oids))
-    cwd = os.getcwd()
-    missing = [oid for oid in wanted if (cwd, oid) not in _PAR_BLOBS]
+    base = _blob_cache_base(os.getcwd())
+    missing = [oid for oid in wanted if _blob_cache_key(base, oid) not in _PAR_BLOBS]
     if not missing:
         return
     try:
@@ -18768,7 +18783,7 @@ def _par_prefetch_blobs(T):
                 pass
         return
     for oid, data in got.items():
-        _PAR_BLOBS[(cwd, oid)] = data
+        _PAR_BLOBS[_blob_cache_key(base, oid)] = data
 
 
 def _par_h(*parts):
@@ -18829,19 +18844,24 @@ _PAR_OBJECT_ENV = None
 _PAR_REFS_CACHE = {}  # (common dir, env, ref fingerprint) -> (rc, stdout, stderr)
 
 
-def _par_common_dir_fast():
+def _par_common_dir_fast(target=None):
     """Best-effort common git dir for ref fingerprinting without a subprocess:
     a cached bundled fact, GIT_COMMON_DIR/GIT_DIR, or the .git pointer walk."""
     if os.environ.get("GIT_COMMON_DIR"):
         return os.path.abspath(os.environ["GIT_COMMON_DIR"])
+    target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
     env = _repo_env_tag()
-    facts = _REPO_FACTS.get((os.getcwd(), env))
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
     if facts is not None and facts.get("common"):
         return facts["common"]
     if os.environ.get("GIT_DIR"):
-        d = os.path.abspath(os.environ["GIT_DIR"])
+        d = os.path.abspath(os.path.join(target, os.environ["GIT_DIR"]))
     else:
-        cur = os.path.abspath(os.getcwd())
+        cur = target
         d = None
         while True:
             candidate = os.path.join(cur, ".git")
@@ -18893,6 +18913,41 @@ def _par_ref_fingerprint(common):
             pass
         parts.append((namespace, tuple(entries)))
     return tuple(parts)
+
+
+def _blob_cache_base(target):
+    """The repository and object-environment identity for one raw blob read,
+    computed without a Git process and independent of whether repository facts
+    are already cached. Equal keys mean the same cwd/target, env, repository,
+    repository config and replace/packed-ref state, so unrelated repositories,
+    cwds or object environments never share blob bytes."""
+    target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
+    env = _repo_env_tag()
+    common = None
+    try:
+        common = _par_common_dir_fast(target)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        common = None
+    common = os.path.abspath(common) if common else None
+    config = None
+    refs = None
+    if common:
+        config = tuple(
+            (path, _stat_fp(path))
+            for path in (
+                os.path.join(common, "config"),
+                os.path.join(common, "config.worktree"),
+            )
+        )
+        try:
+            refs = _par_ref_fingerprint(common)
+        except (OSError, TypeError, ValueError):
+            refs = None
+    return (target, env, common, config, refs)
+
+
+def _blob_cache_key(base, oid):
+    return (*base, oid)
 
 
 def _par_ref_fingerprint_safe(common):
@@ -22131,10 +22186,16 @@ def par_gated(sha):
 
 
 PAR_ARCHIVE = ".lspec/landings"
+_PAR_ARCHIVE_MEMO = {}  # (tree, roots, cwd/env/object identity) -> successful (record, parent) pairs
 
 
 def par_archived_records(tree, roots):
     """Read immutable review commits carried as files through host history rewrites."""
+    roots = tuple(roots)
+    key = (tree, roots, _blob_cache_base(os.getcwd()))
+    cached = _PAR_ARCHIVE_MEMO.get(key)
+    if cached is not None:
+        return list(cached)
     entries = _pgit("ls-tree", "-r", "--full-tree", tree, "--", PAR_ARCHIVE)
     records = []
     for line in entries.splitlines():
@@ -22185,7 +22246,8 @@ def par_archived_records(tree, roots):
             )
         par_rewrite_range(mapping[0][2], mapping[0][1], parent, mapping[0][3])
         records.append((record, parent))
-    return records
+    _PAR_ARCHIVE_MEMO[key] = list(records)
+    return list(records)
 
 
 def par_archive_record(col, revision, task, target):
@@ -22680,6 +22742,7 @@ _HISTORY_MEMOS = [
     _PAR_DISP_MEMO,
     _PAR_TREE_FILES,
     _PAR_BLOBS,
+    _PAR_ARCHIVE_MEMO,
     _PAR_ACTIVE_CACHE,
     _SHALLOW,
     _HEADS,

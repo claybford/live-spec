@@ -17106,6 +17106,395 @@ class ParallelDispositionCache(unittest.TestCase):
         self.assertIn(missing[:12], str(batched.exception))
 
 
+class BlobReadSharing(unittest.TestCase):
+    """Raw blob bytes read by one path are reused by the other in the same
+    repository/object environment, in either order, and never across unrelated
+    contexts or after forget_history. Strict batch errors keep their prior
+    behavior."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "core.hooksPath=/dev/null",
+    )
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+        self.d = repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.old_main = sh("git", "rev-parse", "HEAD:main.html", cwd=self.d).strip()
+        self.old_motor = sh("git", "rev-parse", "HEAD:motor.html", cwd=self.d).strip()
+        edit(self.d, "main.html", "This design needs", "This design requires")
+        edit(self.d, "motor.html", "120 kW", "110 kW")
+        commit(self.d, "docs: change both")
+        self.new_main = sh("git", "rev-parse", "HEAD:main.html", cwd=self.d).strip()
+        self.new_motor = sh("git", "rev-parse", "HEAD:motor.html", cwd=self.d).strip()
+        self.wanted = [
+            (self.old_main, os.path.join(self.d, "main.html")),
+            (self.old_motor, os.path.join(self.d, "motor.html")),
+            (self.new_main, os.path.join(self.d, "main.html")),
+            (self.new_motor, os.path.join(self.d, "motor.html")),
+        ]
+        self.T = {
+            "base": {
+                "main.html": ("100644", self.old_main),
+                "motor.html": ("100644", self.old_motor),
+            },
+            0: {
+                "main.html": ("100644", self.new_main),
+                "motor.html": ("100644", self.new_motor),
+            },
+            1: {
+                "main.html": ("100644", self.old_main),
+                "motor.html": ("100644", self.old_motor),
+            },
+            "final": {
+                "main.html": ("100644", self.new_main),
+                "motor.html": ("100644", self.new_motor),
+            },
+        }
+        self.raw = {
+            oid: subprocess.run(
+                ["git", "cat-file", "blob", oid],
+                cwd=self.d,
+                capture_output=True,
+                check=True,
+            ).stdout
+            for oid in (self.old_main, self.old_motor, self.new_main, self.new_motor)
+        }
+        self.text = {
+            oid: data.decode().replace("\r\n", "\n") for oid, data in self.raw.items()
+        }
+
+    def launches(self, fn):
+        calls, real = [], subprocess.run
+
+        def run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                inp = kw.get("input")
+                if isinstance(inp, str):
+                    inp = inp.encode()
+                calls.append((tuple(str(part) for part in cmd), inp))
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=run):
+            result = fn()
+        return result, calls
+
+    @staticmethod
+    def blob_batches(calls, blob_oids=None):
+        out = []
+        for entry in calls:
+            cmd, inp = entry[0], entry[1]
+            if cmd[:3] != ("git", "cat-file", "--batch"):
+                continue
+            ids = [line.decode() for line in (inp or b"").splitlines() if line]
+            if not ids:
+                continue
+            if blob_oids is not None and not all(i in blob_oids for i in ids):
+                continue
+            if b"^{tree}" in (inp or b""):
+                continue
+            out.append(entry)
+        return out
+
+    def assert_specs_match(self, root):
+        for oid, path in self.wanted:
+            spec = lspec._BLOBS[(root, oid, os.path.relpath(path, root))]
+            self.assertEqual(spec.raw, self.text[oid])
+            self.assertEqual(lspec._par_blob(oid), self.raw[oid])
+
+    def test_snapshot_and_parallel_prefetch_share_batch_reads_either_order(self):
+        with contextlib.chdir(self.d):
+            root = lspec.repo_root()
+            lspec.forget_history()
+            _, calls = self.launches(lambda: lspec.prefetch_blobs(root, self.wanted))
+            self.assertEqual(len(self.blob_batches(calls)), 1, calls)
+            _, calls = self.launches(lambda: lspec._par_prefetch_blobs(self.T))
+            self.assertEqual(self.blob_batches(calls), [], calls)
+            self.assert_specs_match(root)
+
+            lspec.forget_history()
+            _, calls = self.launches(lambda: lspec._par_prefetch_blobs(self.T))
+            self.assertEqual(len(self.blob_batches(calls)), 1, calls)
+            before = len(lspec._BLOBS)
+            _, calls = self.launches(lambda: lspec.prefetch_blobs(root, self.wanted))
+            self.assertEqual(self.blob_batches(calls), [], calls)
+            self.assertEqual(len(lspec._BLOBS), before + len(self.wanted))
+            self.assert_specs_match(root)
+
+            lspec.forget_history()
+            _, calls = self.launches(lambda: lspec._par_prefetch_blobs(self.T))
+            self.assertEqual(len(self.blob_batches(calls)), 1, calls)
+
+    def test_blob_cache_key_tracks_cwd_repo_and_object_environment(self):
+        d1 = self.d
+        d2 = repo()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        with contextlib.chdir(d1):
+            base1 = lspec._blob_cache_base(os.getcwd())
+        with contextlib.chdir(d2):
+            base2 = lspec._blob_cache_base(os.getcwd())
+        self.assertNotEqual(base1, base2)
+        with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+            with contextlib.chdir(d1):
+                changed = lspec._blob_cache_base(os.getcwd())
+        self.assertNotEqual(base1, changed)
+        with contextlib.chdir(d1):
+            before_replace = lspec._blob_cache_base(os.getcwd())
+            sh(
+                "git",
+                "update-ref",
+                "refs/replace/" + self.new_main,
+                self.old_main,
+                cwd=d1,
+            )
+            after_replace = lspec._blob_cache_base(os.getcwd())
+        self.assertNotEqual(before_replace, after_replace)
+
+    def test_failed_or_malformed_batch_falls_back_and_keeps_errors(self):
+        with contextlib.chdir(self.d):
+            for failed, stdout, stderr in (
+                (True, b"", b"batch failed"),
+                (False, b"bad header\n", b""),
+                (False, b"", b""),
+            ):
+                lspec.forget_history()
+                real = subprocess.run
+                batch_calls, singles = [], []
+
+                def run(cmd, *a, **kw):
+                    if list(cmd)[:3] == ["git", "cat-file", "--batch"]:
+                        batch_calls.append(cmd)
+                        return subprocess.CompletedProcess(
+                            cmd, 1 if failed else 0, stdout, stderr
+                        )
+                    if list(cmd)[:3] == ["git", "cat-file", "blob"]:
+                        singles.append(cmd[3])
+                    return real(cmd, *a, **kw)
+
+                with mock.patch.object(lspec.subprocess, "run", side_effect=run):
+                    lspec._par_prefetch_blobs(self.T)
+                    self.assertEqual(len(batch_calls), 1)
+                    self.assertTrue(singles)
+                    self.assertEqual(
+                        lspec._par_blob(self.new_main), self.raw[self.new_main]
+                    )
+
+            lspec.forget_history()
+            real = subprocess.run
+
+            def bad(cmd, *a, **kw):
+                if list(cmd)[:3] == ["git", "cat-file", "--batch"]:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"batch failed")
+                return real(cmd, *a, **kw)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=bad):
+                with self.assertRaises(RuntimeError) as ctx:
+                    lspec.prefetch_blobs(
+                        lspec.repo_root(),
+                        [(self.new_main, os.path.join(self.d, "main.html"))],
+                    )
+            self.assertEqual(str(ctx.exception), "batch failed")
+            lspec.forget_history()
+
+            def malformed(cmd, *a, **kw):
+                if list(cmd)[:3] == ["git", "cat-file", "--batch"]:
+                    return subprocess.CompletedProcess(cmd, 0, b"bad header\n", b"")
+                return real(cmd, *a, **kw)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=malformed):
+                with self.assertRaises(RuntimeError) as ctx:
+                    lspec.prefetch_blobs(
+                        lspec.repo_root(),
+                        [(self.new_main, os.path.join(self.d, "main.html"))],
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                f"cannot read blob {self.new_main}: bad header",
+            )
+
+    def test_multi_merge_scan_shares_snapshot_and_disposition_batches(self):
+        d, G = self.d, self.G
+        branch = sh(*G, "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        sh(*G, "checkout", "-q", "-b", "side1", cwd=d)
+        edit(d, "motor.html", "110 kW", "100 kW")
+        commit(d, "docs: side one")
+        sh(*G, "checkout", "-q", branch, cwd=d)
+        edit(d, "main.html", "This design requires", "This design needs")
+        commit(d, "docs: main move")
+        sh(*G, "merge", "-q", "--no-ff", "-m", "docs: merge side one", "side1", cwd=d)
+        sh(*G, "checkout", "-q", "-b", "side2", cwd=d)
+        edit(d, "motor.html", "100 kW", "90 kW")
+        commit(d, "docs: side two")
+        sh(*G, "checkout", "-q", branch, cwd=d)
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: main move two")
+        sh(*G, "merge", "-q", "--no-ff", "-m", "docs: merge side two", "side2", cwd=d)
+        all_blobs = {
+            line.split()[0]
+            for line in sh(
+                *G,
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname) %(objecttype)",
+                cwd=d,
+            ).splitlines()
+            if line.endswith(" blob")
+        }
+        lspec.forget_history()
+        calls, real = [], subprocess.run
+
+        def run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                inp = kw.get("input")
+                if isinstance(inp, str):
+                    inp = inp.encode()
+                caller = None
+                frame = sys._getframe(1)
+                while frame is not None:
+                    if frame.f_code.co_name in (
+                        "prefetch_blobs",
+                        "_par_blob_batch",
+                        "_par_prefetch_blobs",
+                        "par_commit_bodies",
+                        "_prefetch_tree_listings",
+                    ):
+                        caller = frame.f_code.co_name
+                        break
+                    frame = frame.f_back
+                calls.append((tuple(str(part) for part in cmd), inp, caller))
+            return real(cmd, *a, **kw)
+
+        with contextlib.chdir(d):
+            root = lspec.repo_root()
+            with mock.patch.object(lspec.subprocess, "run", side_effect=run):
+                scanned = lspec.MergeScanner("main.html").scan("HEAD")
+        batches = self.blob_batches(calls, all_blobs)
+        self.assertLessEqual(len(batches), 4, calls)
+        self.assertEqual([c for c in batches if c[2] == "_par_blob_batch"], [], calls)
+        self.assertTrue([c for c in batches if c[2] == "prefetch_blobs"], calls)
+        self.assertIn("additional_questions", scanned)
+        main_oid = sh("git", "rev-parse", "HEAD:main.html", cwd=d).strip()
+        expected = sh("git", "cat-file", "blob", main_oid, cwd=d)
+        self.assertEqual(lspec._BLOBS[(root, main_oid, "main.html")].raw, expected)
+        lspec.forget_history()
+        # A fresh process sees the same scan output.
+        with contextlib.chdir(d):
+            again = lspec.MergeScanner("main.html").scan("HEAD")
+        self.assertEqual(
+            json.dumps(again, sort_keys=True), json.dumps(scanned, sort_keys=True)
+        )
+
+
+class ArchivedRecordsMemo(unittest.TestCase):
+    """Successful immutable archive reads are memoized by tree, roots and
+    repository/object identity; differing roots, errors and forget_history do
+    not reuse a wrong result."""
+
+    G = BlobReadSharing.G
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+        self.d = repo()
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        d = self.d
+        self.c1 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "docs: second")
+        self.c2 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "docs: third")
+        self.c3 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        tree = sh("git", "rev-parse", self.c3 + "^{tree}", cwd=d).strip()
+        source = "a" * 40
+        message = (
+            "review: landing task-one\n\n"
+            f"Reconciled: candidate {self.c3} {tree}\n"
+            f"Reconciled: landing-v1 {source} {self.c2} {self.c1} squash\n"
+            'Reconciled: landing-source-v1 {"target":"origin/main"}\n'
+        )
+        raw = (
+            f"tree {tree}\n"
+            f"parent {self.c3}\n"
+            "author t <t@t> 0 +0000\n"
+            "committer t <t@t> 0 +0000\n\n" + message
+        ).encode()
+        archive = Path(d, ".lspec", "landings")
+        archive.mkdir(parents=True)
+        archive.joinpath(f"{source}-{self.c2}.commit").write_bytes(raw)
+        commit(d, "docs: archive review")
+        self.c4 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+
+    def launches(self, fn):
+        calls, real = [], subprocess.run
+
+        def run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append(tuple(str(part) for part in cmd))
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=run):
+            result = fn()
+        return result, calls
+
+    @staticmethod
+    def archive_trees(calls):
+        return [
+            cmd
+            for cmd in calls
+            if cmd[:4] == ("git", "ls-tree", "-r", "--full-tree")
+            and cmd[-2:] == ("--", lspec.PAR_ARCHIVE)
+        ]
+
+    def test_same_tree_and_roots_reuse_success_but_different_roots_do_not(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            first, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(len(first), 1)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            second, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(second, first)
+            self.assertEqual(self.archive_trees(calls), [], calls)
+
+            def rejected_roots():
+                try:
+                    lspec.par_archived_records(self.c4, [self.c1])
+                except lspec.ParallelError as exc:
+                    return str(exc)
+                return None
+
+            message, calls = self.launches(rejected_roots)
+            self.assertIn("outside the target history", message)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            # An error is not cached: the same rejected roots re-run the lookup.
+            message, calls = self.launches(rejected_roots)
+            self.assertIn("outside the target history", message)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+
+            empty, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(empty, [])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            again, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(again, first)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+
+
 def gated(*answers):
     """A digest-valid gate receipt naming ANSWERS, as a commit-body suffix."""
     return (
@@ -23504,6 +23893,7 @@ class MemoRegistries(unittest.TestCase):
             "_PAR_DISP_MEMO",
             "_PAR_TREE_FILES",
             "_PAR_BLOBS",
+            "_PAR_ARCHIVE_MEMO",
             "_PAR_ACTIVE_CACHE",
             "_SHALLOW",
             "_HEADS",

@@ -108,6 +108,8 @@ Implementation details beyond the seed's operating rules:
 
 import argparse
 import atexit
+import base64
+import binascii
 import contextlib
 import hashlib
 import hmac
@@ -1088,6 +1090,15 @@ _MERGE_LINEAGE_SECTION = "merge_lineage"
 _MERGE_LINEAGE_SCHEMA = "lineage-v1"
 _MERGE_LINEAGE_LIMIT = 128
 _MERGE_LINEAGE_BYTES = 128 * 1024
+_INDEX_RAW_SECTION = "index_raw"
+_INDEX_RAW_SCHEMA = "index-raw-v1"
+_INDEX_RAW_LIMIT = 16
+_INDEX_RAW_BYTES = 768 * 1024
+_INDEX_RAW_RAW_BYTES = 512 * 1024
+_WRITE_TREE_SECTION = "write_trees"
+_WRITE_TREE_SCHEMA = "write-tree-v1"
+_WRITE_TREE_LIMIT = 64
+_WRITE_TREE_BYTES = 1024
 
 
 class _AncestryIdentityUnknown(Exception):
@@ -3142,6 +3153,18 @@ def tree_listing(root, commit):
     return listing
 
 
+def _index_file_path(target):
+    """The exact index file path for TARGET: GIT_INDEX_FILE as Git resolves
+    it (relative to TARGET when relative), or the git dir's index otherwise.
+    None when GIT_INDEX_FILE is set but empty."""
+    value = os.environ.get("GIT_INDEX_FILE")
+    if value is not None:
+        if not value:
+            return None
+        return os.path.abspath(os.path.join(target, value))
+    return os.path.abspath(os.path.join(git_dir_for(target), "index"))
+
+
 def _write_tree_key(target):
     """Memo key and index fingerprint for a `git write-tree` run at TARGET,
     naming the actual index path (GIT_INDEX_FILE and linked worktrees included).
@@ -3150,15 +3173,11 @@ def _write_tree_key(target):
     or config discovery; an unresolvable path yields fingerprint None, so the
     caller runs git without caching."""
     env = _repo_env_tag()
-    value = os.environ.get("GIT_INDEX_FILE")
     try:
-        if value is not None:
-            if not value:
-                return (target, env, None, None), None
-            index = os.path.abspath(os.path.join(target, value))
-        else:
-            index = os.path.abspath(os.path.join(git_dir_for(target), "index"))
+        index = _index_file_path(target)
     except (OSError, RuntimeError):
+        return (target, env, None, None), None
+    if index is None:
         return (target, env, None, None), None
     fingerprint = _stat_fp(index)
     return (target, env, index, fingerprint), fingerprint
@@ -3168,35 +3187,67 @@ def write_tree_cached(target, run):
     """A successful `git write-tree` result for TARGET, memoized per process
     under the target, repository environment and actual index path and
     fingerprint. RUN performs the git call with its caller's exception behavior;
-    a failure is never cached. `git write-tree` can refresh the index cache-tree
-    on a first call, changing the fingerprint; the entry keyed on the old
-    fingerprint then misses safely."""
+    a failure is never cached. L2 is the bounded write_trees section of
+    merge.json under the persistent object-environment identity, exact index
+    path and index fingerprint. `git write-tree` can refresh the index
+    cache-tree on a first call, changing the fingerprint; the successful tree
+    is stored under both the pre-call and the observed post-call fingerprint so
+    a following process with the refreshed index reuses it."""
     target = os.path.abspath(target) if target else os.getcwd()
     key, fingerprint = _write_tree_key(target)
     cached = _WRITE_TREES.get(key)
     if cached is not None and fingerprint is not None:
         return cached
+    index_path, env = key[2], key[1]
+    object_env = None
+    if fingerprint is not None and index_path is not None:
+        object_env = _persistent_object_environment(target)
+        if object_env is not None:
+            persisted = _cached_write_tree(object_env, index_path, fingerprint)
+            if persisted is not None:
+                _WRITE_TREES[key] = persisted
+                return persisted
     tree = run().strip()
-    if fingerprint is not None:
-        _WRITE_TREES[key] = tree
+    if fingerprint is None or index_path is None:
+        return tree
+    if not _FULL_OID_RE.fullmatch(tree):
+        return tree
+    _WRITE_TREES[key] = tree
+    if object_env is not None:
+        _store_write_tree(object_env, index_path, fingerprint, tree)
+    post_fingerprint = _stat_fp(index_path)
+    if post_fingerprint is not None and post_fingerprint != fingerprint:
+        post_key = (target, env, index_path, post_fingerprint)
+        _WRITE_TREES[post_key] = tree
+        if object_env is not None:
+            _store_write_tree(object_env, index_path, post_fingerprint, tree)
     return tree
 
 
 def index_bytes(root):
     """The index stage entries as `git ls-files -s -z --full-name` prints
     them, read once per index file (identity from its stat) and shared by the
-    parsed listing and the receipt digest. Returns (raw bytes, fingerprint)."""
-    gitdir = git_dir_for(root)
-    index = os.path.join(gitdir, "index")
-    try:
-        st = os.stat(index)
-        fingerprint = (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        fingerprint = None
+    parsed listing and the receipt digest. L2 is the bounded index_raw section
+    of merge.json, keyed by the persistent object-environment identity, exact
+    index path and index fingerprint; a successful read is stored only when the
+    index fingerprint is unchanged before and after Git reads it. Returns (raw
+    bytes, fingerprint)."""
+    target = os.path.abspath(root) if root else os.getcwd()
+    index = _index_file_path(target)
+    fingerprint = _stat_fp(index) if index is not None else None
+    memo_key = (target, index, fingerprint)
     if fingerprint is not None:
-        cached = _INDEX_RAW.get((root, fingerprint))
+        cached = _INDEX_RAW.get(memo_key)
         if cached is not None:
             return cached, fingerprint
+    object_env = None
+    if fingerprint is not None and index is not None:
+        object_env = _persistent_object_environment(target)
+        if object_env is not None:
+            persisted = _cached_index_raw(object_env, index, fingerprint)
+            if persisted is not None:
+                _INDEX_RAW[memo_key] = persisted
+                return persisted, fingerprint
     r = subprocess.run(
         ["git", "ls-files", "-s", "-z", "--full-name"],
         capture_output=True,
@@ -3207,8 +3258,11 @@ def index_bytes(root):
         raise RuntimeError(
             r.stderr.decode(errors="replace").strip() or "cannot read the index"
         )
-    if fingerprint is not None:
-        _INDEX_RAW[(root, fingerprint)] = r.stdout
+    if fingerprint is not None and index is not None:
+        if _stat_fp(index) == fingerprint:
+            _INDEX_RAW[memo_key] = r.stdout
+            if object_env is not None:
+                _store_index_raw(object_env, index, fingerprint, r.stdout)
     return r.stdout, fingerprint
 
 
@@ -4526,6 +4580,157 @@ def _store_merge_lineage(object_env, head, other, base, ungated):
 
 def cached_merge_scan(key):
     return merge_store()["scans"].get(key)
+
+
+_INDEX_ENTRY_MODE_RE = re.compile(rb"[0-7]{6}")
+_INDEX_ENTRY_OID_RE = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
+_INDEX_ENTRY_STAGES = frozenset((b"0", b"1", b"2", b"3"))
+
+
+def _stat_fingerprint_tag(fingerprint):
+    if fingerprint is None:
+        return "none"
+    return ":".join(str(part) for part in fingerprint)
+
+
+def _index_raw_key(object_env, index_path, fingerprint):
+    return _persistent_merge_key(
+        _INDEX_RAW_SCHEMA,
+        object_env,
+        index_path,
+        _stat_fingerprint_tag(fingerprint),
+    )
+
+
+def _valid_index_raw_bytes(raw):
+    if len(raw) > _INDEX_RAW_RAW_BYTES:
+        return None
+    if raw == b"":
+        return raw
+    if not raw.endswith(b"\0"):
+        return None
+    for entry in raw[:-1].split(b"\0"):
+        if not entry:
+            return None
+        meta, sep, path = entry.partition(b"\t")
+        if not sep or not path:
+            return None
+        parts = meta.split(b" ")
+        if len(parts) != 3:
+            return None
+        mode, oid, stage = parts
+        if not _INDEX_ENTRY_MODE_RE.fullmatch(mode):
+            return None
+        mode_int = int(mode, 8)
+        if (mode_int & 0o170000) not in (0o100000, 0o120000, 0o160000):
+            return None
+        if not _INDEX_ENTRY_OID_RE.fullmatch(oid):
+            return None
+        if stage not in _INDEX_ENTRY_STAGES:
+            return None
+    return raw
+
+
+def _valid_index_raw_payload(data):
+    if not isinstance(data, dict) or set(data) != {"b64"}:
+        return None
+    text = data["b64"]
+    if not isinstance(text, str):
+        return None
+    if len(text) > ((_INDEX_RAW_RAW_BYTES + 2) // 3) * 4:
+        return None
+    try:
+        if _merge_payload_size(data) > _INDEX_RAW_BYTES:
+            return None
+        encoded = text.encode("ascii")
+    except (TypeError, ValueError):
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(raw).decode("ascii") != text:
+        return None
+    return _valid_index_raw_bytes(raw)
+
+
+def _cached_index_raw(object_env, index_path, fingerprint):
+    if object_env is None or index_path is None or fingerprint is None:
+        return None
+    return _persistent_get(
+        _INDEX_RAW_SECTION,
+        _index_raw_key(object_env, index_path, fingerprint),
+        _valid_index_raw_payload,
+    )
+
+
+def _store_index_raw(object_env, index_path, fingerprint, raw):
+    if (
+        object_env is None
+        or index_path is None
+        or fingerprint is None
+        or not isinstance(raw, bytes)
+    ):
+        return
+    data = {"b64": base64.b64encode(raw).decode("ascii")}
+    _persistent_store(
+        _INDEX_RAW_SECTION,
+        _index_raw_key(object_env, index_path, fingerprint),
+        data,
+        _INDEX_RAW_LIMIT,
+        _valid_index_raw_payload,
+    )
+
+
+def _write_tree_persistent_key(object_env, index_path, fingerprint):
+    return _persistent_merge_key(
+        _WRITE_TREE_SCHEMA,
+        object_env,
+        index_path,
+        _stat_fingerprint_tag(fingerprint),
+    )
+
+
+def _valid_write_tree_payload(data):
+    if not isinstance(data, dict) or set(data) != {"oid"}:
+        return None
+    oid = data["oid"]
+    if not isinstance(oid, str) or not _FULL_OID_RE.fullmatch(oid):
+        return None
+    try:
+        if _merge_payload_size(data) > _WRITE_TREE_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return oid
+
+
+def _cached_write_tree(object_env, index_path, fingerprint):
+    if object_env is None or index_path is None or fingerprint is None:
+        return None
+    return _persistent_get(
+        _WRITE_TREE_SECTION,
+        _write_tree_persistent_key(object_env, index_path, fingerprint),
+        _valid_write_tree_payload,
+    )
+
+
+def _store_write_tree(object_env, index_path, fingerprint, oid):
+    if (
+        object_env is None
+        or index_path is None
+        or fingerprint is None
+        or not isinstance(oid, str)
+        or not _FULL_OID_RE.fullmatch(oid)
+    ):
+        return
+    _persistent_store(
+        _WRITE_TREE_SECTION,
+        _write_tree_persistent_key(object_env, index_path, fingerprint),
+        {"oid": oid},
+        _WRITE_TREE_LIMIT,
+        _valid_write_tree_payload,
+    )
 
 
 def merge_scan_view(result):

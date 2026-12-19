@@ -11,6 +11,7 @@ Tiers (LSPEC_TIER, default all; `tests/run.py` shards them across processes):
 
 import argparse
 import ast
+import base64
 import contextlib
 import hashlib
 import html
@@ -6260,12 +6261,15 @@ class WriteTreeMemo(unittest.TestCase):
                 self.assertEqual(lspec.par_staged_basis(), first)
             self.assertEqual(self.count(calls, "write-tree"), 0)
             lspec.forget_discovery()
-            with self.git_calls() as calls:
-                self.assertTrue(lspec.candidate_is_empty(d))
-            self.assertEqual(self.count(calls, "write-tree"), 1)
-            with self.git_calls() as calls:
-                self.assertTrue(lspec.candidate_is_empty(d))
-            self.assertEqual(self.count(calls, "write-tree"), 0)
+            with mock.patch.object(
+                lspec, "_persistent_object_environment", return_value=None
+            ):
+                with self.git_calls() as calls:
+                    self.assertTrue(lspec.candidate_is_empty(d))
+                self.assertEqual(self.count(calls, "write-tree"), 1)
+                with self.git_calls() as calls:
+                    self.assertTrue(lspec.candidate_is_empty(d))
+                self.assertEqual(self.count(calls, "write-tree"), 0)
 
     def test_key_uses_memoized_git_dir_without_discovery_commands(self):
         d = repo()
@@ -6418,12 +6422,714 @@ class WriteTreeMemo(unittest.TestCase):
                 self.assertEqual(lspec.par_staged_basis(), first)
             self.assertEqual(self.count(calls, "write-tree"), 0)
             lspec.forget_discovery()
+            with mock.patch.object(
+                lspec, "_persistent_object_environment", return_value=None
+            ):
+                with self.git_calls() as calls:
+                    self.assertEqual(lspec.par_staged_basis(), first)
+                self.assertEqual(self.count(calls, "write-tree"), 1)
+                with self.git_calls() as calls:
+                    self.assertEqual(lspec.par_staged_basis(), first)
+                self.assertEqual(self.count(calls, "write-tree"), 0)
+
+
+class IndexAndWriteTreePersistence(unittest.TestCase):
+    """Fingerprinted index listings and successful write-tree results persist
+    in merge.json across fresh processes under a complete object environment
+    and exact index identity, never serving stale answers or changing output."""
+
+    HOOK_CHILD = r"""
+import json, os, sys
+root, repo = sys.argv[1], sys.argv[2]
+sys.path.insert(0, root)
+import lspec
+lspec.forget_history()
+lspec._repo_facts(repo)
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    tree = lspec.write_tree_cached(repo, lambda: lspec.git("write-tree", cwd=repo))
+    raw, fp = lspec.index_bytes(repo)
+    listing = lspec.index_listing(repo)
+    digest = lspec.index_sha256()
+    empty = lspec.candidate_is_empty(repo)
+finally:
+    lspec.subprocess.run = real
+result = {
+    "tree": tree,
+    "raw": raw.hex(),
+    "listing": listing,
+    "digest": digest,
+    "empty": empty,
+    "ls_files": sum(1 for c in calls if c[:1] == ["ls-files"]),
+    "write_tree": sum(1 for c in calls if c[:1] == ["write-tree"]),
+}
+lspec.forget_history()
+print(json.dumps(result, sort_keys=True))
+"""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def git_calls(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def fresh(self, d):
+        lspec.forget_history()
+        lspec._repo_facts(d)
+
+    def assert_index_falls_back(self, d, expected):
+        with contextlib.chdir(d):
+            self.fresh(d)
             with self.git_calls() as calls:
-                self.assertEqual(lspec.par_staged_basis(), first)
+                got = lspec.index_listing(d)
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            lspec.forget_history()
+
+    def assert_tree_falls_back(self, d, expected):
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                got = lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d))
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            lspec.forget_history()
+
+    def test_fresh_process_index_listing_reuses_persistent_raw_without_ls_files(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = subprocess.run(
+            ["git", "ls-files", "-s", "-z", "--full-name"],
+            cwd=d,
+            capture_output=True,
+            check=True,
+        ).stdout
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                raw, fp = lspec.index_bytes(d)
+                listing = lspec.index_listing(d)
+                digest = lspec.index_sha256()
+            self.assertEqual(raw, expected)
+            self.assertEqual(digest, hashlib.sha256(expected).hexdigest())
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            lspec.forget_history()
+            self.assertTrue(state_file(d, "merge.json").exists())
+            lspec._repo_facts(d)
+            with self.git_calls() as calls:
+                digest2 = lspec.index_sha256()
+                listing2 = lspec.index_listing(d)
+                raw2, fp2 = lspec.index_bytes(d)
+            self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+            self.assertEqual(calls, [])
+            self.assertEqual((raw2, fp2, listing2, digest2), (raw, fp, listing, digest))
+
+    def test_fresh_process_write_tree_reuses_after_cache_tree_refresh_and_change(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            key, pre_fp = lspec._write_tree_key(d)
+            index_path = key[2]
+            self.assertIsNotNone(pre_fp)
+            with self.git_calls() as calls:
+                tree1 = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
             self.assertEqual(self.count(calls, "write-tree"), 1)
+            self.assertTrue(lspec._FULL_OID_RE.fullmatch(tree1))
+            post_fp = lspec._stat_fp(index_path)
+            self.assertNotEqual(post_fp, pre_fp)
             with self.git_calls() as calls:
-                self.assertEqual(lspec.par_staged_basis(), first)
+                self.assertEqual(
+                    lspec.write_tree_cached(
+                        d, lambda: self.fail("write-tree ran in process")
+                    ),
+                    tree1,
+                )
             self.assertEqual(self.count(calls, "write-tree"), 0)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with self.git_calls() as calls:
+                tree2 = lspec.write_tree_cached(
+                    d, lambda: self.fail("write-tree ran in fresh process")
+                )
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            self.assertEqual(tree2, tree1)
+            edit(d, "motor.html", "105 kW", "115 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            with self.git_calls() as calls:
+                tree3 = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertNotEqual(tree3, tree1)
+            self.assertTrue(lspec._FULL_OID_RE.fullmatch(tree3))
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with self.git_calls() as calls:
+                tree4 = lspec.write_tree_cached(
+                    d, lambda: self.fail("write-tree ran after index change")
+                )
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            self.assertEqual(tree4, tree3)
+
+    def test_corrupt_and_malformed_persistent_entries_fall_back_to_git(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            tree = lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d))
+            raw, fp = lspec.index_bytes(d)
+            listing = lspec.index_listing(d)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+            key, current_fp = lspec._write_tree_key(d)
+            index_path = key[2]
+            self.assertEqual(current_fp, fp)
+            raw_key = lspec._index_raw_key(object_env, index_path, current_fp)
+            tree_key = lspec._write_tree_persistent_key(
+                object_env, index_path, current_fp
+            )
+        path = state_file(d, "merge.json")
+        valid = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn(raw_key, valid[lspec._INDEX_RAW_SECTION])
+        self.assertIn(tree_key, valid[lspec._WRITE_TREE_SECTION])
+
+        def index_bad_digest(data):
+            data[lspec._INDEX_RAW_SECTION][raw_key]["digest"] = "0" * 64
+
+        def index_bad_b64(data):
+            payload = {"b64": "***not base64***"}
+            entry = data[lspec._INDEX_RAW_SECTION][raw_key]
+            entry["data"] = payload
+            entry["digest"] = lspec._pdigest([raw_key, payload])
+
+        def index_bad_entry(data):
+            bad = b"100644 " + b"0" * 40 + b" 9	bad\0"
+            payload = {"b64": base64.b64encode(bad).decode("ascii")}
+            entry = data[lspec._INDEX_RAW_SECTION][raw_key]
+            entry["data"] = payload
+            entry["digest"] = lspec._pdigest([raw_key, payload])
+
+        def index_wrong_type(data):
+            payload = {"b64": 123}
+            entry = data[lspec._INDEX_RAW_SECTION][raw_key]
+            entry["data"] = payload
+            entry["digest"] = lspec._pdigest([raw_key, payload])
+
+        for label, mutate in (
+            ("digest", index_bad_digest),
+            ("base64", index_bad_b64),
+            ("entry", index_bad_entry),
+            ("type", index_wrong_type),
+        ):
+            with self.subTest("index " + label):
+                data = json.loads(json.dumps(valid))
+                mutate(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_index_falls_back(d, listing)
+        with self.subTest("index oversized"):
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            with mock.patch.object(lspec, "_INDEX_RAW_BYTES", 10):
+                self.assert_index_falls_back(d, listing)
+
+        def tree_bad_digest(data):
+            data[lspec._WRITE_TREE_SECTION][tree_key]["digest"] = "0" * 64
+
+        def tree_wrong_type(data):
+            payload = {"oid": 123}
+            entry = data[lspec._WRITE_TREE_SECTION][tree_key]
+            entry["data"] = payload
+            entry["digest"] = lspec._pdigest([tree_key, payload])
+
+        def tree_malformed_oid(data):
+            payload = {"oid": "not-a-tree-oid"}
+            entry = data[lspec._WRITE_TREE_SECTION][tree_key]
+            entry["data"] = payload
+            entry["digest"] = lspec._pdigest([tree_key, payload])
+
+        for label, mutate in (
+            ("digest", tree_bad_digest),
+            ("type", tree_wrong_type),
+            ("oid", tree_malformed_oid),
+        ):
+            with self.subTest("tree " + label):
+                data = json.loads(json.dumps(valid))
+                mutate(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_tree_falls_back(d, tree)
+        with self.subTest("tree oversized"):
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            with mock.patch.object(lspec, "_WRITE_TREE_BYTES", 1):
+                self.assert_tree_falls_back(d, tree)
+
+    def test_changed_index_fingerprint_misses_but_mutable_head_does_not(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            tree1 = lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d))
+            listing1 = lspec.index_listing(d)
+            lspec.forget_history()
+        tree_oid = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        new_commit = sh(
+            "git", "commit-tree", tree_oid, "-m", "docs: same tree", cwd=d
+        ).strip()
+        sh("git", "update-ref", "HEAD", new_commit, cwd=d)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.index_listing(d), listing1)
+                self.assertEqual(
+                    lspec.write_tree_cached(
+                        d, lambda: self.fail("write-tree ran after HEAD move")
+                    ),
+                    tree1,
+                )
+            self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            edit(d, "motor.html", "120 kW", "110 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            self.fresh(d)
+            with self.git_calls() as calls:
+                listing2 = lspec.index_listing(d)
+                tree2 = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertNotEqual(listing2, listing1)
+            self.assertNotEqual(tree2, tree1)
+            lspec.forget_history()
+
+    def test_git_index_file_and_linked_worktree_stay_independent(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        alternate = Path(d, ".git", "alternate-index")
+        alternate.write_bytes(Path(d, ".git", "index").read_bytes())
+        edit(d, "motor.html", "120 kW", "105 kW")
+        alt_env = dict(os.environ, GIT_INDEX_FILE=str(alternate))
+        subprocess.run(["git", "add", "motor.html"], cwd=d, env=alt_env, check=True)
+        alt_tree = subprocess.run(
+            ["git", "write-tree"],
+            cwd=d,
+            env=alt_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        with contextlib.chdir(d):
+            self.fresh(d)
+            default_tree = lspec.write_tree_cached(
+                d, lambda: lspec.git("write-tree", cwd=d)
+            )
+            default_listing = lspec.index_listing(d)
+            lspec.forget_history()
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(alternate)}):
+                self.fresh(d)
+                with self.git_calls() as calls:
+                    tree = lspec.write_tree_cached(
+                        d, lambda: lspec.git("write-tree", cwd=d)
+                    )
+                    listing = lspec.index_listing(d)
+                self.assertEqual(tree, alt_tree)
+                self.assertNotEqual(tree, default_tree)
+                self.assertNotEqual(listing, default_listing)
+                self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+                self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+                self.fresh(d)
+                with self.git_calls() as calls:
+                    self.assertEqual(
+                        lspec.write_tree_cached(
+                            d, lambda: self.fail("write-tree ran for alternate index")
+                        ),
+                        alt_tree,
+                    )
+                    self.assertEqual(lspec.index_listing(d), listing)
+                self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+                self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+                lspec.forget_history()
+            self.fresh(d)
+            with self.git_calls() as calls:
+                self.assertEqual(
+                    lspec.write_tree_cached(
+                        d, lambda: self.fail("write-tree ran for default index")
+                    ),
+                    default_tree,
+                )
+                self.assertEqual(lspec.index_listing(d), default_listing)
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+            lspec.forget_history()
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        edit(wt, "motor.html", "120 kW", "125 kW")
+        sh("git", "add", "motor.html", cwd=wt)
+        with contextlib.chdir(wt):
+            self.fresh(wt)
+            wt_tree = lspec.write_tree_cached(
+                wt, lambda: lspec.git("write-tree", cwd=wt)
+            )
+            wt_listing = lspec.index_listing(wt)
+            lspec.forget_history()
+            self.fresh(wt)
+            with self.git_calls() as calls:
+                self.assertEqual(
+                    lspec.write_tree_cached(
+                        wt, lambda: self.fail("write-tree ran for linked worktree")
+                    ),
+                    wt_tree,
+                )
+                self.assertEqual(lspec.index_listing(wt), wt_listing)
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+            lspec.forget_history()
+        self.assertNotEqual(wt_tree, default_tree)
+        self.assertNotEqual(wt_listing, default_listing)
+
+    def test_unavailable_object_environment_skips_persistence_but_keeps_l1(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with mock.patch.object(
+                lspec, "_persistent_object_environment", return_value=None
+            ):
+                with self.git_calls() as calls:
+                    listing = lspec.index_listing(d)
+                    tree = lspec.write_tree_cached(
+                        d, lambda: lspec.git("write-tree", cwd=d)
+                    )
+                self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+                self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+                lspec.flush_merges()
+                self.assertEqual(
+                    lspec.merge_store().get(lspec._INDEX_RAW_SECTION, {}), {}
+                )
+                self.assertEqual(
+                    lspec.merge_store().get(lspec._WRITE_TREE_SECTION, {}), {}
+                )
+                with self.git_calls() as calls:
+                    self.assertEqual(lspec.index_listing(d), listing)
+                    self.assertEqual(
+                        lspec.write_tree_cached(
+                            d, lambda: lspec.git("write-tree", cwd=d)
+                        ),
+                        tree,
+                    )
+                self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+                self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            lspec.forget_history()
+
+    def test_sha256_object_format_reuses_and_misses_cleanly(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        try:
+            sh("git", "init", "-q", "--object-format=sha256", cwd=d)
+        except subprocess.CalledProcessError:
+            self.skipTest("sha256 object format unsupported")
+        Path(d, "a.txt").write_text("hello\n")
+        sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed",
+            cwd=d,
+        )
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                tree = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
+                raw, fp = lspec.index_bytes(d)
+                listing = lspec.index_listing(d)
+            self.assertEqual(len(tree), 64)
+            self.assertRegex(tree, r"[0-9a-f]{64}")
+            self.assertEqual(len(listing["a.txt"]), 64)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with self.git_calls() as calls:
+                self.assertEqual(
+                    lspec.write_tree_cached(
+                        d, lambda: self.fail("write-tree ran in sha256 repo")
+                    ),
+                    tree,
+                )
+                self.assertEqual(lspec.index_listing(d), listing)
+                self.assertEqual(lspec.index_bytes(d)[0], raw)
+            self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+            self.assertEqual(self.count(calls, "ls-files"), 0, calls)
+            edit(d, "a.txt", "hello", "world")
+            sh("git", "add", "a.txt", cwd=d)
+            self.fresh(d)
+            with self.git_calls() as calls:
+                tree2 = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
+                listing2 = lspec.index_listing(d)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            self.assertEqual(len(tree2), 64)
+            self.assertNotEqual(tree2, tree)
+            self.assertNotEqual(listing2, listing)
+            lspec.forget_history()
+
+    def test_persistent_write_failure_never_changes_answers(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                with self.git_calls() as calls:
+                    listing = lspec.index_listing(d)
+                    tree = lspec.write_tree_cached(
+                        d, lambda: lspec.git("write-tree", cwd=d)
+                    )
+                lspec.flush_merges()
+                lspec.forget_history()
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.fresh(d)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.index_listing(d), listing)
+                self.assertEqual(
+                    lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d)),
+                    tree,
+                )
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            lspec.forget_history()
+            state_file(d, "merge.json").unlink(missing_ok=True)
+            self.fresh(d)
+            with mock.patch.object(
+                lspec, "store_merge_part", side_effect=OSError("no")
+            ):
+                with self.git_calls() as calls:
+                    self.assertEqual(lspec.index_listing(d), listing)
+                    self.assertEqual(
+                        lspec.write_tree_cached(
+                            d, lambda: lspec.git("write-tree", cwd=d)
+                        ),
+                        tree,
+                    )
+            self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            lspec.forget_history()
+
+    def test_concurrent_writers_preserve_existing_merge_json_sections(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cache = state_file(d, "merge.json")
+        with contextlib.chdir(d):
+            self.fresh(d)
+            listing = lspec.index_listing(d)
+            tree = lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d))
+            key, fp = lspec._write_tree_key(d)
+            index_path = key[2]
+            object_env = lspec._persistent_object_environment(d)
+            raw, fp2 = lspec.index_bytes(d)
+            self.assertEqual(fp, fp2)
+            raw_key = lspec._index_raw_key(object_env, index_path, fp)
+            tree_key = lspec._write_tree_persistent_key(object_env, index_path, fp)
+            lspec.forget_history()
+        sentinel_key = lspec._persistent_merge_key(
+            lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
+        )
+        sentinel_listing = {"a.txt": ["blob", "0" * 40]}
+        sentinel_disp = {
+            "sentinel-disposition": {"schema": lspec._PAR_DISPOSITION_SCHEMA}
+        }
+        seed = {
+            "tool": lspec.parser_tag(),
+            "scans": {"sentinel-scan": {"preserved": True}},
+            "dispositions": sentinel_disp,
+            "tree_listings": {
+                sentinel_key: {
+                    "data": sentinel_listing,
+                    "digest": lspec._pdigest([sentinel_key, sentinel_listing]),
+                }
+            },
+        }
+        lspec.write_json(str(cache), seed)
+        raw_data = {"b64": base64.b64encode(raw).decode("ascii")}
+        tree_data = {"oid": tree}
+        barrier = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, barrier, ignore_errors=True)
+        ready = [Path(barrier, f"ready-{i}") for i in range(2)]
+        go = Path(barrier, "go")
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        timeout = 30.0
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        procs = []
+        try:
+            for i, (section, key, data, limit) in enumerate(
+                (
+                    (
+                        lspec._INDEX_RAW_SECTION,
+                        raw_key,
+                        raw_data,
+                        lspec._INDEX_RAW_LIMIT,
+                    ),
+                    (
+                        lspec._WRITE_TREE_SECTION,
+                        tree_key,
+                        tree_data,
+                        lspec._WRITE_TREE_LIMIT,
+                    ),
+                )
+            ):
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            MergeCacheConcurrency.CHILD,
+                            root,
+                            json.dumps(
+                                {
+                                    "ready": str(ready[i]),
+                                    "go": str(go),
+                                    "section": section,
+                                    "key": key,
+                                    "data": data,
+                                    "limit": limit,
+                                    "timeout": timeout,
+                                }
+                            ),
+                        ],
+                        cwd=d,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + timeout
+            while not all(r.exists() for r in ready):
+                for proc in procs:
+                    if proc.poll() is not None:
+                        out, _ = proc.communicate(timeout=1)
+                        self.fail(f"child exited before the barrier: {out}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for children to load merge.json")
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for proc in procs:
+                out, _ = proc.communicate(timeout=timeout)
+                self.assertEqual(proc.returncode, 0, out)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        lspec.forget_history()
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(stored.get("tool"), lspec.parser_tag())
+        self.assertEqual(stored.get("scans"), seed["scans"])
+        self.assertEqual(stored.get("dispositions"), sentinel_disp)
+        self.assertEqual(stored.get("tree_listings"), seed["tree_listings"])
+        for section in (lspec._INDEX_RAW_SECTION, lspec._WRITE_TREE_SECTION):
+            entries = stored.get(section)
+            if entries is None:
+                continue
+            self.assertIsInstance(entries, dict, section)
+            for key, entry in entries.items():
+                self.assertEqual(set(entry), {"data", "digest"}, key)
+                self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]))
+        have_raw = raw_key in stored.get(lspec._INDEX_RAW_SECTION, {})
+        have_tree = tree_key in stored.get(lspec._WRITE_TREE_SECTION, {})
+        self.assertTrue(have_raw or have_tree)
+        self.assertEqual(
+            [
+                p.name
+                for p in cache.parent.iterdir()
+                if p.name.startswith(".merge.json")
+            ],
+            [],
+        )
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                self.assertEqual(lspec.index_listing(d), listing)
+                self.assertEqual(
+                    lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d)),
+                    tree,
+                )
+            self.assertEqual(self.count(calls, "ls-files"), 0 if have_raw else 1, calls)
+            self.assertEqual(
+                self.count(calls, "write-tree"), 0 if have_tree else 1, calls
+            )
+            lspec.forget_history()
+
+    def test_hook_like_repeated_sequence_reuses_in_fresh_processes(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        results = []
+        for _ in range(2):
+            r = subprocess.run(
+                [sys.executable, "-c", self.HOOK_CHILD, root, d],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            results.append(json.loads(r.stdout))
+        first, second = results
+        self.assertEqual(first["ls_files"], 1)
+        self.assertEqual(first["write_tree"], 1)
+        self.assertEqual(second["ls_files"], 0)
+        self.assertEqual(second["write_tree"], 0)
+        for field in ("tree", "raw", "listing", "digest", "empty"):
+            self.assertEqual(second[field], first[field], field)
 
 
 class L(unittest.TestCase):

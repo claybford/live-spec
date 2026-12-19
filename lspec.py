@@ -1274,11 +1274,13 @@ def _ancestry_object_identity(common, cwd):
     return dict(primary=primary, alternates=alternates)
 
 
-def _ancestry_object_environment(target):
-    """The identity a persistent full-OID merge-base answer is valid under,
-    or None when it cannot be established safely. Uses only bundled repo
-    facts, direct file reads, stat and shutil.which: the ordinary cacheable
-    path never adds a Git process."""
+def _ancestry_object_environment(target, shared=True):
+    """The identity a persistent immutable object-store answer is valid under,
+    or None when it cannot be established safely. In shared scope (the default)
+    the identity names only the common repository and object store, so linked
+    worktrees of one repository agree while dirty worktree paths are excluded.
+    Uses only bundled repo facts, direct file reads, stat and shutil.which: the
+    ordinary cacheable path never adds a Git process."""
     env = _repo_env_tag()
     facts = _REPO_FACTS.get((target, env))
     if facts is None:
@@ -1301,26 +1303,27 @@ def _ancestry_object_environment(target):
             if shallow_path
             else facts.get("shallow_path") or os.path.join(common, "shallow")
         )
+        env_graft = os.environ.get("GIT_GRAFT_FILE")
+        env_graft_fp = (
+            _ancestry_file_fp(os.path.abspath(os.path.join(target, env_graft)))
+            if env_graft
+            else None
+        )
+        grafts = (
+            _ancestry_file_fp(os.path.join(facts["gitdir"], "info", "grafts")),
+            _ancestry_file_fp(os.path.join(common, "info", "grafts")),
+            env_graft_fp,
+        )
         identity = dict(
             schema=_ANCESTRY_SCHEMA,
             platform=sys.platform,
-            root=(facts["root"], os.path.realpath(facts["root"])),
-            gitdir=(facts["gitdir"], os.path.realpath(facts["gitdir"])),
             common=(
                 common,
                 os.path.realpath(common),
             ),
             format=facts["object_format"],
             replace=_ancestry_replace_identity(common),
-            grafts=(
-                _ancestry_file_fp(
-                    os.path.abspath(os.path.join(target, os.environ["GIT_GRAFT_FILE"]))
-                    if os.environ.get("GIT_GRAFT_FILE")
-                    else os.path.join(facts["gitdir"], "info", "grafts")
-                ),
-                _ancestry_file_fp(os.path.join(facts["gitdir"], "info", "grafts")),
-                _ancestry_file_fp(os.path.join(common, "info", "grafts")),
-            ),
+            grafts=grafts,
             shallow=(
                 facts.get("shallow"),
                 _ancestry_file_fp(shallow_path),
@@ -1336,8 +1339,21 @@ def _ancestry_object_environment(target):
                 os.environ.get("GIT_SHALLOW_FILE"),
             ),
         )
+        if not shared:
+            identity["root"] = (facts["root"], os.path.realpath(facts["root"]))
+            identity["gitdir"] = (
+                facts["gitdir"],
+                os.path.realpath(facts["gitdir"]),
+            )
         return _pdigest(identity)
-    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+    except (
+        _AncestryIdentityUnknown,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        UnicodeError,
+    ):
         return None
 
 
@@ -1345,20 +1361,23 @@ def _ancestry_cache_key(object_env, args):
     return _persistent_merge_key(_ANCESTRY_SCHEMA, object_env, *args)
 
 
-def _persistent_object_environment(target):
+def _persistent_object_environment(target, shared=True):
     """The object-environment identity for persistently caching answers
     read or written through the current checkout's merge.json, or None when
     TARGET is not this process's cwd or the identity cannot be established
-    safely. Reuses slice 1's identity and its memo; no new Git process."""
+    safely. Shared scope (the default) is identical across linked worktrees of
+    one repository; shared=False keeps the checkout's own git/root paths for
+    worktree-local sections such as ref reads. Reuses slice 1's identity and
+    its memo; no new Git process."""
     target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
     if target != os.path.abspath(os.getcwd()):
         return None
     env = _repo_env_tag()
-    key = (target, env)
+    key = (target, env, shared)
     object_env = _ANCESTRY_OBJECT_ENV.get(key)
     if object_env is None:
         try:
-            object_env = _ancestry_object_environment(target)
+            object_env = _ancestry_object_environment(target, shared=shared)
         except Exception:
             # A cache identity must never break the query it describes.
             object_env = None
@@ -4176,19 +4195,70 @@ atexit.register(flush_baselines)
 # start derived instead of spawning a git process per commit (diag-gatecost).
 # Transaction state (dl-state), deletable, and stale under another tool.
 
-_MERGE_SCANS = {}  # path -> {"tool":..., "scans": {key: result}}
+_MERGE_SCANS = {}  # normalized path -> {"tool":..., "scans": {key: result}}
 _MERGE_DIRTY = set()
+
+# Only object-store-derived, immutable sections may be shared across linked
+# worktrees of one repository. Index, write-tree, config, ref, disposition and
+# merge-scan state stays in the per-worktree local store.
+_SHARED_MERGE_SECTIONS = frozenset(
+    (
+        "tree_listings",
+        "tree_pairs",
+        "object_peels",
+        "ancestry",
+        "par_active",
+    )
+)
+
+
+def _merge_cache_key(path):
+    return os.path.abspath(os.path.normpath(path))
 
 
 def merge_cache_path():
-    return state_path("merge.json")
+    return _merge_cache_key(state_path("merge.json"))
 
 
-def merge_store():
-    """The merge-history memo of the current checkout, loaded once per
-    process. A file written under another tool starts empty; the scan key
-    names the head and roots it was derived from."""
-    path = merge_cache_path()
+def shared_merge_cache_path():
+    """The shared merge store under the repository's common git dir, read from
+    bundled repository facts without adding a Git process; None when the facts
+    do not name a common dir."""
+    target = os.path.abspath(os.getcwd())
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    if facts is None or not facts.get("common"):
+        return None
+    return _merge_cache_key(
+        os.path.join(os.path.abspath(facts["common"]), "lspec", "merge.json")
+    )
+
+
+def _merge_section_path(section):
+    """The store path for SECTION: the common-dir shared store for immutable
+    object-store sections, the checkout's local store otherwise. When bundled
+    facts are absent the ordinary local-path discovery runs once, as before,
+    and the shared path is checked again."""
+    if section in _SHARED_MERGE_SECTIONS:
+        path = shared_merge_cache_path()
+        if path is not None:
+            return path
+        local = merge_cache_path()
+        path = shared_merge_cache_path()
+        return path if path is not None else local
+    return merge_cache_path()
+
+
+def _merge_store_at(path):
+    """The one in-process store object for PATH. Local and shared paths that
+    resolve to the same file (the main worktree's git dir is its common dir)
+    therefore share one object, so flushing one cannot clobber sections loaded
+    through the other."""
+    path = _merge_cache_key(path)
     store = _MERGE_SCANS.get(path)
     if store is None:
         store = {"tool": parser_tag(), "scans": {}}
@@ -4198,8 +4268,9 @@ def merge_store():
             if (
                 isinstance(data, dict)
                 and data.get("tool") == parser_tag()
-                and isinstance(data.get("scans"), dict)
+                and isinstance(data.get("scans", {}), dict)
             ):
+                data.setdefault("scans", {})
                 store = data
         except (OSError, ValueError):
             pass
@@ -4207,16 +4278,24 @@ def merge_store():
     return store
 
 
+def merge_store():
+    """The merge-history memo of the current checkout, loaded once per
+    process. A file written under another tool starts empty; the scan key
+    names the head and roots it was derived from."""
+    return _merge_store_at(merge_cache_path())
+
+
 def merge_key(main, head, roots):
     return "\0".join((main, par_object_environment_tag(), head, *roots))
 
 
 def _merge_entries(section):
-    store = merge_store()
+    path = _merge_section_path(section)
+    store = _merge_store_at(path)
     entries = store.get(section)
     if not isinstance(entries, dict):
         entries = store[section] = {}
-    return entries
+    return entries, path
 
 
 def _verified_merge_entry(entries, key):
@@ -4230,18 +4309,18 @@ def _verified_merge_entry(entries, key):
 def store_merge_part(section, key, data, limit):
     """Record DATA for SECTION/KEY, replacing any entry that did not verify.
     Bounded to LIMIT entries; dropping one costs a rebuild, never an answer."""
-    entries = _merge_entries(section)
+    entries, path = _merge_entries(section)
     entries[key] = dict(data=data, digest=_pdigest([key, data]))
     while len(entries) > limit:
         entries.pop(next(iter(entries)))
-    _MERGE_DIRTY.add(merge_cache_path())
+    _MERGE_DIRTY.add(path)
     return data
 
 
 def merge_part(section, key, limit, build):
     """Cache a JSON history fragment independently of the candidate. Verify
     the payload before reuse: losing an event could hide an obligation."""
-    entries = _merge_entries(section)
+    entries, _ = _merge_entries(section)
     entry = _verified_merge_entry(entries, key)
     if entry is not None:
         # Keep a parent used in this walk when adding the staged tree.
@@ -4252,7 +4331,7 @@ def merge_part(section, key, limit, build):
 
 def cached_merge_part(section, key):
     """The verified payload merge_part would reuse for KEY, else None."""
-    entries = merge_store().get(section)
+    entries = _merge_store_at(_merge_section_path(section)).get(section)
     if not isinstance(entries, dict):
         return None
     entry = _verified_merge_entry(entries, key)
@@ -19297,7 +19376,7 @@ def _par_refs_persist_key(common):
         or os.path.abspath(facts["common"]) != os.path.abspath(common)
     ):
         return None
-    object_env = _persistent_object_environment(cwd)
+    object_env = _persistent_object_environment(cwd, shared=False)
     if object_env is None:
         return None
     if not _par_refs_backend_safe(common, facts.get("gitdir")):

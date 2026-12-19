@@ -24208,6 +24208,1038 @@ class TreeListingBatch(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class SharedWorktreeMergeCache(unittest.TestCase):
+    """Immutable object-store sections share one merge.json under the common
+    git dir across linked worktrees; index, write-tree, config, ref and
+    merge-scan state stays in each worktree's own local merge.json."""
+
+    SHARED_SECTIONS = (
+        "tree_listings",
+        "tree_pairs",
+        "object_peels",
+        "ancestry",
+        "par_active",
+    )
+    LOCAL_SECTIONS = ("index_raw", "write_trees", "config_snapshot", "par_refs")
+
+    CHILD = r"""
+import json, os, sys, time
+from pathlib import Path
+root = sys.argv[1]
+config = json.loads(sys.argv[2])
+sys.path.insert(0, root)
+import lspec
+ready, go = config["ready"], config["go"]
+lspec.forget_history()
+lspec._repo_facts(os.getcwd())
+lspec.store_merge_part(config["section"], config["key"], config["data"], config["limit"])
+Path(ready).write_text(str(os.getpid()), encoding="utf-8")
+deadline = time.monotonic() + config["timeout"]
+while not Path(go).exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit("timed out waiting for go")
+    time.sleep(0.01)
+lspec.flush_merges()
+"""
+
+    IDENTITY_CHILD = r"""
+import json, os, sys
+root, repo = sys.argv[1], sys.argv[2]
+sys.path.insert(0, root)
+import lspec
+os.chdir(repo)
+lspec.forget_history()
+lspec._repo_facts(repo)
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    env = lspec._persistent_object_environment(os.getcwd())
+    again = lspec._persistent_object_environment(os.getcwd())
+finally:
+    lspec.subprocess.run = real
+print(json.dumps({"env": env, "again": again, "calls": calls}, sort_keys=True))
+"""
+
+    QUERY_CHILD = r"""
+import json, os, sys
+root, repo, base, mid, head, phase = sys.argv[1:7]
+sys.path.insert(0, root)
+import lspec
+os.chdir(repo)
+lspec.forget_history()
+lspec._repo_facts(repo)
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    if phase == "cold":
+        lspec._prefetch_tree_listings(
+            [base + "^{tree}", mid + "^{tree}", head + "^{tree}"], cwd=repo
+        )
+    lspec._batch_resolve_objects(
+        [
+            base + "^{commit}", base + "^{tree}",
+            mid + "^{commit}", mid + "^{tree}",
+            head + "^{commit}", head + "^{tree}",
+        ],
+        cwd=repo,
+    )
+    result = {
+        "tree": lspec.tree_listing(repo, head),
+        "tree_base": lspec.tree_listing(repo, base),
+        "files": lspec._par_tree_files(head + "^{tree}"),
+        "ancestry": lspec._pgit(
+            "merge-base", "--is-ancestor", base, head, check=False
+        ).returncode,
+        "ancestry_rev": lspec._pgit(
+            "merge-base", "--is-ancestor", head, base, check=False
+        ).returncode,
+        "active": lspec.par_active([head]),
+    }
+finally:
+    lspec.subprocess.run = real
+lspec.flush_merges()
+print(json.dumps({"calls": calls, "result": result, "env": lspec._persistent_object_environment(os.getcwd())}, sort_keys=True))
+"""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def make_repo(self, commits=3):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        oids = [sh("git", "rev-parse", "HEAD", cwd=d).strip()]
+        for i in range(1, commits):
+            edit(d, "motor.html", f"{120 - 10 * (i - 1)} kW", f"{120 - 10 * i} kW")
+            commit(d, f"docs: commit {i}")
+            oids.append(sh("git", "rev-parse", "HEAD", cwd=d).strip())
+        return d, oids
+
+    def sha256_repo(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        try:
+            sh("git", "init", "-q", "--object-format=sha256", cwd=d)
+        except subprocess.CalledProcessError:
+            self.skipTest("sha256 object format unsupported")
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+        Path(d, "main.html").write_text(MAIN.format(extra=""))
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-q", "-m", "docs: seed", cwd=d)
+        return d
+
+    def linked_worktree(self, d, name="side"):
+        wt = tempfile.mkdtemp()
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", name, wt, cwd=d)
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        return wt
+
+    def shared_cache_path(self, d):
+        common = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=d
+        ).strip()
+        return Path(os.path.abspath(os.path.join(common, "lspec", "merge.json")))
+
+    def local_cache_path(self, d):
+        return Path(os.path.abspath(str(state_file(d, "merge.json"))))
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(p) for p in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    @contextlib.contextmanager
+    def spy_calls(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(p) for p in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def reset_caches(self, *dirs):
+        for d in dirs:
+            with contextlib.chdir(d):
+                lspec.forget_history()
+        for d in dirs:
+            for path in (self.shared_cache_path(d), self.local_cache_path(d)):
+                try:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for d in dirs:
+            with contextlib.chdir(d):
+                lspec.forget_history()
+
+    def base_queries(self, d, base, mid, head, cold):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls = []
+            real = lspec.subprocess.run
+
+            def spy(cmd, *a, **k):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    calls.append([str(p) for p in cmd[1:]])
+                return real(cmd, *a, **k)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                if cold:
+                    lspec._prefetch_tree_listings(
+                        [base + "^{tree}", mid + "^{tree}", head + "^{tree}"],
+                        cwd=d,
+                    )
+                lspec._batch_resolve_objects(
+                    [
+                        base + "^{commit}",
+                        base + "^{tree}",
+                        mid + "^{commit}",
+                        mid + "^{tree}",
+                        head + "^{commit}",
+                        head + "^{tree}",
+                    ],
+                    cwd=d,
+                )
+                result = dict(
+                    tree=lspec.tree_listing(d, head),
+                    tree_base=lspec.tree_listing(d, base),
+                    files=lspec._par_tree_files(head + "^{tree}"),
+                    ancestry=lspec._pgit(
+                        "merge-base", "--is-ancestor", base, head, check=False
+                    ).returncode,
+                    ancestry_rev=lspec._pgit(
+                        "merge-base", "--is-ancestor", head, base, check=False
+                    ).returncode,
+                    active=lspec.par_active([head]),
+                )
+            return calls, result
+
+    def run_child(self, script, *args):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        r = subprocess.run(
+            [sys.executable, "-c", script, root, *args],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1"),
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def test_linked_worktrees_share_immutable_sections_across_fresh_processes(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt = self.linked_worktree(d)
+        shared = self.shared_cache_path(d)
+        self.assertNotEqual(shared, self.local_cache_path(wt))
+        self.assertEqual(shared, self.shared_cache_path(wt))
+        for label, first, second in (
+            ("main-to-linked", d, wt),
+            ("linked-to-main", wt, d),
+        ):
+            with self.subTest(direction=label):
+                self.reset_caches(d, wt)
+                cold_calls, cold = self.base_queries(first, base, mid, head, cold=True)
+                with contextlib.chdir(first):
+                    lspec.forget_history()
+                self.assertTrue(shared.exists(), shared)
+                stored = json.loads(shared.read_text(encoding="utf-8"))
+                self.assertEqual(stored.get("tool"), lspec.parser_tag())
+                for section in self.SHARED_SECTIONS:
+                    self.assertTrue(stored.get(section), (section, stored))
+                wt_local = self.local_cache_path(wt)
+                if wt_local.exists():
+                    local_data = json.loads(wt_local.read_text(encoding="utf-8"))
+                    for section in self.SHARED_SECTIONS:
+                        self.assertEqual(
+                            local_data.get(section, {}), {}, (section, local_data)
+                        )
+                self.assertGreaterEqual(len(cold_calls), 1)
+                warm_calls, warm = self.base_queries(
+                    second, base, mid, head, cold=False
+                )
+                self.assertEqual(warm_calls, [], warm_calls)
+                self.assertEqual(warm, cold)
+
+    def test_worktree_local_caches_stay_isolated_and_no_cross_repo_leak(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt = self.linked_worktree(d)
+        edit(d, "motor.html", "100 kW", "95 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        edit(wt, "motor.html", "100 kW", "92 kW")
+        sh("git", "add", "motor.html", cwd=wt)
+
+        def local_query(dd):
+            with contextlib.chdir(dd):
+                lspec.forget_history()
+                lspec._repo_facts(dd)
+                object_env = lspec._persistent_object_environment(dd)
+                with self.spy_calls() as calls:
+                    tree = lspec.write_tree_cached(
+                        dd, lambda: lspec.git("write-tree", cwd=dd)
+                    )
+                    listing = lspec.index_listing(dd)
+                key, fp = lspec._write_tree_key(dd)
+                index_path = key[2]
+                raw_key = lspec._index_raw_key(object_env, index_path, fp)
+                tree_key = lspec._write_tree_persistent_key(object_env, index_path, fp)
+                lspec.forget_history()
+                return calls, listing, tree, (raw_key, tree_key)
+
+        main_calls, main_listing, main_tree, main_keys = local_query(d)
+        wt_calls, wt_listing, wt_tree, wt_keys = local_query(wt)
+        self.assertNotEqual(main_listing, wt_listing)
+        self.assertNotEqual(main_tree, wt_tree)
+        shared = self.shared_cache_path(d)
+        wt_local = self.local_cache_path(wt)
+        self.assertTrue(shared.exists())
+        self.assertTrue(wt_local.exists())
+        shared_data = json.loads(shared.read_text(encoding="utf-8"))
+        wt_data = json.loads(wt_local.read_text(encoding="utf-8"))
+        for section in ("index_raw", "write_trees"):
+            self.assertTrue(shared_data.get(section), section)
+            self.assertTrue(wt_data.get(section), section)
+        self.assertIn(main_keys[0], shared_data.get("index_raw", {}))
+        self.assertIn(main_keys[1], shared_data.get("write_trees", {}))
+        # Local stores remain isolated even when main's entries sit in the shared file.
+        self.assertIn(wt_keys[0], wt_data.get("index_raw", {}))
+        self.assertIn(wt_keys[1], wt_data.get("write_trees", {}))
+        self.assertNotIn(wt_keys[0], shared_data.get("index_raw", {}))
+        self.assertNotIn(wt_keys[1], shared_data.get("write_trees", {}))
+
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+            lspec._repo_facts(wt)
+            with self.spy_calls() as calls:
+                warm_listing = lspec.index_listing(wt)
+                warm_tree = lspec.write_tree_cached(
+                    wt, lambda: self.fail("write-tree ran for warm local cache")
+                )
+        self.assertEqual(calls, [])
+        self.assertEqual((warm_listing, warm_tree), (wt_listing, wt_tree))
+        wt_local.unlink(missing_ok=True)
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+            lspec._repo_facts(wt)
+            with self.spy_calls() as calls:
+                miss_listing = lspec.index_listing(wt)
+                miss_tree = lspec.write_tree_cached(
+                    wt, lambda: lspec.git("write-tree", cwd=wt)
+                )
+        self.assertEqual(miss_listing, wt_listing)
+        self.assertEqual(miss_tree, wt_tree)
+        self.assertEqual(self.count(calls, "ls-files"), 1, calls)
+        self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+
+        # Config snapshots and ref reads stay in the worktree-local store.
+        def aux_query(dd):
+            with contextlib.chdir(dd):
+                lspec.forget_history()
+                lspec._repo_facts(dd)
+                with self.spy_calls() as calls:
+                    snap = lspec._config_snapshot()
+                    refs = lspec._par_ref_reads()
+                lspec.forget_history()
+                return calls, snap, refs
+
+        main_aux_calls, _, _ = aux_query(d)
+        self.assertGreaterEqual(self.count(main_aux_calls, "config"), 1, main_aux_calls)
+        self.assertGreaterEqual(
+            len([c for c in main_aux_calls if c[:1] == ["for-each-ref"]]), 1
+        )
+        wt_aux_calls, wt_snap, wt_refs = aux_query(wt)
+        self.assertGreaterEqual(self.count(wt_aux_calls, "config"), 1, wt_aux_calls)
+        self.assertGreaterEqual(
+            len([c for c in wt_aux_calls if c[:1] == ["for-each-ref"]]), 1
+        )
+        shared_data = json.loads(shared.read_text(encoding="utf-8"))
+        wt_data = json.loads(wt_local.read_text(encoding="utf-8"))
+        self.assertTrue(wt_data.get("config_snapshot"), wt_data)
+        self.assertTrue(wt_data.get("par_refs"), wt_data)
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+            lspec._repo_facts(wt)
+            config_key = lspec._config_snapshot_key(os.getcwd(), lspec._repo_env_tag())
+            refs_key = lspec._par_refs_persist_key(lspec._par_common_dir_fast())
+        self.assertIsNotNone(refs_key)
+        self.assertNotIn(config_key, shared_data.get("config_snapshot", {}))
+        self.assertNotIn(refs_key, shared_data.get("par_refs", {}))
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+            lspec._repo_facts(wt)
+            with self.spy_calls() as calls:
+                warm_snap = lspec._config_snapshot()
+                warm_refs = lspec._par_ref_reads()
+        self.assertEqual(calls, [])
+        self.assertEqual(warm_snap["values"], wt_snap["values"])
+        self.assertEqual(warm_refs, wt_refs)
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+
+        # Shared immutable entries do not leak across repositories/object stores.
+        d2 = tempfile.mkdtemp()
+        os.rmdir(d2)
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        sh("git", "clone", "-q", d, d2, cwd=os.path.dirname(d))
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            expected_listing = lspec.tree_listing(d, head)
+            ident_d = lspec._persistent_object_environment(d)
+        shared2 = self.shared_cache_path(d2)
+        shared2.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shared, shared2)
+        with contextlib.chdir(d2):
+            lspec.forget_history()
+            lspec._repo_facts(d2)
+            ident_d2 = lspec._persistent_object_environment(d2)
+            calls, got = self.git_calls(lambda: lspec.tree_listing(d2, head))
+        self.assertNotEqual(ident_d, ident_d2)
+        self.assertEqual(got, expected_listing)
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+
+    def test_shared_identity_is_equal_and_invalidates_on_object_store_changes(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt = self.linked_worktree(d)
+        common = self.shared_cache_path(d).parent.parent
+        wt_git = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt).strip())
+
+        def identity(dd):
+            with contextlib.chdir(dd):
+                lspec.forget_history()
+                lspec._repo_facts(dd)
+                return lspec._persistent_object_environment(dd)
+
+        def probe(dd):
+            with contextlib.chdir(dd):
+                lspec.forget_history()
+                lspec._repo_facts(dd)
+                calls, got = self.git_calls(lambda: lspec.par_active([head]))
+            return calls, got
+
+        ident_d = identity(d)
+        ident_wt = identity(wt)
+        self.assertIsNotNone(ident_d)
+        self.assertEqual(ident_d, ident_wt)
+        self.reset_caches(d, wt)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+        cold_calls, cold = probe(d)
+        self.assertGreaterEqual(self.count(cold_calls, "log"), 1, cold_calls)
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+        warm_calls, warm = probe(wt)
+        self.assertEqual(warm_calls, [])
+        self.assertIs(warm, cold)
+
+        def invalidates(mutator, label):
+            with self.subTest(label):
+                self.assertEqual(self.reset_caches(d, wt), None)
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                probe(d)  # snapshot in main; flush below
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                self.assertEqual(probe(wt)[0], [])
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+                mutator()
+                new_ident = identity(wt)
+                self.assertNotEqual(new_ident, ident_wt)
+                calls, got = probe(wt)
+                self.assertGreaterEqual(self.count(calls, "log"), 1, calls)
+                self.assertIs(got, False)
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+
+        def with_replace():
+            path = common / "refs" / "replace" / head
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                invalidates(
+                    lambda: path.write_text(base + "\n", encoding="utf-8"),
+                    "replace-ref",
+                )
+            finally:
+                path.unlink(missing_ok=True)
+
+        with_replace()
+
+        def with_common_graft():
+            path = common / "info" / "grafts"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                invalidates(
+                    lambda: path.write_text(head + "\n", encoding="utf-8"),
+                    "common-graft",
+                )
+            finally:
+                path.unlink(missing_ok=True)
+
+        with_common_graft()
+
+        # A worktree-local graft file changes only that worktree's identity.
+        with self.subTest("worktree-local-graft"):
+            self.reset_caches(d, wt)
+            cold_calls, _ = probe(d)
+            self.assertGreaterEqual(self.count(cold_calls, "log"), 1, cold_calls)
+            with contextlib.chdir(d):
+                lspec.forget_history()
+            self.assertEqual(probe(wt)[0], [])
+            with contextlib.chdir(wt):
+                lspec.forget_history()
+            path = wt_git / "info" / "grafts"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(head + "\n", encoding="utf-8")
+            try:
+                self.assertNotEqual(identity(wt), ident_d)
+                self.assertEqual(identity(d), ident_d)
+                calls, got = probe(wt)
+                self.assertGreaterEqual(self.count(calls, "log"), 1, calls)
+                self.assertIs(got, False)
+            finally:
+                path.unlink(missing_ok=True)
+            with contextlib.chdir(wt):
+                lspec.forget_history()
+
+        def with_shallow():
+            path = common / "shallow"
+            try:
+                invalidates(
+                    lambda: path.write_text(head + "\n", encoding="utf-8"),
+                    "shallow",
+                )
+            finally:
+                path.unlink(missing_ok=True)
+
+        with_shallow()
+
+        def with_alternates():
+            alternate = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+            path = common / "objects" / "info" / "alternates"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                invalidates(
+                    lambda: path.write_text(str(alternate) + "\n", encoding="utf-8"),
+                    "alternates",
+                )
+            finally:
+                path.unlink(missing_ok=True)
+
+        with_alternates()
+
+        with self.subTest("alternate-env"):
+            alternate = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+            with mock.patch.dict(
+                os.environ, {"GIT_ALTERNATE_OBJECT_DIRECTORIES": alternate}
+            ):
+                self.assertNotEqual(identity(wt), ident_wt)
+                calls, got = probe(wt)
+                self.assertGreaterEqual(self.count(calls, "log"), 1, calls)
+                self.assertIs(got, False)
+
+        with self.subTest("object-directory-env"):
+            other = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+            with mock.patch.dict(os.environ, {"GIT_OBJECT_DIRECTORY": other}):
+                self.assertNotEqual(identity(wt), ident_wt)
+
+        with self.subTest("no-replace-env"):
+            self.reset_caches(d, wt)
+            with contextlib.chdir(d):
+                lspec.forget_history()
+            probe(d)
+            with contextlib.chdir(d):
+                lspec.forget_history()
+            self.assertEqual(probe(wt)[0], [])
+            with contextlib.chdir(wt):
+                lspec.forget_history()
+            with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+                self.assertNotEqual(identity(wt), ident_wt)
+                calls, got = probe(wt)
+                self.assertGreaterEqual(self.count(calls, "log"), 1, calls)
+                self.assertIs(got, False)
+
+        with self.subTest("unusual-environment-skips-persistence"):
+            self.reset_caches(d, wt)
+            with mock.patch.dict(
+                os.environ, {"GIT_REPLACE_REF_BASE": "refs/replacement/"}
+            ):
+                self.assertIsNone(identity(wt))
+                calls, got = probe(wt)
+                self.assertIs(got, False)
+                self.assertGreaterEqual(self.count(calls, "log"), 1, calls)
+                self.assertFalse(
+                    self.shared_cache_path(d).exists()
+                    and json.loads(self.shared_cache_path(d).read_text()).get(
+                        "par_active"
+                    )
+                )
+
+    def test_sha256_shared_identity_and_persistence(self):
+        d = self.sha256_repo()
+        wt = self.linked_worktree(d)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            ident_d = lspec._persistent_object_environment(d)
+            listing = lspec.tree_listing(d, head)
+            peels = lspec._batch_resolve_objects(
+                [head + "^{commit}", head + "^{tree}"], cwd=d
+            )
+            self.assertEqual(peels, {head + "^{commit}": head, head + "^{tree}": tree})
+            lspec.forget_history()
+        with contextlib.chdir(wt):
+            lspec.forget_history()
+            lspec._repo_facts(wt)
+            ident_wt = lspec._persistent_object_environment(wt)
+            self.assertEqual(ident_d, ident_wt)
+            with self.spy_calls() as calls:
+                self.assertEqual(lspec.tree_listing(wt, head), listing)
+                self.assertEqual(
+                    lspec._batch_resolve_objects(
+                        [head + "^{commit}", head + "^{tree}"], cwd=wt
+                    ),
+                    peels,
+                )
+        self.assertEqual(calls, [])
+        self.assertTrue(self.shared_cache_path(d).exists())
+
+    def test_main_worktree_shared_and_local_collision_preserves_both(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            self.assertEqual(lspec.merge_cache_path(), lspec.shared_merge_cache_path())
+            path = Path(lspec.merge_cache_path())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sentinel_scan = {"sentinel-scan": {"preserved": True}}
+            sentinel_disp = {
+                "sentinel-disposition": {"schema": lspec._PAR_DISPOSITION_SCHEMA}
+            }
+            sentinel_key = lspec._persistent_merge_key(
+                lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
+            )
+            sentinel_listing = {"a.txt": ["blob", "0" * 40]}
+            seed = {
+                "tool": lspec.parser_tag(),
+                "scans": sentinel_scan,
+                "dispositions": sentinel_disp,
+                "tree_listings": {
+                    sentinel_key: {
+                        "data": sentinel_listing,
+                        "digest": lspec._pdigest([sentinel_key, sentinel_listing]),
+                    }
+                },
+            }
+            lspec.write_json(str(path), seed)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            edit(d, "motor.html", "100 kW", "105 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            self.assertEqual(len(lspec._MERGE_SCANS), 0)
+            listing = lspec.index_listing(d)
+            tree = lspec.write_tree_cached(d, lambda: lspec.git("write-tree", cwd=d))
+            lspec._config_snapshot()
+            lspec._par_ref_reads()
+            lspec._prefetch_tree_listings(
+                [base + "^{tree}", mid + "^{tree}", head + "^{tree}"], cwd=d
+            )
+            lspec._batch_resolve_objects(
+                [base + "^{tree}", mid + "^{tree}", head + "^{tree}"], cwd=d
+            )
+            lspec._pgit("merge-base", "--is-ancestor", base, head, check=False)
+            lspec.par_active([head])
+            self.assertEqual(len(lspec._MERGE_SCANS), 1)
+            store = lspec.merge_store()
+            for section in (
+                "scans",
+                "dispositions",
+                "index_raw",
+                "write_trees",
+                "config_snapshot",
+                "par_refs",
+                "tree_listings",
+                "tree_pairs",
+                "object_peels",
+                "ancestry",
+                "par_active",
+            ):
+                self.assertIn(section, store, section)
+            lspec.flush_merges()
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored.get("tool"), lspec.parser_tag())
+            self.assertEqual(stored.get("scans"), sentinel_scan)
+            self.assertEqual(stored.get("dispositions"), sentinel_disp)
+            self.assertEqual(
+                stored["tree_listings"][sentinel_key],
+                seed["tree_listings"][sentinel_key],
+            )
+            for section in self.LOCAL_SECTIONS:
+                self.assertTrue(stored.get(section), section)
+            for section in self.SHARED_SECTIONS:
+                self.assertTrue(stored.get(section), section)
+            # A shared write after local data, then a local write after shared
+            # data, each flushed, preserves every section in the same object.
+            lspec._store_par_active(
+                lspec._persistent_object_environment(d), base, False
+            )
+            lspec.flush_merges()
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            for section in self.LOCAL_SECTIONS + ("scans", "dispositions"):
+                self.assertTrue(stored.get(section), section)
+            edit(d, "motor.html", "105 kW", "101 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            new_tree = lspec.write_tree_cached(
+                d, lambda: lspec.git("write-tree", cwd=d)
+            )
+            self.assertNotEqual(new_tree, tree)
+            lspec.flush_merges()
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            for section in self.SHARED_SECTIONS:
+                self.assertTrue(stored.get(section), section)
+            for section in self.LOCAL_SECTIONS:
+                self.assertTrue(stored.get(section), section)
+            self.assertEqual(stored.get("scans"), sentinel_scan)
+            self.assertEqual(stored.get("dispositions"), sentinel_disp)
+            self.assertEqual(
+                stored["tree_listings"][sentinel_key],
+                seed["tree_listings"][sentinel_key],
+            )
+            lspec.forget_history()
+            self.assertEqual(
+                [
+                    p.name
+                    for p in path.parent.iterdir()
+                    if p.name.startswith(".merge.json")
+                ],
+                [],
+            )
+
+    def test_shared_corruption_and_write_failure_fall_back(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt = self.linked_worktree(d)
+        self.reset_caches(d, wt)
+        _, expected = self.base_queries(d, base, mid, head, cold=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+        shared = self.shared_cache_path(d)
+        self.assertTrue(shared.exists())
+        valid = shared.read_text(encoding="utf-8")
+        valid_data = json.loads(valid)
+
+        def mutate_bad_digest(data):
+            for section in self.SHARED_SECTIONS:
+                for entry in data.get(section, {}).values():
+                    entry["digest"] = "0" * 64
+
+        def mutate_malformed(data):
+            for section in self.SHARED_SECTIONS:
+                for key, entry in data.get(section, {}).items():
+                    if section == "tree_listings":
+                        payload = {"bad.txt": ["not-a-kind", "0" * 40]}
+                    elif section == "tree_pairs":
+                        payload = {
+                            "full": {"bad.txt": ["blob", "0" * 40]},
+                            "files": {"bad.txt": ["999999", "0" * 40]},
+                        }
+                    elif section == "object_peels":
+                        payload = {"oid": "not-an-object-id"}
+                    elif section == "ancestry":
+                        payload = {
+                            "returncode": 0,
+                            "stdout": "not-an-object\n",
+                            "stderr": "",
+                        }
+                    else:
+                        payload = {"active": 1}
+                    entry["data"] = payload
+                    entry["digest"] = lspec._pdigest([key, payload])
+
+        def write_mutated(mutate):
+            data = json.loads(json.dumps(valid_data))
+            mutate(data)
+            shared.write_text(json.dumps(data), encoding="utf-8")
+
+        cases = (
+            ("corrupt", lambda: shared.write_text("{", encoding="utf-8")),
+            ("bad digest", lambda: write_mutated(mutate_bad_digest)),
+            ("malformed", lambda: write_mutated(mutate_malformed)),
+            (
+                "foreign tool",
+                lambda: write_mutated(lambda data: data.__setitem__("tool", "other")),
+            ),
+        )
+        for label, mutate in cases:
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                mutate()
+                calls, got = self.base_queries(wt, base, mid, head, cold=False)
+                self.assertEqual(got, expected)
+                self.assertGreaterEqual(self.count(calls, "merge-base"), 1, calls)
+                self.assertGreaterEqual(self.count(calls, "ls-tree"), 1, calls)
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+
+        with self.subTest("oversized"):
+            data = json.loads(valid)
+            data.pop("ancestry", None)
+            shared.write_text(json.dumps(data), encoding="utf-8")
+            with contextlib.chdir(d):
+                lspec.forget_history()
+            with mock.patch.object(lspec, "_TREE_LISTING_BYTES", 10), mock.patch.object(
+                lspec, "_TREE_PAIR_BYTES", 10
+            ), mock.patch.object(lspec, "_PEEL_BYTES", 1), mock.patch.object(
+                lspec, "_PAR_ACTIVE_BYTES", 1
+            ):
+                calls, got = self.base_queries(wt, base, mid, head, cold=False)
+            self.assertEqual(got, expected)
+            self.assertGreaterEqual(self.count(calls, "merge-base"), 1, calls)
+            self.assertGreaterEqual(self.count(calls, "ls-tree"), 1, calls)
+            with contextlib.chdir(wt):
+                lspec.forget_history()
+
+        with self.subTest("unreadable directory"):
+            shared.unlink()
+            shared.mkdir()
+            try:
+                calls, got = self.base_queries(wt, base, mid, head, cold=False)
+                self.assertEqual(got, expected)
+                self.assertGreaterEqual(self.count(calls, "merge-base"), 1, calls)
+                self.assertGreaterEqual(self.count(calls, "ls-tree"), 1, calls)
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+            finally:
+                shutil.rmtree(shared)
+                shared.write_text(valid, encoding="utf-8")
+
+        with self.subTest("write failure"):
+            shared.unlink(missing_ok=True)
+            with contextlib.chdir(wt):
+                lspec.forget_history()
+                lspec._repo_facts(wt)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                calls, got = self.base_queries(wt, base, mid, head, cold=True)
+                self.assertEqual(got, expected)
+                self.assertGreaterEqual(len(calls), 1)
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+            self.assertFalse(shared.exists())
+            with mock.patch.object(
+                lspec, "store_merge_part", side_effect=OSError("no")
+            ):
+                calls, got = self.base_queries(wt, base, mid, head, cold=True)
+                self.assertEqual(got, expected)
+                self.assertGreaterEqual(len(calls), 1)
+                with contextlib.chdir(wt):
+                    lspec.forget_history()
+
+    def test_concurrent_writers_sharing_common_file_leave_valid_json_and_misses(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt1 = self.linked_worktree(d, "side1")
+        wt2 = self.linked_worktree(d, "side2")
+        self.reset_caches(d, wt1, wt2)
+        queries = (
+            ("merge-base", "--is-ancestor", base, head),
+            ("merge-base", "--is-ancestor", head, base),
+        )
+        results = []
+        for query in queries:
+            r = subprocess.run(["git", *query], cwd=d, capture_output=True, text=True)
+            data = {
+                "returncode": r.returncode,
+                "stdout": r.stdout,
+                "stderr": r.stderr,
+            }
+            self.assertTrue(lspec._ancestry_result_valid(query, data))
+            results.append(data)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+        self.assertIsNotNone(object_env)
+        keys = [
+            lspec._ancestry_cache_key(object_env, tuple(query)) for query in queries
+        ]
+        shared = self.shared_cache_path(d)
+        sentinel_scan = {"sentinel-scan": {"preserved": True}}
+        sentinel_key = "\0".join((lspec._ANCESTRY_SCHEMA, "sentinel"))
+        sentinel_data = {"returncode": 0, "stdout": "", "stderr": ""}
+        seed = {
+            "tool": lspec.parser_tag(),
+            "scans": sentinel_scan,
+            "ancestry": {
+                sentinel_key: {
+                    "data": sentinel_data,
+                    "digest": lspec._pdigest([sentinel_key, sentinel_data]),
+                }
+            },
+        }
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        lspec.write_json(str(shared), seed)
+        barrier = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, barrier, ignore_errors=True)
+        ready = [Path(barrier, f"ready-{i}") for i in range(2)]
+        go = Path(barrier, "go")
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        timeout = 30.0
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        procs = []
+        try:
+            for i, (cwd, key, data) in enumerate(zip((wt1, wt2), keys, results)):
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            self.CHILD,
+                            root,
+                            json.dumps(
+                                {
+                                    "ready": str(ready[i]),
+                                    "go": str(go),
+                                    "section": "ancestry",
+                                    "key": key,
+                                    "data": data,
+                                    "limit": lspec._ANCESTRY_LIMIT,
+                                    "timeout": timeout,
+                                }
+                            ),
+                        ],
+                        cwd=cwd,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + timeout
+            while not all(r.exists() for r in ready):
+                for proc in procs:
+                    if proc.poll() is not None:
+                        out, _ = proc.communicate(timeout=1)
+                        self.fail(f"child exited before the barrier: {out}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for children to load merge.json")
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for proc in procs:
+                out, _ = proc.communicate(timeout=timeout)
+                self.assertEqual(proc.returncode, 0, out)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        stored = json.loads(shared.read_text(encoding="utf-8"))
+        self.assertEqual(stored.get("tool"), lspec.parser_tag())
+        self.assertEqual(stored.get("scans"), sentinel_scan)
+        ancestry = stored.get("ancestry")
+        self.assertIsInstance(ancestry, dict)
+        self.assertEqual(ancestry.get(sentinel_key), seed["ancestry"][sentinel_key])
+        self.assertTrue(set(ancestry) <= {sentinel_key, *keys})
+        self.assertTrue(any(key in ancestry for key in keys))
+        for key, entry in ancestry.items():
+            self.assertEqual(set(entry), {"data", "digest"}, key)
+            self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]))
+        self.assertEqual(
+            [
+                p.name
+                for p in shared.parent.iterdir()
+                if p.name.startswith(".merge.json")
+            ],
+            [],
+        )
+        for query, key, expected in zip(queries, keys, results):
+            with contextlib.chdir(wt1):
+                lspec.forget_history()
+                lspec._repo_facts(wt1)
+                calls, got = self.git_calls(
+                    lambda q=query: lspec._pgit(*q, check=False)
+                )
+            self.assertEqual(got.returncode, expected["returncode"])
+            self.assertEqual(got.stdout, expected["stdout"])
+            self.assertEqual(got.stderr, expected["stderr"])
+            expected_calls = 0 if key in ancestry else 1
+            self.assertEqual(
+                self.count(calls, "merge-base", "--is-ancestor"),
+                expected_calls,
+                (key, calls),
+            )
+
+    def test_fresh_process_linked_worktree_reuse_and_zero_git_identity(self):
+        d, oids = self.make_repo(3)
+        base, mid, head = oids
+        wt1 = self.linked_worktree(d, "side1")
+        wt2 = self.linked_worktree(d, "side2")
+        ident1 = self.run_child(self.IDENTITY_CHILD, wt1)
+        ident2 = self.run_child(self.IDENTITY_CHILD, wt2)
+        self.assertTrue(ident1["env"])
+        self.assertEqual(ident1["env"], ident1["again"])
+        self.assertEqual(ident1["env"], ident2["env"])
+        self.assertEqual(ident1["calls"], [])
+        self.assertEqual(ident2["calls"], [])
+        self.reset_caches(d, wt1, wt2)
+        for first, second in ((wt1, wt2), (wt2, wt1)):
+            self.reset_caches(d, wt1, wt2)
+            cold = self.run_child(self.QUERY_CHILD, first, base, mid, head, "cold")
+            self.assertGreaterEqual(len(cold["calls"]), 1)
+            warm = self.run_child(self.QUERY_CHILD, second, base, mid, head, "warm")
+            self.assertEqual(warm["calls"], [])
+            self.assertEqual(warm["result"], cold["result"])
+            self.assertEqual(warm["env"], cold["env"])
+            self.assertEqual(cold["env"], ident1["env"])
+            self.assertTrue(self.shared_cache_path(d).exists())
+
+
 class StagedDiffFusion(unittest.TestCase):
     """staged_names and staged_hunks share one fused raw+U0 diff process per
     candidate while preserving exact baseline diff and fallback behavior."""
@@ -24723,9 +25755,13 @@ class PersistentCacheHelpers(unittest.TestCase):
     def legacy_keys(self, d, base, head, tree, object_env, env):
         common = lspec._par_common_dir_fast()
         fingerprint = lspec._par_ref_fingerprint_safe(common)
+        # Ref reads stay worktree-local under the local object-environment scope.
+        local_object_env = lspec._persistent_object_environment(
+            os.getcwd(), shared=False
+        )
         identity = dict(
             schema=lspec._PAR_REFS_SCHEMA,
-            object_env=object_env,
+            object_env=local_object_env,
             common=(common, os.path.realpath(common)),
             env=env,
             refs=fingerprint,

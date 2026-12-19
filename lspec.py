@@ -1613,6 +1613,189 @@ def _geometry_pair(out):
     return (root, gitdir) if root and gitdir else None
 
 
+_HOOK_FACTS_ENV = (
+    ("root", "LSPEC_HOOK_ROOT"),
+    ("gitdir", "LSPEC_HOOK_GITDIR"),
+    ("shallow", "LSPEC_HOOK_SHALLOW"),
+    ("common", "LSPEC_HOOK_COMMON"),
+    ("object_format", "LSPEC_HOOK_OBJECT_FORMAT"),
+    ("hooks", "LSPEC_HOOK_HOOKS"),
+    ("head", "LSPEC_HOOK_HEAD"),
+    ("head_tree", "LSPEC_HOOK_HEAD_TREE"),
+    ("short", "LSPEC_HOOK_SHORT"),
+)
+
+
+def _consume_hook_facts():
+    """Pop the one-shot repository facts exported by a hook launcher, or None
+    when no hook marker is set. Always consumed once seen so a fallback or a
+    later discovery can never reuse stale facts."""
+    env = os.environ
+    if env.get("LSPEC_HOOK_FACTS") != "1":
+        return None
+    values = {key: env.pop(name, None) for key, name in _HOOK_FACTS_ENV}
+    values["index"] = env.pop("LSPEC_HOOK_INDEX", None)
+    env.pop("LSPEC_HOOK_FACTS", None)
+    return values
+
+
+def _hook_facts_path(value):
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and os.path.isabs(value)
+        and "\n" not in value
+        and "\r" not in value
+        and "\x00" not in value
+    )
+
+
+def _hook_head_oid(gitdir):
+    """Current HEAD's object id read from its files without spawning Git, or
+    None when the ref storage is not one this fast read understands. Used to
+    reject hook facts whose HEAD has since moved."""
+    common = _common_dir_for_git_dir(gitdir)
+    seen = set()
+    ref = None
+    for _ in range(8):
+        path = (
+            os.path.join(gitdir, "HEAD")
+            if ref is None
+            else os.path.join(
+                (
+                    gitdir
+                    if ref.startswith(
+                        ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
+                    )
+                    else common
+                ),
+                ref,
+            )
+        )
+        if path in seen:
+            return None
+        seen.add(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read().strip()
+        except (OSError, UnicodeError):
+            if ref is None:
+                return None
+            break
+        if _FACTS_HEAD_RE.fullmatch(text):
+            return text
+        if text.startswith("ref: "):
+            ref = text[5:].strip()
+            if not ref:
+                return None
+            continue
+        if ref is None:
+            return None
+        break
+    if ref is None:
+        return None
+    try:
+        with open(
+            os.path.join(common, "packed-refs"), encoding="utf-8", errors="replace"
+        ) as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line or line.startswith(("#", "^")):
+                    continue
+                oid, sep, name = line.partition(" ")
+                if sep and name.strip() == ref and _FACTS_HEAD_RE.fullmatch(oid):
+                    return oid
+    except (OSError, UnicodeError):
+        return None
+    return None
+
+
+def _hook_repo_facts(target):
+    """Validated repository facts from a hook launcher's combined query, or
+    None. Only the current checkout (the launcher cd's to its root) with
+    consistent GIT_DIR/GIT_INDEX_FILE is accepted; every field is checked and
+    the bundle is consumed even when rejected, so callers fall back once."""
+    values = _consume_hook_facts()
+    if values is None:
+        return None
+    root = values["root"]
+    gitdir = values["gitdir"]
+    common = values["common"]
+    hooks = values["hooks"]
+    shallow = values["shallow"]
+    objfmt = values["object_format"]
+    head = values["head"]
+    head_tree = values["head_tree"]
+    short = values["short"]
+    if not all(_hook_facts_path(p) for p in (root, gitdir, common, hooks)):
+        return None
+    if not (
+        isinstance(shallow, str)
+        and shallow in ("true", "false")
+        and isinstance(objfmt, str)
+        and objfmt
+        and "\n" not in objfmt
+        and "\r" not in objfmt
+        and "\x00" not in objfmt
+    ):
+        return None
+    if not (
+        isinstance(head, str)
+        and isinstance(head_tree, str)
+        and isinstance(short, str)
+        and _FACTS_HEAD_RE.fullmatch(head)
+        and _FACTS_HEAD_RE.fullmatch(head_tree)
+        and _FACTS_SHORT_RE.fullmatch(short)
+        and head.startswith(short)
+    ):
+        return None
+    if not (os.path.isdir(root) and os.path.isdir(gitdir) and os.path.isdir(common)):
+        return None
+
+    def same(a, b):
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(
+            os.path.realpath(b)
+        )
+
+    cwd = os.getcwd()
+    if not same(root, cwd):
+        return None
+    if not (same(target, cwd) or same(target, root)):
+        return None
+    current_head = _hook_head_oid(gitdir)
+    if current_head is not None and current_head != head:
+        return None
+    env_dir = os.environ.get("GIT_DIR")
+    if env_dir is not None and not (
+        _hook_facts_path(env_dir) and same(env_dir, gitdir)
+    ):
+        return None
+    hook_index = values.get("index")
+    if hook_index is not None and not _hook_facts_path(hook_index):
+        return None
+    env_index = os.environ.get("GIT_INDEX_FILE")
+    if env_index is not None:
+        if not _hook_facts_path(env_index):
+            return None
+        expected = (
+            hook_index if hook_index is not None else os.path.join(gitdir, "index")
+        )
+        if not same(env_index, expected):
+            return None
+    return {
+        "root": root,
+        "gitdir": gitdir,
+        "common": common,
+        "shallow_path": os.path.join(common, "shallow"),
+        "shallow": shallow,
+        "object_format": objfmt,
+        "hooks": hooks,
+        "head": head,
+        "head_tree": head_tree,
+        "short": short,
+    }
+
+
 def _remember_repo_facts(target, env, facts):
     """Share one bundle across the target and worktree-root keys and seed the
     existing memos it replaces. The shallow probe is keyed by the shallow
@@ -1646,16 +1829,19 @@ def _repo_facts(target):
     target = os.path.abspath(target) if target else os.getcwd()
     env = _repo_env_tag()
     key = (target, env)
+    hook_facts = _hook_repo_facts(target)
     facts = _REPO_FACTS.get(key)
     if facts is not None:
         return facts
-    try:
-        out = _git_geometry(target)
-    except RuntimeError:
-        return None
-    facts = _geometry_facts(out)
+    facts = hook_facts
     if facts is None:
-        return None
+        try:
+            out = _git_geometry(target)
+        except RuntimeError:
+            return None
+        facts = _geometry_facts(out)
+        if facts is None:
+            return None
     if not os.path.isabs(facts["common"]):
         facts["common"] = os.path.abspath(os.path.join(target, facts["common"]))
         facts["shallow_path"] = os.path.join(facts["common"], "shallow")

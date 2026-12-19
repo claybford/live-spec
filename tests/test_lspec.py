@@ -8626,9 +8626,12 @@ class HookIntegration(unittest.TestCase):
             # Exactly the documented relative symlink; never repair source modes.
             os.symlink("../../hooks/" + n, dst)
 
-    def hrepo(self, committed=True):
+    def hrepo(self, committed=True, name=None):
         """A temp repo with lspec.py committed and the gate hooks installed."""
-        d = self.track(tempfile.mkdtemp())
+        base = self.track(tempfile.mkdtemp())
+        d = base if name is None else os.path.join(base, name)
+        if name is not None:
+            os.makedirs(d)
         shutil.copy(
             os.path.join(self.HOOKS, "..", "lspec.py"), os.path.join(d, "lspec.py")
         )
@@ -9405,6 +9408,81 @@ class HookIntegration(unittest.TestCase):
             "Reconciled: decision main.html#req by dl-req",
             sh("git", "log", "-1", "--format=%B", cwd=d),
         )
+
+    def python_env_wrapper(self):
+        """A LSPEC_PYTHON wrapper that logs each hook invocation's facts."""
+        base = self.track(tempfile.mkdtemp())
+        wrapper = Path(base, "python-wrapper.sh")
+        log = Path(base, "python-env.log")
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\t%s\\t%s\\n' \"${LSPEC_HOOK_FACTS-unset}\" "
+            '"${LSPEC_HOOK_ROOT-}" "${LSPEC_HOOK_HEAD-}" '
+            '>> "$LSPEC_HOOK_ENV_LOG"\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        return wrapper, log
+
+    def test_path_with_spaces_gated_commit_passes_hook_facts(self):
+        d = self.hrepo(name="repo with spaces")
+        edit(d, "motor.html", "120 kW", "105 kW")
+        wrapper, log = self.python_env_wrapper()
+        with mock.patch.dict(
+            os.environ,
+            {"LSPEC_PYTHON": str(wrapper), "LSPEC_HOOK_ENV_LOG": str(log)},
+        ):
+            r = self.gcommit(d, "docs: derate", add=["motor.html"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(lines), 3, lines)
+        for line in lines:
+            marker, root, head = line.split("\t")
+            self.assertEqual(marker, "1", line)
+            self.assertEqual(root, d, line)
+            self.assertRegex(head, r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+    def test_linked_worktree_gated_commit_passes_hook_facts(self):
+        d = self.hrepo()
+        w = os.path.join(self.track(tempfile.mkdtemp()), "worktree with spaces")
+        sh("git", "worktree", "add", "-q", "-b", "side", w, cwd=d)
+        edit(w, "motor.html", "120 kW", "105 kW")
+        wrapper, log = self.python_env_wrapper()
+        with mock.patch.dict(
+            os.environ,
+            {"LSPEC_PYTHON": str(wrapper), "LSPEC_HOOK_ENV_LOG": str(log)},
+        ):
+            r = self.gcommit(w, "docs: worktree derate", add=["motor.html"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(lines), 3, lines)
+        for line in lines:
+            marker, root, _ = line.split("\t")
+            self.assertEqual(marker, "1", line)
+            self.assertEqual(root, w, line)
+
+    def test_unborn_head_first_commit_falls_back_without_hook_facts(self):
+        d = self.hrepo(committed=False)
+        sh("git", "add", "-A", cwd=d)
+        wrapper, log = self.python_env_wrapper()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LSPEC_PYTHON": str(wrapper),
+                "LSPEC_HOOK_ENV_LOG": str(log),
+                "LSPEC_HOOK_FACTS": "1",
+                "LSPEC_HOOK_ROOT": "/stale/root",
+                "LSPEC_HOOK_HEAD": "a" * 40,
+            },
+        ):
+            r = self.gcommit(d, "seed: fixtures")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(lines), 3, lines)
+        for line in lines:
+            marker, root, head = line.split("\t")
+            self.assertEqual((marker, root, head), ("unset", "", ""), line)
 
     def test_shallow_clone_recovers_by_unshallowing(self):
         d = self.hrepo()
@@ -26596,6 +26674,265 @@ class BundledHooksDiscovery(unittest.TestCase):
             self.assertEqual(lspec._REPO_FACTS, {})
         self.assertEqual(hooks, expected)
         self.assertEqual(self.hooks_query(calls), 1)
+
+
+class HookFactsDiscovery(unittest.TestCase):
+    """Hook launchers pass one-shot geometry facts from their combined
+    rev-parse; a strict parser validates them for the current checkout and
+    otherwise falls back to the normal geometry query once."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def geometry_calls(self, calls):
+        return [
+            c
+            for c in calls
+            if c[:1] == ["rev-parse"]
+            and ("--show-toplevel" in c or "--absolute-git-dir" in c)
+        ]
+
+    def facts_env(self, d):
+        facts = lspec._geometry_facts(lspec._git_geometry(d))
+        index = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "index", cwd=d
+        ).strip()
+        env = {
+            "LSPEC_HOOK_FACTS": "1",
+            "LSPEC_HOOK_ROOT": facts["root"],
+            "LSPEC_HOOK_GITDIR": facts["gitdir"],
+            "LSPEC_HOOK_SHALLOW": facts["shallow"],
+            "LSPEC_HOOK_COMMON": facts["common"],
+            "LSPEC_HOOK_OBJECT_FORMAT": facts["object_format"],
+            "LSPEC_HOOK_HOOKS": facts["hooks"],
+            "LSPEC_HOOK_HEAD": facts["head"],
+            "LSPEC_HOOK_HEAD_TREE": facts["head_tree"],
+            "LSPEC_HOOK_SHORT": facts["short"],
+            "LSPEC_HOOK_INDEX": index,
+            "GIT_DIR": facts["gitdir"],
+            "GIT_INDEX_FILE": index,
+        }
+        return env, facts
+
+    def test_valid_env_facts_serve_discovery_without_git(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        env, facts = self.facts_env(d)
+        with self.in_repo(d), mock.patch.dict(os.environ, env):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(
+                lambda: (
+                    lspec._repo_facts(d),
+                    lspec.repo_root(),
+                    lspec.head_commit(d),
+                    lspec.head_tree(d),
+                    lspec.short_head(d),
+                )
+            )
+            self.assertFalse(
+                any(k.startswith("LSPEC_HOOK_") for k in os.environ),
+                "hook facts are one-shot",
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            {k: got[0][k] for k in facts},
+            facts,
+        )
+        self.assertEqual(
+            got[1:],
+            (facts["root"], facts["head"], facts["head_tree"], facts["short"]),
+        )
+
+    def test_invalid_incomplete_and_mismatched_facts_fall_back_once(self):
+        d = repo()
+        other = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        env, facts = self.facts_env(d)
+        other_root = sh("git", "rev-parse", "--show-toplevel", cwd=other).strip()
+        other_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=other).strip()
+        bad_short = "0" * 7 if not facts["head"].startswith("0" * 7) else "1" * 7
+        cases = {
+            "missing-marker": lambda e: e.pop("LSPEC_HOOK_FACTS"),
+            "missing-field": lambda e: e.pop("LSPEC_HOOK_HEAD_TREE"),
+            "empty-object-format": lambda e: e.__setitem__(
+                "LSPEC_HOOK_OBJECT_FORMAT", ""
+            ),
+            "bad-shallow": lambda e: e.__setitem__("LSPEC_HOOK_SHALLOW", "maybe"),
+            "relative-root": lambda e: e.__setitem__("LSPEC_HOOK_ROOT", "repo"),
+            "relative-hooks": lambda e: e.__setitem__("LSPEC_HOOK_HOOKS", ".git/hooks"),
+            "bad-head": lambda e: e.__setitem__("LSPEC_HOOK_HEAD", "z" * 40),
+            "short-mismatch": lambda e: e.__setitem__("LSPEC_HOOK_SHORT", bad_short),
+            "root-mismatch": lambda e: e.__setitem__("LSPEC_HOOK_ROOT", other_root),
+            "gitdir-mismatch": lambda e: e.__setitem__("GIT_DIR", other_gitdir),
+            "index-mismatch": lambda e: e.__setitem__(
+                "GIT_INDEX_FILE", os.path.join(d, "not-the-index")
+            ),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                current = dict(env)
+                mutate(current)
+                with self.in_repo(d), mock.patch.dict(os.environ, current):
+                    lspec.forget_discovery()
+                    calls, got = self.git_calls(lambda: lspec._repo_facts(d))
+                    self.assertIsNotNone(got)
+                    self.assertEqual(got["root"], facts["root"])
+                    self.assertEqual(got["head"], facts["head"])
+                    self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+                    self.assertEqual(len(calls), 1, calls)
+                    if name != "missing-marker":
+                        self.assertFalse(
+                            any(k.startswith("LSPEC_HOOK_") for k in os.environ)
+                        )
+
+    def test_hook_facts_are_one_shot_fresh_for_other_targets_and_head_moves(self):
+        d = repo()
+        other = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        env, facts = self.facts_env(d)
+        with self.in_repo(d), mock.patch.dict(os.environ, env):
+            lspec.forget_discovery()
+            calls, first = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertEqual((calls, first["head"]), ([], facts["head"]))
+            lspec.forget_discovery()
+            calls, again = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+            self.assertEqual(again["head"], facts["head"])
+
+        env, facts = self.facts_env(d)
+        with self.in_repo(d), mock.patch.dict(os.environ, env):
+            lspec.forget_discovery()
+            calls, _ = self.git_calls(lambda: lspec._repo_facts(other))
+            other_root = sh("git", "rev-parse", "--show-toplevel", cwd=other).strip()
+            self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+            self.assertEqual(got["root"], facts["root"])
+            self.assertNotEqual(got["root"], other_root)
+
+        env, old = self.facts_env(d)
+        with self.in_repo(d), mock.patch.dict(os.environ, env):
+            lspec.forget_discovery()
+            self.assertEqual(self.git_calls(lambda: lspec._repo_facts(d))[0], [])
+            edit(d, "motor.html", "120 kW", "105 kW")
+            commit(d, "docs: derate")
+            new_head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            new_tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+            new_short = sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+            self.assertNotEqual(new_head, old["head"])
+            calls, got = self.git_calls(
+                lambda: (lspec.head_commit(d), lspec.head_tree(d), lspec.short_head(d))
+            )
+            self.assertEqual(got, (new_head, new_tree, new_short))
+            self.assertEqual(self.geometry_calls(calls), [])
+            lspec.forget_discovery()
+            calls, fresh = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+            self.assertEqual(fresh["head"], new_head)
+            # Even stale launcher facts re-presented after the move are rejected.
+            stale = dict(env)
+            with mock.patch.dict(os.environ, stale):
+                lspec.forget_discovery()
+                calls, recovered = self.git_calls(lambda: lspec._repo_facts(d))
+                self.assertEqual(len(self.geometry_calls(calls)), 1, calls)
+                self.assertEqual(recovered["head"], new_head)
+
+    def test_hook_fact_env_is_not_part_of_discovery_identity(self):
+        base = lspec._repo_env_tag()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LSPEC_HOOK_FACTS": "1",
+                "LSPEC_HOOK_ROOT": "/stale/root",
+                "LSPEC_HOOK_HEAD": "a" * 40,
+            },
+        ):
+            self.assertEqual(lspec._repo_env_tag(), base)
+
+
+class HookLauncherFallback(unittest.TestCase):
+    """A failed combined hook query falls back with no hook facts, and a
+    failing fallback is not swallowed."""
+
+    HOOKS = Path(lspec.__file__).with_name("hooks")
+
+    def test_failing_fallback_is_not_swallowed(self):
+        if shutil.which("sh") is None:
+            self.skipTest("no POSIX shell")
+        bare = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        sh("git", "init", "-q", "--bare", cwd=bare)
+        result = subprocess.run(
+            ["sh", str(self.HOOKS / "pre-commit")],
+            cwd=bare,
+            env=dict(os.environ, LSPEC_PYTHON=sys.executable),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_unborn_fallback_clears_stale_facts_and_keeps_arguments(self):
+        if shutil.which("sh") is None:
+            self.skipTest("no POSIX shell")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", cwd=d)
+        os.makedirs(os.path.join(d, "hooks"))
+        shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        shutil.copy2(self.HOOKS / "pre-commit", os.path.join(d, "hooks", "pre-commit"))
+        Path(d, "lspec.py").write_text(
+            "import json, os, sys\n"
+            "with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
+            "    json.dump({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in os.environ if k.startswith('LSPEC_HOOK_')}}, f)\n"
+        )
+        sh("git", "add", "lspec.py", cwd=d)
+        out = os.path.join(d, "args.json")
+        env = dict(
+            os.environ,
+            LSPEC_PYTHON=sys.executable,
+            LSPEC_ARGS_FILE=out,
+            LSPEC_HOOK_FACTS="1",
+            LSPEC_HOOK_ROOT="/stale",
+            LSPEC_HOOK_GITDIR="/stale/.git",
+        )
+        result = subprocess.run(
+            ["sh", os.path.join(d, "hooks", "pre-commit")],
+            cwd=d,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(out, encoding="utf-8") as f:
+            recorded = json.load(f)
+        self.assertEqual(recorded["argv"], ["hook", "pre-commit"])
+        self.assertEqual(recorded["env"], {})
 
 
 class ConfigSnapshotPersistence(unittest.TestCase):

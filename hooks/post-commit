@@ -4,13 +4,62 @@
 # lspec post-commit: list files still uncommitted after this commit; print
 # nothing when there are none. The commit already succeeded. Uses the
 # committed checker, so working-tree edits to lspec.py cannot change it.
-rev=$(git rev-parse --show-toplevel --absolute-git-dir HEAD:lspec.py) || exit 0
+# One rev-parse supplies the paths, the committed checker's blob and the
+# repository geometry Python would otherwise query again. A partial repository
+# fails the combined query; fall back to the launcher query with no hook facts
+# so Python performs its normal discovery.
 NL='
 '
-root=${rev%%"$NL"*}
-rest=${rev#*"$NL"}
-gitdir=${rest%%"$NL"*}
-blob=${rest#*"$NL"}
+hook_facts=0
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index HEAD:lspec.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+  root=${rev%%"$NL"*}
+  rest=${rev#*"$NL"}
+  gitdir=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  index=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  blob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  shallow=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  common=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  objfmt=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  hooks=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  head=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  head_tree=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  short=${rest%%"$NL"*}
+  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
+    hook_facts=1
+    export LSPEC_HOOK_FACTS=1
+    export LSPEC_HOOK_ROOT="$root"
+    export LSPEC_HOOK_GITDIR="$gitdir"
+    export LSPEC_HOOK_SHALLOW="$shallow"
+    export LSPEC_HOOK_COMMON="$common"
+    export LSPEC_HOOK_OBJECT_FORMAT="$objfmt"
+    export LSPEC_HOOK_HOOKS="$hooks"
+    export LSPEC_HOOK_HEAD="$head"
+    export LSPEC_HOOK_HEAD_TREE="$head_tree"
+    export LSPEC_HOOK_SHORT="$short"
+    export LSPEC_HOOK_INDEX="$index"
+    export GIT_DIR="$gitdir"
+    export GIT_INDEX_FILE="$index"
+    export GIT_OPTIONAL_LOCKS=0
+  fi
+fi
+if [ "$hook_facts" = 0 ]; then
+  unset LSPEC_HOOK_FACTS LSPEC_HOOK_ROOT LSPEC_HOOK_GITDIR LSPEC_HOOK_SHALLOW LSPEC_HOOK_COMMON LSPEC_HOOK_OBJECT_FORMAT LSPEC_HOOK_HOOKS LSPEC_HOOK_HEAD LSPEC_HOOK_HEAD_TREE LSPEC_HOOK_SHORT LSPEC_HOOK_INDEX
+  rev=$(git rev-parse --show-toplevel --absolute-git-dir HEAD:lspec.py) || exit 0
+  root=${rev%%"$NL"*}
+  rest=${rev#*"$NL"}
+  gitdir=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  blob=${rest%%"$NL"*}
+fi
 cache="$gitdir/lspec-$blob.py"
 if [ ! -f "$cache" ]; then
   tmp="$cache.$$.py"

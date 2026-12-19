@@ -6161,6 +6161,534 @@ class ParallelActiveHistoryFusion(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+class HistoryAnswerPersistence(unittest.TestCase):
+    """Immutable history answers persist in merge.json under the full start
+    OID, repo-relative path and object environment, reuse across fresh
+    processes without Git, and fall back safely on any mismatch."""
+
+    G = (
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+    )
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(a, *x, **k):
+            if isinstance(a, (list, tuple)) and a[:1] == ["git"]:
+                calls.append([str(p) for p in a[1:]])
+            return real(a, *x, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for argv in calls if argv[: len(prefix)] == list(prefix))
+
+    def cache_path(self, d):
+        return state_file(d, "merge.json")
+
+    def history_path(self, d):
+        return state_file(d, "history.json")
+
+    def prime_facts(self, d):
+        with contextlib.chdir(d):
+            lspec._repo_facts(d)
+
+    def history_repo(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        first = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "120 kW", "110 kW")
+        commit(d, "audit: first audit")
+        audit = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "110 kW", "100 kW")
+        commit(
+            d,
+            "docs: old correction\n\n"
+            "Reconciled: correction motor.html#power (awaiting confirmation) "
+            "\u2014 old reason",
+        )
+        old_correction = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "motor.html", "100 kW", "90 kW")
+        commit(
+            d,
+            "docs: record correction\n\n"
+            "Reconciled: correction main.html#req (awaiting confirmation) "
+            "\u2014 fixing a typo here",
+        )
+        corrected = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "seed: re-lineage")
+        lineage = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        return d, dict(
+            first=first,
+            audit=audit,
+            old_correction=old_correction,
+            corrected=corrected,
+            lineage=lineage,
+            head=lineage,
+        )
+
+    def expected(self, oids):
+        return (
+            oids["audit"],
+            (oids["first"], "first commit"),
+            oids["lineage"],
+            [
+                ("main.html#req", oids["corrected"], "fixing a typo here"),
+                ("motor.html#power", oids["old_correction"], "old reason"),
+            ],
+        )
+
+    def answers(self, d):
+        return (
+            lspec.last_audit(),
+            lspec.first_commit("main.html"),
+            lspec.lineage_floor(d, os.path.join(d, "main.html")),
+            lspec.correction_log(d),
+        )
+
+    def prime_answers(self, d):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            got = self.answers(d)
+            lspec.forget_history()
+        self.history_path(d).unlink(missing_ok=True)
+        return got
+
+    def uncached_answers(self, d):
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.history_path(d).unlink(missing_ok=True)
+            with mock.patch.object(
+                lspec, "_persistent_object_environment", return_value=None
+            ):
+                got = self.answers(d)
+            lspec.forget_history()
+            self.history_path(d).unlink(missing_ok=True)
+        return got
+
+    def test_persistent_answers_reuse_across_fresh_processes_without_git(self):
+        d, oids = self.history_repo()
+        expected = self.expected(oids)
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            cold_calls, cold = self.git_calls(lambda: self.answers(d))
+        self.assertEqual(cold, expected)
+        log_calls = [c for c in cold_calls if c[:1] == ["log"]]
+        self.assertEqual(len(log_calls), 4, cold_calls)
+        for argv in log_calls:
+            self.assertIn(oids["head"], argv, argv)
+            self.assertNotIn("HEAD", argv, argv)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+        path = self.cache_path(d)
+        self.assertTrue(path.exists())
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(stored.get("history_answers"), stored)
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            warm_calls, warm = self.git_calls(lambda: self.answers(d))
+        self.assertEqual(warm, expected)
+        self.assertEqual(warm_calls, [], warm_calls)
+
+    def test_explicit_none_and_empty_answers_persist_and_reuse(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.history_path(d).unlink(missing_ok=True)
+
+        def ask():
+            return (
+                lspec.last_audit(),
+                lspec.first_commit("untouched.txt"),
+                lspec.lineage_floor(d, os.path.join(d, "motor.html")),
+                lspec.correction_log(d),
+            )
+
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            cold_calls, cold = self.git_calls(ask)
+        self.assertEqual(cold, (None, (None, None), None, []))
+        self.assertEqual(self.count(cold_calls, "log"), 4, cold_calls)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+        data = json.loads(self.cache_path(d).read_text(encoding="utf-8"))
+        by_schema = {
+            key.split("\0", 1)[0]: entry["data"]
+            for key, entry in data.get("history_answers", {}).items()
+        }
+        self.assertEqual(by_schema.get(lspec._HISTORY_LAST_AUDIT_SCHEMA), {"sha": None})
+        self.assertEqual(
+            by_schema.get(lspec._HISTORY_FIRST_COMMIT_SCHEMA), {"sha": None}
+        )
+        self.assertEqual(
+            by_schema.get(lspec._HISTORY_LINEAGE_FLOOR_SCHEMA), {"floor": None}
+        )
+        self.assertEqual(
+            by_schema.get(lspec._HISTORY_CORRECTION_LOG_SCHEMA),
+            {"corrections": []},
+        )
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            warm_calls, warm = self.git_calls(ask)
+        self.assertEqual(warm, (None, (None, None), None, []))
+        self.assertEqual(warm_calls, [], warm_calls)
+
+    def test_unresolved_head_uses_fallback_and_is_not_persisted(self):
+        d, oids = self.history_repo()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            with mock.patch.object(lspec, "commit_sha", return_value=None):
+                calls, got = self.git_calls(lambda: self.answers(d))
+            self.assertEqual(got, self.expected(oids))
+            for argv in calls:
+                if argv[:1] == ["log"]:
+                    self.assertNotIn(oids["head"], argv, argv)
+            self.assertEqual(lspec.merge_store().get("history_answers", {}), {})
+            lspec.flush_merges()
+
+    def test_failed_or_malformed_queries_are_not_persisted(self):
+        d, oids = self.history_repo()
+        real = lspec.subprocess.run
+
+        def fake_log(mode):
+            def run(argv, *a, **k):
+                if isinstance(argv, (list, tuple)) and argv[:2] == ["git", "log"]:
+                    if mode == "failed":
+                        return subprocess.CompletedProcess(argv, 1, "", "log failed")
+                    return subprocess.CompletedProcess(argv, 0, "malformed-line\n", "")
+                return real(argv, *a, **k)
+
+            return run
+
+        for mode in ("failed", "malformed"):
+            for label in (
+                "last_audit",
+                "first_commit",
+                "lineage_floor",
+                "correction_log",
+            ):
+                with self.subTest(mode=mode, label=label):
+                    self.history_path(d).unlink(missing_ok=True)
+                    with contextlib.chdir(d):
+                        lspec.forget_history()
+                        self.prime_facts(d)
+                        with mock.patch.object(
+                            lspec.subprocess,
+                            "run",
+                            side_effect=fake_log(mode),
+                        ):
+                            if label == "last_audit":
+                                self.assertIsNone(lspec.last_audit())
+                            elif label == "first_commit":
+                                if mode == "failed":
+                                    self.assertEqual(
+                                        lspec.first_commit("main.html"),
+                                        (None, None),
+                                    )
+                                else:
+                                    self.assertEqual(
+                                        lspec.first_commit("main.html"),
+                                        ("malformed-line", "first commit"),
+                                    )
+                            elif label == "lineage_floor":
+                                if mode == "failed":
+                                    with self.assertRaises(RuntimeError):
+                                        lspec.lineage_floor(
+                                            d, os.path.join(d, "main.html")
+                                        )
+                                else:
+                                    self.assertIsNone(
+                                        lspec.lineage_floor(
+                                            d, os.path.join(d, "main.html")
+                                        )
+                                    )
+                            else:
+                                if mode == "failed":
+                                    with self.assertRaises(RuntimeError):
+                                        lspec.correction_log(d)
+                                else:
+                                    self.assertEqual(lspec.correction_log(d), [])
+                        self.assertEqual(
+                            lspec.merge_store().get("history_answers", {}), {}
+                        )
+
+    def test_mutable_short_and_unresolved_lineage_revisions_not_persisted(self):
+        d, oids = self.history_repo()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        for label, rev in (("branch", branch), ("short", oids["head"][:8])):
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                    self.prime_facts(d)
+                    calls, got = self.git_calls(
+                        lambda r=rev: lspec.lineage_floor(
+                            d, os.path.join(d, "main.html"), r
+                        )
+                    )
+                self.assertEqual(got, oids["lineage"])
+                log_calls = [c for c in calls if c[:1] == ["log"]]
+                self.assertEqual(len(log_calls), 1, calls)
+                self.assertIn(oids["head"], log_calls[0], log_calls[0])
+                with contextlib.chdir(d):
+                    self.assertEqual(lspec.merge_store().get("history_answers", {}), {})
+        with self.subTest("unresolved"):
+            with contextlib.chdir(d):
+                lspec.forget_history()
+                self.prime_facts(d)
+                with self.assertRaises(RuntimeError):
+                    lspec.lineage_floor(
+                        d, os.path.join(d, "main.html"), "does-not-exist"
+                    )
+                self.assertEqual(lspec.merge_store().get("history_answers", {}), {})
+
+    def test_corrupt_wrong_digest_foreign_malformed_and_oversized_fall_back(self):
+        d, oids = self.history_repo()
+        expected = self.expected(oids)
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertEqual(self.answers(d), expected)
+            lspec.forget_history()
+        path = self.cache_path(d)
+        valid = path.read_text(encoding="utf-8")
+
+        def wrong_digest(data):
+            for entry in data["history_answers"].values():
+                entry["digest"] = "0" * 64
+
+        def foreign_tool(data):
+            data["tool"] = "other-tool"
+
+        def bad_payload(schema):
+            if schema == lspec._HISTORY_LAST_AUDIT_SCHEMA:
+                return {"sha": "short"}
+            if schema == lspec._HISTORY_FIRST_COMMIT_SCHEMA:
+                return {"first": None}
+            if schema == lspec._HISTORY_LINEAGE_FLOOR_SCHEMA:
+                return {"floor": 1}
+            return {"corrections": [["main.html#req", "short", "reason"]]}
+
+        def malformed(data):
+            for key, entry in data["history_answers"].items():
+                schema = key.split("\0", 1)[0]
+                payload = bad_payload(schema)
+                entry["data"] = payload
+                entry["digest"] = lspec._pdigest([key, payload])
+
+        cases = (
+            ("corrupt", None),
+            ("wrong digest", wrong_digest),
+            ("foreign tool", foreign_tool),
+            ("malformed", malformed),
+            ("oversized", None),
+        )
+        for label, mutate in cases:
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                if label == "corrupt":
+                    path.write_text("{", encoding="utf-8")
+                elif mutate is None:
+                    path.write_text(valid, encoding="utf-8")
+                else:
+                    data = json.loads(valid)
+                    mutate(data)
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                self.history_path(d).unlink(missing_ok=True)
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                    self.prime_facts(d)
+                    if label == "oversized":
+                        with mock.patch.object(
+                            lspec, "_HISTORY_ANSWER_BYTES", 1
+                        ), mock.patch.object(lspec, "_HISTORY_CORRECTION_LOG_BYTES", 1):
+                            calls, got = self.git_calls(lambda: self.answers(d))
+                    else:
+                        calls, got = self.git_calls(lambda: self.answers(d))
+                self.assertEqual(got, expected)
+                self.assertEqual(self.count(calls, "log"), 4, calls)
+
+    def test_persistent_write_failure_falls_back_and_does_not_persist(self):
+        d, oids = self.history_repo()
+        expected = self.expected(oids)
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                calls, got = self.git_calls(lambda: self.answers(d))
+                lspec.flush_merges()
+                lspec.forget_history()
+            self.assertEqual(got, expected)
+            self.assertEqual(self.count(calls, "log"), 4, calls)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            calls, again = self.git_calls(lambda: self.answers(d))
+        self.assertEqual(again, expected)
+        self.assertEqual(self.count(calls, "log"), 4, calls)
+
+    def test_object_environment_and_shallow_changes_invalidate(self):
+        d, oids = self.history_repo()
+        gd = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        alternate = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, alternate, ignore_errors=True)
+
+        @contextlib.contextmanager
+        def replace_ctx():
+            path = gd / "refs" / "replace" / ("f" * len(oids["head"]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(oids["first"] + "\n", encoding="utf-8")
+            try:
+                yield
+            finally:
+                path.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def file_ctx(path, content):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            try:
+                yield
+            finally:
+                path.unlink(missing_ok=True)
+
+        @contextlib.contextmanager
+        def env_ctx():
+            with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+                yield
+
+        def assert_invalidated(label, ctx):
+            with self.subTest(label):
+                self.assertEqual(self.prime_answers(d), self.expected(oids))
+                with ctx():
+                    with contextlib.chdir(d):
+                        lspec.forget_history()
+                    self.history_path(d).unlink(missing_ok=True)
+                    with contextlib.chdir(d):
+                        lspec.forget_history()
+                        self.prime_facts(d)
+                        calls, got = self.git_calls(lambda: self.answers(d))
+                    self.assertEqual(got, self.uncached_answers(d))
+                self.assertGreaterEqual(self.count(calls, "log"), 4, calls)
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                self.history_path(d).unlink(missing_ok=True)
+
+        assert_invalidated("replace ref", replace_ctx)
+        assert_invalidated(
+            "graft",
+            lambda: file_ctx(gd / "info" / "grafts", oids["head"] + "\n"),
+        )
+        assert_invalidated(
+            "shallow",
+            lambda: file_ctx(gd / "shallow", oids["head"] + "\n"),
+        )
+        assert_invalidated(
+            "alternates",
+            lambda: file_ctx(
+                gd / "objects" / "info" / "alternates",
+                alternate + "\n",
+            ),
+        )
+        assert_invalidated("environment", env_ctx)
+
+    def test_correction_log_keeps_history_json_path_first(self):
+        d, oids = self.history_repo()
+        expected = self.expected(oids)
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            self.assertEqual(lspec.correction_log(d), expected[3])
+            lspec.forget_history()
+        hist = self.history_path(d)
+        merge = self.cache_path(d)
+        self.assertTrue(hist.exists())
+        stored = json.loads(hist.read_text(encoding="utf-8"))
+        self.assertEqual(
+            stored.get("baselines", {}).get("\0corrections"),
+            [list(r) for r in expected[3]],
+        )
+        merge_data = json.loads(merge.read_text(encoding="utf-8"))
+        self.assertTrue(
+            any(
+                key.startswith(lspec._HISTORY_CORRECTION_LOG_SCHEMA + "\0")
+                for key in merge_data.get("history_answers", {})
+            )
+        )
+        merge.write_text("{", encoding="utf-8")
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            calls, again = self.git_calls(lambda: lspec.correction_log(d))
+        self.assertEqual(again, expected[3])
+        self.assertEqual(self.count(calls, "log"), 0, calls)
+
+    def test_sha256_full_oids_persist_and_reuse(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        try:
+            sh("git", "init", "-q", "--object-format=sha256", cwd=d)
+        except subprocess.CalledProcessError:
+            self.skipTest("git --object-format=sha256 unavailable")
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+        Path(d, "main.html").write_text(MAIN.format(extra=""))
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-q", "-m", "docs: seed", cwd=d)
+        first = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design needs", "This design requires")
+        commit(d, "audit: sha256 audit")
+        audit = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        edit(d, "main.html", "This design requires", "This design requires now")
+        commit(d, "seed: sha256 lineage")
+        lineage = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        self.assertEqual(len(lineage), 64)
+        expected = (audit, (first, "first commit"), lineage, [])
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            calls, cold = self.git_calls(lambda: self.answers(d))
+        self.assertEqual(cold, expected)
+        self.assertEqual(self.count(calls, "log"), 4, calls)
+        for argv in calls:
+            if argv[:1] == ["log"]:
+                self.assertIn(lineage, argv, argv)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+        self.history_path(d).unlink(missing_ok=True)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.prime_facts(d)
+            calls, warm = self.git_calls(lambda: self.answers(d))
+        self.assertEqual(warm, expected)
+        self.assertEqual(calls, [], calls)
+
+
 class BasisResolutionMemo(unittest.TestCase):
     """A short or non-HEAD commit basis resolves to its full sha once per
     Collection snapshot and reads reuse it from the process memo; notes keep

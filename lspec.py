@@ -2397,7 +2397,9 @@ def correction_log(root):
     """[(name, sha, reason)] of unsettled sealed corrections, newest first:
     one walk of the log per HEAD, memoized beside the review baselines in
     lspec/history.json under the HEAD and tool it was derived from, so a
-    review: reconcile after start walks no log (diag-gatecost)."""
+    review: reconcile after start walks no log (diag-gatecost). A baseline
+    miss reads the validated merge.json history_answers cache under the full
+    HEAD and object environment; a miss there walks the log once."""
     head = commit_sha("HEAD", root)
     try:
         boundaries = shallow_boundaries(root)
@@ -2411,12 +2413,29 @@ def correction_log(root):
     key = "\0corrections"
     if store is not None and key in store:
         return [tuple(r) for r in store[key]]
+    head_full = isinstance(head, str) and bool(_FULL_OID_RE.fullmatch(head))
+    target = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target) if head_full else None
+    if head_full:
+        cached = _cached_correction_log(object_env, head)
+        if cached is not None:
+            if store is not None:
+                store[key] = [list(r) for r in cached]
+                save_baselines(root, head, boundaries)
+            return cached
+    args = ["log", "--format=%H%x1f%b%x1e"]
+    if head_full:
+        args.append(head)
+    raw = git(*args, cwd=root)
     settled, out = set(), []
-    for rec in git("log", "--format=%H%x1f%b%x1e", cwd=root).split("\x1e"):
+    definitive = head_full and (raw == "" or raw.rstrip("\n").endswith("\x1e"))
+    for rec in raw.split("\x1e"):
         if not rec.strip():
             continue
-        sha, _, body = rec.strip("\n").partition("\x1f")
+        sha, sep, body = rec.strip("\n").partition("\x1f")
         sha = sha.strip()
+        if sep != "\x1f" or not _FULL_OID_RE.fullmatch(sha):
+            definitive = False
         for m in CONFIRMED_RE.finditer(body):
             settled.add(m.group(1) or m.group(2))
         for m in CORRECTION_RE.finditer(body):
@@ -2426,6 +2445,8 @@ def correction_log(root):
             elif name not in settled:
                 settled.add(name)
                 out.append((name, sha, reason))
+    if head_full and definitive:
+        _store_correction_log(object_env, head, out)
     if store is not None:
         store[key] = [list(r) for r in out]
         save_baselines(root, head, boundaries)
@@ -4160,21 +4181,44 @@ def lineage_floor(root, a_path, revision="HEAD"):
     """The newest commit whose SUBJECT types `seed:` and touches A_PATH — a
     deliberate lineage boundary, so a re-instantiation under a reused filename
     inherits neither a prior lineage's introductions nor its reviews. A body
-    line can never type a commit. None when the lineage has no seed."""
+    line can never type a commit. None when the lineage has no seed. The
+    default HEAD (or a pinned full OID) is resolved once and the query uses
+    that full OID; its answer persists under the full OID, path and object
+    environment. Mutable, short and unresolved revisions never persist."""
     head = commit_sha(revision, root)
-    key = (root, head, repo_rel(a_path))
+    rel = repo_rel(a_path)
+    key = (root, head, rel)
     if head and key in _FLOORS:
         return _FLOORS[key]
+    head_full = isinstance(head, str) and bool(_FULL_OID_RE.fullmatch(head))
+    pinned = revision == "HEAD" or (
+        isinstance(revision, str) and bool(_FULL_OID_RE.fullmatch(revision))
+    )
+    cacheable = head_full and pinned
+    target = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target) if cacheable else None
+    if cacheable:
+        cached = _cached_lineage_floor(object_env, head, rel)
+        if cached is not None:
+            floor = cached["floor"]
+            _FLOORS[key] = floor
+            return floor
+    rev = head if head_full else revision
     floor = None
+    definitive = head_full
     for line in git(
-        "log", "--format=%H%x00%s", revision, "--", repo_rel(a_path), cwd=root
+        "log", "--format=%H%x00%s", rev, "--", rel, cwd=root
     ).splitlines():
-        sha, _, subject = line.partition("\x00")
+        sha, sep, subject = line.partition("\x00")
+        if sep != "\x00" or not _FULL_OID_RE.fullmatch(sha):
+            definitive = False
         if subject_type(subject, "seed") is not None:
             floor = sha
             break
     if head:
         _FLOORS[key] = floor
+    if cacheable and definitive:
+        _store_lineage_floor(object_env, head, rel, floor)
     return floor
 
 
@@ -4394,6 +4438,7 @@ _SHARED_MERGE_SECTIONS = frozenset(
         "object_peels",
         "ancestry",
         "par_active",
+        "history_answers",
     )
 )
 
@@ -4574,6 +4619,208 @@ def _merge_payload_size(data):
         json.dumps(
             data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
+    )
+
+
+_HISTORY_ANSWERS_SECTION = "history_answers"
+_HISTORY_ANSWERS_LIMIT = 1024
+_HISTORY_LAST_AUDIT_SCHEMA = "history-last-audit-v1"
+_HISTORY_FIRST_COMMIT_SCHEMA = "history-first-commit-v1"
+_HISTORY_LINEAGE_FLOOR_SCHEMA = "history-lineage-floor-v1"
+_HISTORY_CORRECTION_LOG_SCHEMA = "history-correction-log-v1"
+_HISTORY_ANSWER_BYTES = 256
+_HISTORY_CORRECTION_LOG_BYTES = 64 * 1024
+_HISTORY_CORRECTION_LOG_MAX_ENTRIES = 256
+_HISTORY_CORRECTION_LOG_MAX_NAME = 256
+_HISTORY_CORRECTION_LOG_MAX_REASON = 4096
+
+
+def _valid_history_oid_answer(data, field, limit, oid_len):
+    """The stored explicit OID-or-None answer for the exact shape, else None;
+    never guesses at another type, an extra field or an oversized payload."""
+    if not isinstance(data, dict) or set(data) != {field}:
+        return None
+    sha = data[field]
+    if sha is not None:
+        if not isinstance(sha, str) or not _FULL_OID_RE.fullmatch(sha):
+            return None
+        if len(sha) != oid_len:
+            return None
+    try:
+        if _merge_payload_size(data) > limit:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {field: sha}
+
+
+def _valid_correction_log_payload(data, oid_len):
+    """The stored correction list reconstructed as (name, sha, reason)
+    tuples for the exact shape, else None."""
+    if not isinstance(data, dict) or set(data) != {"corrections"}:
+        return None
+    entries = data["corrections"]
+    if (
+        not isinstance(entries, list)
+        or len(entries) > _HISTORY_CORRECTION_LOG_MAX_ENTRIES
+    ):
+        return None
+    out, names = [], set()
+    for entry in entries:
+        if not isinstance(entry, list) or len(entry) != 3:
+            return None
+        name, sha, reason = entry
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > _HISTORY_CORRECTION_LOG_MAX_NAME
+            or any(ch.isspace() or ch == "\0" for ch in name)
+            or name in names
+        ):
+            return None
+        names.add(name)
+        if (
+            not isinstance(sha, str)
+            or not _FULL_OID_RE.fullmatch(sha)
+            or len(sha) != oid_len
+        ):
+            return None
+        if (
+            not isinstance(reason, str)
+            or len(reason) > _HISTORY_CORRECTION_LOG_MAX_REASON
+            or "\0" in reason
+            or "\n" in reason
+            or "\r" in reason
+        ):
+            return None
+        out.append((name, sha, reason))
+    try:
+        if _merge_payload_size(data) > _HISTORY_CORRECTION_LOG_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return out
+
+
+def _history_answer_key(schema, object_env, head, rel=None):
+    if rel is None:
+        return _persistent_merge_key(schema, object_env, head)
+    return _persistent_merge_key(schema, object_env, head, rel)
+
+
+def _cached_history_oid_answer(schema, field, object_env, head, rel=None):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not _FULL_OID_RE.fullmatch(head)
+        or (rel is not None and (not isinstance(rel, str) or not rel or "\0" in rel))
+    ):
+        return None
+    oid_len = len(head)
+    return _persistent_get(
+        _HISTORY_ANSWERS_SECTION,
+        _history_answer_key(schema, object_env, head, rel),
+        lambda data: _valid_history_oid_answer(
+            data, field, _HISTORY_ANSWER_BYTES, oid_len
+        ),
+    )
+
+
+def _store_history_oid_answer(schema, field, object_env, head, value, rel=None):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not _FULL_OID_RE.fullmatch(head)
+        or (rel is not None and (not isinstance(rel, str) or not rel or "\0" in rel))
+    ):
+        return
+    oid_len = len(head)
+    if value is not None and (
+        not isinstance(value, str)
+        or not _FULL_OID_RE.fullmatch(value)
+        or len(value) != oid_len
+    ):
+        return
+    data = {field: value}
+    _persistent_store(
+        _HISTORY_ANSWERS_SECTION,
+        _history_answer_key(schema, object_env, head, rel),
+        data,
+        _HISTORY_ANSWERS_LIMIT,
+        lambda stored: _valid_history_oid_answer(
+            stored, field, _HISTORY_ANSWER_BYTES, oid_len
+        ),
+    )
+
+
+def _cached_last_audit(object_env, head):
+    return _cached_history_oid_answer(
+        _HISTORY_LAST_AUDIT_SCHEMA, "sha", object_env, head
+    )
+
+
+def _store_last_audit(object_env, head, sha):
+    _store_history_oid_answer(_HISTORY_LAST_AUDIT_SCHEMA, "sha", object_env, head, sha)
+
+
+def _cached_first_commit(object_env, head, rel):
+    return _cached_history_oid_answer(
+        _HISTORY_FIRST_COMMIT_SCHEMA, "sha", object_env, head, rel
+    )
+
+
+def _store_first_commit(object_env, head, rel, sha):
+    _store_history_oid_answer(
+        _HISTORY_FIRST_COMMIT_SCHEMA, "sha", object_env, head, sha, rel
+    )
+
+
+def _cached_lineage_floor(object_env, head, rel):
+    return _cached_history_oid_answer(
+        _HISTORY_LINEAGE_FLOOR_SCHEMA, "floor", object_env, head, rel
+    )
+
+
+def _store_lineage_floor(object_env, head, rel, floor):
+    _store_history_oid_answer(
+        _HISTORY_LINEAGE_FLOOR_SCHEMA, "floor", object_env, head, floor, rel
+    )
+
+
+def _cached_correction_log(object_env, head):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not _FULL_OID_RE.fullmatch(head)
+    ):
+        return None
+    oid_len = len(head)
+    return _persistent_get(
+        _HISTORY_ANSWERS_SECTION,
+        _history_answer_key(_HISTORY_CORRECTION_LOG_SCHEMA, object_env, head),
+        lambda data: _valid_correction_log_payload(data, oid_len),
+    )
+
+
+def _store_correction_log(object_env, head, entries):
+    if (
+        object_env is None
+        or not isinstance(head, str)
+        or not _FULL_OID_RE.fullmatch(head)
+        or not isinstance(entries, (list, tuple))
+    ):
+        return
+    oid_len = len(head)
+    try:
+        data = {"corrections": [list(entry) for entry in entries]}
+    except _CACHE_ERROR_EXCEPTIONS:
+        return
+    _persistent_store(
+        _HISTORY_ANSWERS_SECTION,
+        _history_answer_key(_HISTORY_CORRECTION_LOG_SCHEMA, object_env, head),
+        data,
+        _HISTORY_ANSWERS_LIMIT,
+        lambda stored: _valid_correction_log_payload(stored, oid_len),
     )
 
 
@@ -12380,31 +12627,73 @@ def spec_words(spec):
 
 
 def last_audit():
-    """Newest commit whose subject types audit:, or None."""
-    for line in git("log", "--format=%H%x00%s", check=False).splitlines():
-        sha, _, subject = line.partition("\x00")
+    """Newest commit whose subject types audit:, or None. HEAD is resolved
+    once to its full OID; the successful answer (explicit None included)
+    persists in merge.json under that OID and the object environment."""
+    root = os.path.abspath(os.getcwd())
+    head = commit_sha("HEAD", root)
+    head_full = isinstance(head, str) and bool(_FULL_OID_RE.fullmatch(head))
+    object_env = _persistent_object_environment(root) if head_full else None
+    if head_full:
+        cached = _cached_last_audit(object_env, head)
+        if cached is not None:
+            return cached["sha"]
+    args = ["log", "--format=%H%x00%s"]
+    if head_full:
+        args.append(head)
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    definitive = r.returncode == 0
+    answer = None
+    for line in r.stdout.splitlines():
+        sha, sep, subject = line.partition("\x00")
+        if sep != "\x00" or not _FULL_OID_RE.fullmatch(sha):
+            definitive = False
         if subject_type(subject, "audit") is not None:
-            return sha
-    return None
+            answer = sha
+            break
+    if head_full and definitive:
+        _store_last_audit(object_env, head, answer)
+    return answer
 
 
 def first_commit(path):
     """-> (sha, label) of the oldest available commit touching PATH: 'first
     commit', or 'oldest available' when history is shallow; (None, None)
-    without one."""
-    log = git(
-        "log",
-        "--reverse",
-        "--format=%H",
-        "--",
-        repo_rel(path),
-        check=False,
-        cwd=repo_root(),
-    ).split()
+    without one. HEAD is resolved once to a full OID; only the sha answer
+    (explicit None included) persists in merge.json, never the shallow label,
+    which is derived from current shallow state on every hit."""
+    rel = repo_rel(path)
+    root = repo_root()
+    target = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+    head = commit_sha("HEAD", root) if root is not None else None
+    head_full = isinstance(head, str) and bool(_FULL_OID_RE.fullmatch(head))
+    object_env = _persistent_object_environment(target) if head_full else None
+    if head_full:
+        cached = _cached_first_commit(object_env, head, rel)
+        if cached is not None:
+            sha = cached["sha"]
+            if sha is None:
+                return None, None
+            shallow = _shallow_probe()[1].strip() == "true"
+            return sha, ("oldest available" if shallow else "first commit")
+    args = ["log", "--reverse", "--format=%H"]
+    if head_full:
+        args.append(head)
+    args += ["--", rel]
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    log = r.stdout.split()
     if not log:
+        if head_full and r.returncode == 0:
+            _store_first_commit(object_env, head, rel, None)
         return None, None
+    sha = log[0]
     shallow = _shallow_probe()[1].strip() == "true"
-    return log[0], ("oldest available" if shallow else "first commit")
+    definitive = r.returncode == 0 and all(
+        isinstance(token, str) and _FULL_OID_RE.fullmatch(token) for token in log
+    )
+    if head_full and definitive:
+        _store_first_commit(object_env, head, rel, sha)
+    return sha, ("oldest available" if shallow else "first commit")
 
 
 def size_line(col, now):

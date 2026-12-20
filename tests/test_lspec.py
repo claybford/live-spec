@@ -2530,9 +2530,15 @@ class N(unittest.TestCase):
             ):
                 lspec.review_baseline(main, "claim", "motor.html#power")
                 lspec.review_baseline(main, "claim2", "motor.html#power")
-                self.assertEqual(writes, [])
+                self.assertEqual(
+                    [w for w in writes if os.path.basename(w) == "history.json"],
+                    [],
+                )
                 lspec.flush_baselines()
-            self.assertEqual([os.path.basename(w) for w in writes], ["history.json"])
+            self.assertEqual(
+                [os.path.basename(w) for w in writes if os.path.basename(w) == "history.json"],
+                ["history.json"],
+            )
             self.assertEqual(len(lspec.read_state("history.json")["baselines"]), 2)
 
     def test_unavailable_baseline_is_not_memoized(self):
@@ -3607,9 +3613,12 @@ class DiscoveryMemo(unittest.TestCase):
                     got = (got[1], got[0])
             self.assertEqual(got, (root, gitdir))
             geo = self.geometry_calls(calls)
-            self.assertEqual(len(geo), 1, calls)
-            self.assertIn("--show-toplevel", geo[0])
-            self.assertIn("--absolute-git-dir", geo[0])
+            if first == "root":
+                self.assertEqual(len(geo), 1, calls)
+                self.assertIn("--show-toplevel", geo[0])
+                self.assertIn("--absolute-git-dir", geo[0])
+            else:
+                self.assertEqual(geo, [])
             with self.in_repo(d):
                 calls, _ = self.git_calls(
                     lambda: (lspec.repo_root(), lspec.git_dir_for())
@@ -3618,7 +3627,7 @@ class DiscoveryMemo(unittest.TestCase):
         lspec.forget_discovery()
         with self.in_repo(d):
             calls, _ = self.git_calls(lambda: (lspec.repo_root(), lspec.git_dir_for()))
-        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        self.assertEqual(self.geometry_calls(calls), [])
         with self.assertRaises(OSError):
             lspec.git_dir_for(os.path.join(d, "missing-directory"))
         with self.in_repo(d), mock.patch.dict(
@@ -3665,7 +3674,7 @@ class DiscoveryMemo(unittest.TestCase):
                 lambda: (lspec.repo_root(), lspec.git_dir_for())
             )
         self.assertEqual(got, (root, gitdir))
-        self.assertEqual(len(self.geometry_calls(calls)), 1)
+        self.assertEqual(self.geometry_calls(calls), [])
         bare = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
         sh("git", "init", "-q", "--bare", cwd=bare)
@@ -3999,7 +4008,7 @@ class DiscoveryMemo(unittest.TestCase):
             self.assertEqual(text, f"basis {expected}")
             self.assertFalse(dirty)
             self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
-            self.assert_one_bundle(calls)
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
 
     def test_short_head_invalidates_cached_value_when_head_moves(self):
         d = repo()
@@ -4039,7 +4048,7 @@ class DiscoveryMemo(unittest.TestCase):
             calls, got = self.git_calls(lambda: lspec.short_head())
             self.assertEqual(got, expected)
             self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
-            self.assert_one_bundle(calls)
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
             calls, got = self.git_calls(lambda: lspec.short_head(root))
             self.assertEqual((got, calls), (expected, []))
         wt = tempfile.mkdtemp()
@@ -4063,7 +4072,7 @@ class DiscoveryMemo(unittest.TestCase):
             calls, got = self.git_calls(lambda: lspec.short_head(d))
             self.assertEqual(got, expected)
             self.assertEqual(self.count(calls, "rev-parse", "--short", "HEAD"), 0)
-            self.assert_one_bundle(calls)
+            self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
         edit(d, "motor.html", "120 kW", "105 kW")
         commit(d, "docs: derate")
         head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
@@ -4391,7 +4400,7 @@ class DiscoveryMemo(unittest.TestCase):
             self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
             lspec.forget_discovery()
             calls, _ = self.git_calls(facts)
-        self.assert_one_bundle(calls)
+        self.assertEqual([c for c in calls if c[:1] == ["rev-parse"]], [])
 
     def test_bundled_facts_preserve_repository_environment_cases(self):
         d = repo()
@@ -4450,6 +4459,508 @@ class DiscoveryMemo(unittest.TestCase):
                 )
         self.assertEqual(got, (root, gitdir, common, common, "false", head))
         self.assert_one_bundle(calls)
+
+
+class GeometryCachePersistence(unittest.TestCase):
+    """Validated per-worktree geometry facts persist across fresh processes with
+    no Git process; every layout, HEAD, config, shallow, environment and cache
+    change falls back to the existing discovery bundle unchanged."""
+
+    FACTS_CHILD = r"""
+import json, sys
+root, target = sys.argv[1], sys.argv[2]
+sys.path.insert(0, root)
+import lspec
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    facts = lspec._repo_facts(target)
+finally:
+    lspec.subprocess.run = real
+def plain(value):
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    return value
+print(json.dumps({"facts": plain(facts), "calls": calls}, sort_keys=True))
+"""
+
+    START_CHILD = r"""
+import contextlib, io, json, sys
+root, target = sys.argv[1], sys.argv[2]
+sys.path.insert(0, root)
+import lspec
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+out, err = io.StringIO(), io.StringIO()
+try:
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = lspec.main(["lspec", "--main", "main.html", "start"])
+finally:
+    lspec.subprocess.run = real
+print(json.dumps({"rc": rc, "out": out.getvalue() + err.getvalue(), "calls": calls}, sort_keys=True))
+"""
+
+    def setUp(self):
+        lspec.forget_discovery()
+
+    def tearDown(self):
+        lspec.forget_discovery()
+
+    @contextlib.contextmanager
+    def in_repo(self, d):
+        before = os.getcwd()
+        try:
+            os.chdir(d)
+            yield
+        finally:
+            os.chdir(before)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(x) for x in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def bundle_calls(self, calls):
+        return [
+            c
+            for c in calls
+            if c[:1] == ["rev-parse"]
+            and "--show-toplevel" in c
+            and "--absolute-git-dir" in c
+        ]
+
+    def cache_path(self, d):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        return Path(os.path.join(gd, "lspec", "geometry.json"))
+
+    def linked_worktree(self, d, name="side"):
+        wt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", name, wt, cwd=d)
+        return wt
+
+    def prime(self, d):
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertIsNotNone(facts)
+        self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+        self.assertTrue(self.cache_path(d).exists())
+        return facts
+
+    def existing_facts(self, target):
+        lspec.forget_discovery()
+        with self.in_repo(target), mock.patch.object(
+            lspec, "_load_geometry_facts", return_value=None
+        ), mock.patch.object(lspec, "_store_geometry_facts"):
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(target))
+        return calls, facts
+
+    def assert_falls_back(self, target):
+        expected_calls, expected = self.existing_facts(target)
+        lspec.forget_discovery()
+        with self.in_repo(target):
+            calls, actual = self.git_calls(lambda: lspec._repo_facts(target))
+        self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+        self.assertEqual(len(self.bundle_calls(expected_calls)), 1, expected_calls)
+        self.assertEqual(actual, expected)
+        return actual
+
+    def assert_warm_zero(self, target):
+        lspec.forget_discovery()
+        with self.in_repo(target):
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(target))
+        self.assertEqual(calls, [], calls)
+        return facts
+
+    def run_child(self, script, *args, cwd):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        r = subprocess.run(
+            [sys.executable, "-c", script, root, *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1"),
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_fresh_process_repo_facts_reuses_geometry_for_checkout_and_worktree(
+        self,
+    ):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        wt = self.linked_worktree(d)
+        main_cache, wt_cache = self.cache_path(d), self.cache_path(wt)
+        self.assertNotEqual(main_cache, wt_cache)
+        for kind, target in (("checkout", d), ("worktree", wt)):
+            with self.subTest(kind=kind):
+                for path in (main_cache, wt_cache):
+                    path.unlink(missing_ok=True)
+                cold = self.run_child(self.FACTS_CHILD, target, cwd=target)
+                self.assertIsNotNone(cold["facts"])
+                self.assertEqual(
+                    len(self.bundle_calls(cold["calls"])), 1, cold["calls"]
+                )
+                own_cache = main_cache if kind == "checkout" else wt_cache
+                other_cache = wt_cache if kind == "checkout" else main_cache
+                self.assertTrue(own_cache.exists())
+                self.assertFalse(other_cache.exists())
+                self.assertFalse(Path(target, "lspec").exists())
+                self.assertEqual(
+                    os.path.normcase(os.path.realpath(cold["facts"]["root"])),
+                    os.path.normcase(os.path.realpath(target)),
+                )
+                warm = self.run_child(self.FACTS_CHILD, target, cwd=target)
+                self.assertEqual(warm["calls"], [], warm["calls"])
+                self.assertEqual(warm["facts"], cold["facts"])
+
+    def test_fresh_process_start_call_skips_discovery_bundle_when_warm(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cache = self.cache_path(d)
+        cache.unlink(missing_ok=True)
+        first = self.run_child(self.START_CHILD, d, cwd=d)
+        self.assertEqual(first["rc"], 0, first["out"])
+        self.assertEqual(len(self.bundle_calls(first["calls"])), 1, first["calls"])
+        self.assertTrue(cache.exists())
+        second = self.run_child(self.START_CHILD, d, cwd=d)
+        self.assertEqual(second["rc"], 0, second["out"])
+        self.assertEqual(self.bundle_calls(second["calls"]), [], second["calls"])
+
+    def test_cache_validation_spawns_no_git_process(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        facts = self.prime(d)
+        lspec.forget_discovery()
+        with self.in_repo(d):
+            calls, loaded = self.git_calls(
+                lambda: lspec._load_geometry_facts(d, lspec._repo_env_tag())
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(loaded, facts)
+
+    def test_hook_facts_still_win_and_consume_once_with_cache_present(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = self.prime(d)
+        facts = lspec._geometry_facts(lspec._git_geometry(d))
+        index = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "index", cwd=d
+        ).strip()
+        env = {
+            "LSPEC_HOOK_FACTS": "1",
+            "LSPEC_HOOK_ROOT": facts["root"],
+            "LSPEC_HOOK_GITDIR": facts["gitdir"],
+            "LSPEC_HOOK_SHALLOW": facts["shallow"],
+            "LSPEC_HOOK_COMMON": facts["common"],
+            "LSPEC_HOOK_OBJECT_FORMAT": facts["object_format"],
+            "LSPEC_HOOK_HOOKS": facts["hooks"],
+            "LSPEC_HOOK_HEAD": facts["head"],
+            "LSPEC_HOOK_HEAD_TREE": facts["head_tree"],
+            "LSPEC_HOOK_SHORT": facts["short"],
+            "LSPEC_HOOK_INDEX": index,
+            "GIT_DIR": facts["gitdir"],
+            "GIT_INDEX_FILE": index,
+        }
+        with self.in_repo(d), mock.patch.dict(os.environ, env), mock.patch.object(
+            lspec, "_load_geometry_facts", side_effect=AssertionError("cache loaded")
+        ):
+            lspec.forget_discovery()
+            calls, got = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertFalse(any(k.startswith("LSPEC_HOOK_") for k in os.environ))
+        self.assertEqual(calls, [])
+        self.assertEqual({k: got[k] for k in facts}, facts)
+        self.assertEqual(got, expected)
+
+    def test_head_move_and_checkout_fall_back_and_refresh(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.prime(d)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        commit(d, "docs: move")
+        new_head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        facts = self.assert_falls_back(d)
+        self.assertEqual(facts["head"], new_head)
+        self.assertEqual(
+            facts["head_tree"], sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+        )
+        self.assertEqual(
+            facts["short"], sh("git", "rev-parse", "--short", "HEAD", cwd=d).strip()
+        )
+        self.assertEqual(self.assert_warm_zero(d), facts)
+        sh("git", "checkout", "-q", "--detach", cwd=d)
+        detached = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        facts = self.assert_falls_back(d)
+        self.assertEqual(facts["head"], detached)
+
+    def test_changed_hooks_config_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.prime(d)
+        sh("git", "config", "core.hooksPath", "custom-hooks", cwd=d)
+        expected_hooks = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        facts = self.assert_falls_back(d)
+        self.assertEqual(facts["hooks"], expected_hooks)
+
+    def test_changed_shallow_file_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        shallow = os.path.join(gitdir, "shallow")
+        self.prime(d)
+        with open(shallow, "w", encoding="utf-8") as f:
+            f.write(head + "\n")
+        try:
+            facts = self.assert_falls_back(d)
+            self.assertEqual(facts["shallow"], "true")
+            self.assertEqual(facts["shallow_path"], shallow)
+        finally:
+            os.unlink(shallow)
+        facts = self.assert_falls_back(d)
+        self.assertEqual(facts["shallow"], "false")
+
+    def test_changed_git_pointer_target_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.prime(d)
+        old_git = os.path.join(d, ".git")
+        real_git = os.path.join(d, "gitdir-real")
+        os.rename(old_git, real_git)
+        with open(old_git, "w", encoding="utf-8") as f:
+            f.write("gitdir: gitdir-real\n")
+        facts = self.assert_falls_back(d)
+        for key, expected in (
+            ("root", d),
+            ("gitdir", real_git),
+            ("common", real_git),
+        ):
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(facts[key])),
+                os.path.normcase(os.path.realpath(expected)),
+            )
+
+    def test_changed_commondir_target_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        wt = self.linked_worktree(d)
+        self.prime(wt)
+        wt_gitdir = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt).strip())
+        marker = wt_gitdir / "commondir"
+        original = marker.read_text(encoding="utf-8")
+        common = os.path.abspath(os.path.join(str(wt_gitdir), original.strip()))
+        alt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, alt, ignore_errors=True)
+        os.rmdir(alt)
+        shutil.copytree(common, alt)
+        try:
+            marker.write_text(
+                os.path.relpath(alt, str(wt_gitdir)) + "\n", encoding="utf-8"
+            )
+            facts = self.assert_falls_back(wt)
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(facts["common"])),
+                os.path.normcase(os.path.realpath(alt)),
+            )
+        finally:
+            marker.write_text(original, encoding="utf-8")
+
+    def test_discovery_environment_overrides_fall_back(self):
+        def cases(d):
+            alt = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, alt, ignore_errors=True)
+            gitdir = os.path.join(d, ".git")
+            return (
+                ("GIT_DIR", {"GIT_DIR": gitdir}),
+                ("GIT_WORK_TREE", {"GIT_WORK_TREE": d}),
+                ("GIT_COMMON_DIR", {"GIT_COMMON_DIR": gitdir}),
+                (
+                    "GIT_CEILING_DIRECTORIES",
+                    {"GIT_CEILING_DIRECTORIES": os.path.dirname(d)},
+                ),
+                (
+                    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                    {"GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"},
+                ),
+                (
+                    "GIT_OBJECT_DIRECTORY",
+                    {"GIT_OBJECT_DIRECTORY": os.path.join(gitdir, "objects")},
+                ),
+                (
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    {"GIT_ALTERNATE_OBJECT_DIRECTORIES": alt},
+                ),
+                ("GIT_NAMESPACE", {"GIT_NAMESPACE": "foo"}),
+                (
+                    "GIT_SHALLOW_FILE",
+                    {"GIT_SHALLOW_FILE": os.path.join(gitdir, "shallow")},
+                ),
+                (
+                    "GIT_INDEX_FILE",
+                    {"GIT_INDEX_FILE": os.path.join(gitdir, "alternate-index")},
+                ),
+            )
+
+        for label in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_SHALLOW_FILE",
+            "GIT_INDEX_FILE",
+        ):
+            with self.subTest(env=label):
+                d = repo()
+                self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+                self.prime(d)
+                env = dict(cases(d))[label]
+                with mock.patch.dict(os.environ, env):
+                    self.assert_falls_back(d)
+
+    def test_corrupt_and_invalid_cache_files_fall_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = self.prime(d)
+        path = self.cache_path(d)
+        good_text = path.read_text(encoding="utf-8")
+        good = json.loads(good_text)
+
+        def write_data(data, digest=True):
+            if digest:
+                data["digest"] = lspec._pdigest(
+                    {k: data[k] for k in lspec._GEOMETRY_PAYLOAD_FIELDS}
+                )
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        tampered_head = good["head"][:-1] + ("0" if good["head"][-1] != "0" else "1")
+        cases = {
+            "malformed": lambda: path.write_text("{not json", encoding="utf-8"),
+            "missing-field": lambda: write_data(
+                {k: v for k, v in good.items() if k != "head"}, False
+            ),
+            "bad-digest": lambda: write_data(dict(good, head=tampered_head), False),
+            "tampered-head": lambda: write_data(dict(good, head=tampered_head), True),
+            "wrong-schema": lambda: write_data(dict(good, schema="geometry-v0"), True),
+            "oversized": lambda: path.write_text(
+                good_text + " " * lspec._GEOMETRY_CACHE_BYTES, encoding="utf-8"
+            ),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                mutate()
+                facts = self.assert_falls_back(d)
+                self.assertEqual(facts, expected)
+                self.assertEqual(self.assert_warm_zero(d), expected)
+
+    def test_unreadable_cache_path_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = self.prime(d)
+        path = self.cache_path(d)
+        path.unlink()
+        path.mkdir()
+        try:
+            facts = self.assert_falls_back(d)
+            self.assertEqual(facts, expected)
+        finally:
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
+
+    def test_missing_common_objects_dir_falls_back(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.prime(d)
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        objects = os.path.join(gitdir, "objects")
+        backup = objects + ".bak"
+        os.rename(objects, backup)
+        try:
+            facts = self.assert_falls_back(d)
+        finally:
+            os.rename(backup, objects)
+        self.assertIsNone(facts)
+
+    def test_stat_race_during_cold_bundle_is_not_cached(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        shallow = os.path.join(gitdir, "shallow")
+        real_geo = lspec._git_geometry
+
+        def racing(target):
+            out = real_geo(target)
+            with open(shallow, "w", encoding="utf-8") as f:
+                f.write(head + "\n")
+            return out
+
+        with self.in_repo(d), mock.patch.object(
+            lspec, "_git_geometry", side_effect=racing
+        ):
+            lspec.forget_discovery()
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+        self.assertIsNone(facts)
+        self.assertFalse(self.cache_path(d).exists())
+        try:
+            lspec.forget_discovery()
+            with self.in_repo(d):
+                calls, fresh = self.git_calls(lambda: lspec._repo_facts(d))
+            self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+            self.assertIsNotNone(fresh)
+            self.assertEqual(fresh["shallow"], "true")
+        finally:
+            if os.path.exists(shallow):
+                os.unlink(shallow)
+
+    def test_cache_write_failure_is_swallowed(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        lspec.forget_discovery()
+        with self.in_repo(d), mock.patch.object(
+            lspec, "write_json", side_effect=OSError("disk full")
+        ):
+            calls, facts = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertIsNotNone(facts)
+        self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+        self.assertFalse(self.cache_path(d).exists())
+        lspec.forget_discovery()
+        with self.in_repo(d):
+            calls, again = self.git_calls(lambda: lspec._repo_facts(d))
+        self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
+        self.assertEqual(again, facts)
+
 
 
 class ParallelRefReadMemo(unittest.TestCase):
@@ -8939,7 +9450,11 @@ class RevisionRegressions(unittest.TestCase):
 
                 with mock.patch.dict(lspec._HEADS, clear=True), mock.patch.object(
                     lspec, "git", side_effect=fake
-                ), mock.patch.object(lspec.subprocess, "run", side_effect=fake_run):
+                ), mock.patch.object(
+                    lspec.subprocess, "run", side_effect=fake_run
+                ), mock.patch.object(
+                    lspec, "_load_geometry_facts", return_value=None
+                ), mock.patch.object(lspec, "_store_geometry_facts"):
                     self.assertEqual(lspec.head_status(), expected)
 
     def test_subject_types_from_subject_line_only(self):

@@ -1808,6 +1808,382 @@ def _hook_repo_facts(target):
     }
 
 
+_GEOMETRY_CACHE_SCHEMA = "geometry-v1"
+_GEOMETRY_CACHE_BYTES = 64 * 1024
+_GEOMETRY_BLOCK_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+)
+_GEOMETRY_PAYLOAD_FIELDS = (
+    "schema",
+    "tool",
+    "env",
+    "root",
+    "gitdir",
+    "common",
+    "shallow_path",
+    "shallow",
+    "object_format",
+    "hooks",
+    "head",
+    "head_tree",
+    "short",
+    "head_fp",
+    "hooks_config_fp",
+    "shallow_fp",
+)
+
+
+def _geometry_cache_path(gitdir):
+    return os.path.join(gitdir, "lspec", "geometry.json")
+
+
+def _geometry_norm(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _geometry_within(path, base):
+    p, b = _geometry_norm(path), _geometry_norm(base)
+    if p == b:
+        return True
+    try:
+        return os.path.commonpath((p, b)) == b
+    except ValueError:
+        return False
+
+
+def _geometry_same_dirs(a, b):
+    return all(_geometry_norm(x) == _geometry_norm(y) for x, y in zip(a, b))
+
+
+def _geometry_stat_json(fp):
+    return None if fp is None else list(fp)
+
+
+def _geometry_head_fp_json(fp):
+    if fp is None:
+        return None
+    head, watched = fp
+    return [head, [_geometry_stat_json(x) for x in watched]]
+
+
+def _geometry_hooks_fp_json(fp):
+    if fp is None:
+        return None
+    return [[path, _geometry_stat_json(stat)] for path, stat in fp]
+
+
+def _valid_geometry_stat(value):
+    return value is None or (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(
+            isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value
+        )
+    )
+
+
+def _valid_geometry_head_fp(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], str)
+        and isinstance(value[1], list)
+        and bool(value[1])
+        and all(_valid_geometry_stat(x) for x in value[1])
+    )
+
+
+def _valid_geometry_hooks_fp(value):
+    return isinstance(value, list) and all(
+        isinstance(entry, list)
+        and len(entry) == 2
+        and isinstance(entry[0], str)
+        and _valid_geometry_stat(entry[1])
+        for entry in value
+    )
+
+
+def _geometry_looks_bare(path):
+    try:
+        return (
+            os.path.isfile(os.path.join(path, "HEAD"))
+            and os.path.isdir(os.path.join(path, "objects"))
+            and (
+                os.path.isdir(os.path.join(path, "refs"))
+                or os.path.lexists(os.path.join(path, "reftable"))
+            )
+        )
+    except OSError:
+        return True
+
+
+def _bootstrap_geometry(target):
+    """(root, gitdir, common) for TARGET from direct file reads only, or None
+    when the layout or environment is not one this fast path can validate."""
+    if any(name in os.environ for name in _GEOMETRY_BLOCK_ENV):
+        return None
+    try:
+        start = os.path.realpath(os.path.abspath(target))
+        if not os.path.isdir(start):
+            return None
+        cur, root, gitdir = start, None, None
+        while True:
+            if _geometry_looks_bare(cur):
+                return None
+            candidate = os.path.join(cur, ".git")
+            if os.path.isdir(candidate):
+                root, gitdir = cur, candidate
+                break
+            if os.path.isfile(candidate):
+                with open(candidate, encoding="utf-8") as f:
+                    line = f.read().strip()
+                if (
+                    not line.startswith("gitdir:")
+                    or "\n" in line
+                    or "\r" in line
+                    or "\x00" in line
+                ):
+                    return None
+                rest = line[len("gitdir:") :].strip()
+                if not rest:
+                    return None
+                gitdir = os.path.abspath(os.path.join(cur, rest))
+                if not os.path.isdir(gitdir):
+                    return None
+                root = cur
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+        if root is None or not os.path.isdir(gitdir):
+            return None
+        marker = os.path.join(gitdir, "commondir")
+        common = gitdir
+        if os.path.isfile(marker):
+            with open(marker, encoding="utf-8") as f:
+                text = f.read().strip()
+            if not text or "\n" in text or "\r" in text or "\x00" in text:
+                return None
+            common = os.path.abspath(os.path.join(gitdir, text))
+        if not (
+            os.path.isdir(root)
+            and os.path.isdir(gitdir)
+            and os.path.isdir(common)
+            and os.path.isdir(os.path.join(common, "objects"))
+            and os.path.isfile(os.path.join(gitdir, "HEAD"))
+            and not os.path.lexists(os.path.join(common, "reftable"))
+            and not os.path.lexists(os.path.join(gitdir, "reftable"))
+        ):
+            return None
+        dotgit = os.path.join(root, ".git")
+        if (
+            _geometry_within(target, gitdir)
+            or _geometry_within(target, common)
+            or _geometry_within(root, gitdir)
+            or _geometry_within(root, common)
+            or (dotgit != common and _geometry_within(dotgit, common))
+        ):
+            return None
+        return root, gitdir, common
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _geometry_watch_state(derived):
+    _, gitdir, common = derived
+    try:
+        head_fp = _head_fingerprint(gitdir)
+    except (OSError, RuntimeError):
+        head_fp = None
+    return (
+        head_fp,
+        _config_watch_fingerprint(gitdir, common),
+        _stat_fp(os.path.join(common, "shallow")),
+    )
+
+
+def _geometry_payload(facts, env):
+    payload = {
+        "schema": _GEOMETRY_CACHE_SCHEMA,
+        "tool": parser_tag(),
+        "env": _pdigest(env),
+        "root": facts["root"],
+        "gitdir": facts["gitdir"],
+        "common": facts["common"],
+        "shallow_path": facts["shallow_path"],
+        "shallow": facts["shallow"],
+        "object_format": facts["object_format"],
+        "hooks": facts["hooks"],
+        "head": facts["head"],
+        "head_tree": facts["head_tree"],
+        "short": facts["short"],
+        "head_fp": _geometry_head_fp_json(facts.get("head_fp")),
+        "hooks_config_fp": _geometry_hooks_fp_json(facts.get("hooks_config_fp")),
+        "shallow_fp": _geometry_stat_json(_stat_fp(facts["shallow_path"])),
+    }
+    payload["digest"] = _pdigest({k: payload[k] for k in _GEOMETRY_PAYLOAD_FIELDS})
+    return payload
+
+
+def _validate_geometry_data(data, target, env):
+    """Validated facts for TARGET from a stored geometry payload, or None on
+    any mismatch, corruption or unsupported layout. Performs no Git process."""
+    try:
+        if not isinstance(data, dict) or set(data) != set(_GEOMETRY_PAYLOAD_FIELDS) | {
+            "digest"
+        }:
+            return None
+        if data.get("digest") != _pdigest(
+            {k: data[k] for k in _GEOMETRY_PAYLOAD_FIELDS}
+        ):
+            return None
+        if data.get("schema") != _GEOMETRY_CACHE_SCHEMA:
+            return None
+        if data.get("tool") != parser_tag():
+            return None
+        if data.get("env") != _pdigest(env):
+            return None
+        root = data["root"]
+        gitdir = data["gitdir"]
+        common = data["common"]
+        shallow_path = data["shallow_path"]
+        hooks = data["hooks"]
+        if not all(
+            _hook_facts_path(p) for p in (root, gitdir, common, shallow_path, hooks)
+        ):
+            return None
+        shallow = data["shallow"]
+        if not isinstance(shallow, str) or shallow not in ("true", "false"):
+            return None
+        objfmt = data["object_format"]
+        if not (
+            isinstance(objfmt, str)
+            and objfmt
+            and "\n" not in objfmt
+            and "\r" not in objfmt
+            and "\x00" not in objfmt
+        ):
+            return None
+        head = data["head"]
+        head_tree = data["head_tree"]
+        short = data["short"]
+        if not (
+            isinstance(head, str)
+            and isinstance(head_tree, str)
+            and isinstance(short, str)
+            and _FACTS_HEAD_RE.fullmatch(head)
+            and _FACTS_HEAD_RE.fullmatch(head_tree)
+            and _FACTS_SHORT_RE.fullmatch(short)
+            and head.startswith(short)
+        ):
+            return None
+        shallow_fp = data["shallow_fp"]
+        head_fp = data["head_fp"]
+        hooks_fp = data["hooks_config_fp"]
+        if not (
+            _valid_geometry_stat(shallow_fp)
+            and _valid_geometry_head_fp(head_fp)
+            and _valid_geometry_hooks_fp(hooks_fp)
+        ):
+            return None
+        if (shallow == "true") != (shallow_fp is not None):
+            return None
+        if shallow_path != os.path.join(common, "shallow"):
+            return None
+        derived = _bootstrap_geometry(target)
+        if derived is None or not _geometry_same_dirs(derived, (root, gitdir, common)):
+            return None
+        if not _geometry_within(target, root):
+            return None
+        if _geometry_within(target, gitdir) or _geometry_within(target, common):
+            return None
+        if not (
+            os.path.isdir(root)
+            and os.path.isdir(gitdir)
+            and os.path.isdir(common)
+            and os.path.isdir(os.path.join(common, "objects"))
+        ):
+            return None
+        if os.path.lexists(os.path.join(common, "reftable")) or os.path.lexists(
+            os.path.join(gitdir, "reftable")
+        ):
+            return None
+        current_head_fp = _head_fingerprint(gitdir)
+        if _geometry_head_fp_json(current_head_fp) != head_fp:
+            return None
+        if _hook_head_oid(gitdir) != head:
+            return None
+        current_hooks_fp = _config_watch_fingerprint(gitdir, common)
+        if _geometry_hooks_fp_json(current_hooks_fp) != hooks_fp:
+            return None
+        if _geometry_stat_json(_stat_fp(shallow_path)) != shallow_fp:
+            return None
+        return {
+            "root": root,
+            "gitdir": gitdir,
+            "common": common,
+            "shallow_path": shallow_path,
+            "shallow": shallow,
+            "object_format": objfmt,
+            "hooks": hooks,
+            "head": head,
+            "head_tree": head_tree,
+            "short": short,
+            "head_fp": current_head_fp,
+            "hooks_config_fp": current_hooks_fp,
+        }
+    except _CACHE_ERROR_EXCEPTIONS:
+        return None
+
+
+def _load_geometry_facts(target, env):
+    derived = _bootstrap_geometry(target)
+    if derived is None:
+        return None
+    path = _geometry_cache_path(derived[1])
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_GEOMETRY_CACHE_BYTES + 1)
+        if len(raw) > _GEOMETRY_CACHE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+    return _validate_geometry_data(data, target, env)
+
+
+def _store_geometry_facts(target, env, facts, derived_before, watch_before):
+    try:
+        derived_after = _bootstrap_geometry(target)
+        if derived_after is None:
+            return
+        if not _geometry_same_dirs(derived_before, derived_after):
+            return
+        if not _geometry_same_dirs(
+            derived_after, (facts["root"], facts["gitdir"], facts["common"])
+        ):
+            return
+        if watch_before != _geometry_watch_state(derived_after):
+            return
+        if watch_before[0] is None or watch_before[1] is None:
+            return
+        payload = _geometry_payload(facts, env)
+        if _validate_geometry_data(payload, target, env) is None:
+            return
+        write_json(_geometry_cache_path(derived_after[1]), payload)
+    except _CACHE_ERROR_EXCEPTIONS:
+        pass
+
+
 def _remember_repo_facts(target, env, facts):
     """Share one bundle across the target and worktree-root keys and seed the
     existing memos it replaces. The shallow probe is keyed by the shallow
@@ -1845,6 +2221,13 @@ def _repo_facts(target):
     facts = _REPO_FACTS.get(key)
     if facts is not None:
         return facts
+    if hook_facts is None:
+        cached = _load_geometry_facts(target, env)
+        if cached is not None:
+            _remember_repo_facts(target, env, cached)
+            return cached
+    derived = _bootstrap_geometry(target) if hook_facts is None else None
+    watch_before = _geometry_watch_state(derived) if derived is not None else None
     facts = hook_facts
     if facts is None:
         try:
@@ -1868,6 +2251,18 @@ def _repo_facts(target):
     facts["hooks_config_fp"] = _config_watch_fingerprint(
         facts["gitdir"], facts["common"]
     )
+    if derived is not None:
+        derived_after = _bootstrap_geometry(target)
+        if (
+            derived_after is None
+            or not _geometry_same_dirs(derived, derived_after)
+            or not _geometry_same_dirs(
+                derived_after, (facts["root"], facts["gitdir"], facts["common"])
+            )
+            or watch_before != _geometry_watch_state(derived_after)
+        ):
+            return None
+        _store_geometry_facts(target, env, facts, derived_after, watch_before)
     _remember_repo_facts(target, env, facts)
     return facts
 

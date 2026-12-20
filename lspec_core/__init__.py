@@ -188,6 +188,24 @@ from .trace import (
     _trace_record,
     _trace_install,
 )
+from . import tooling as _tooling
+from .tooling import (
+    REQUIRED_TOOLING,
+    TOOLSET_FILES,
+    _source_bytes,
+    checker_sha256,
+    launcher_path,
+    required_tooling,
+    tool_root,
+    tool_source_sha256,
+)
+
+
+def _tooling_file():
+    return globals().get("__file__")
+
+
+_tooling.file_getter = _tooling_file
 
 WATCH_PREFIX = "watch-"  # a watch entry is a table row whose id starts with this
 
@@ -2377,67 +2395,6 @@ def forget_history():
 
 
 _PARSER_TAG = None
-
-
-def launcher_path():
-    """The lspec.py launcher this implementation belongs to: spawn and re-exec
-    paths must run the launcher, never lspec_core/__init__.py, even when
-    __file__ is patched or names the package source. A hook with no __file__
-    falls back to the working repository's lspec.py."""
-    f = globals().get("__file__")
-    p = os.path.abspath(f) if f else os.path.abspath("lspec.py")
-    base = os.path.dirname(p)
-    if os.path.basename(base) == "lspec_core":
-        base = os.path.dirname(base)
-    candidate = os.path.join(base, "lspec.py")
-    if os.path.basename(p) == "lspec.py":
-        return p
-    if os.path.exists(candidate):
-        return candidate
-    if os.environ.get("LSPEC_TOOL_ROOT"):
-        rooted = os.path.join(tool_root(), "lspec.py")
-        if os.path.exists(rooted):
-            return rooted
-    return candidate
-
-
-def _source_bytes(path):
-    with open(path, "rb") as fh:
-        return fh.read().replace(b"\r\n", b"\n")
-
-
-def tool_source_sha256():
-    """SHA-256 of the complete tool source set: the launcher lspec.py and every
-    sorted lspec_core/**/*.py module beside it (bytecode caches skipped), CRLF
-    read as LF with stable relative names. Only existing sources are hashed, so
-    a standalone temp checker and a no-__file__ hook fall back cleanly."""
-    f = globals().get("__file__")
-    p = os.path.abspath(f) if f else os.path.abspath("lspec.py")
-    base = os.path.dirname(p)
-    if os.path.basename(base) == "lspec_core" and os.path.isfile(
-        os.path.join(os.path.dirname(base), "lspec.py")
-    ):
-        p = os.path.join(os.path.dirname(base), "lspec.py")
-        base = os.path.dirname(p)
-    package = os.path.join(base, "lspec_core")
-    sources = []
-    if os.path.isfile(p):
-        sources.append(("lspec.py", p))
-    if os.path.isdir(package):
-        for root, dirs, files in os.walk(package):
-            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
-            for name in sorted(files):
-                if name.endswith(".py"):
-                    full = os.path.join(root, name)
-                    sources.append((posix(os.path.relpath(full, base)), full))
-    sources.sort()
-    digest_ = hashlib.sha256()
-    for name, full in sources:
-        digest_.update(name.encode("utf-8"))
-        digest_.update(b"\0")
-        digest_.update(_source_bytes(full))
-        digest_.update(b"\0")
-    return digest_.hexdigest()
 
 
 def parser_tag():
@@ -6394,41 +6351,6 @@ def attribution_failure(path, raw):
         f'this copy came from; the source itself omits " @ COMMIT"); attribution and license '
         f"travel with every copy (live-spec.html#dl-attribution)"
     )
-
-
-def tool_root():
-    """The directory holding this instance's tool set (lspec.py, lspec_core/,
-    util/, models/, hooks/). A hook may load a bytecode-cached copy under
-    .git; LSPEC_TOOL_ROOT names the repository root so __file__-relative
-    lookups still resolve there."""
-    return os.environ.get("LSPEC_TOOL_ROOT") or os.path.dirname(launcher_path())
-
-
-def required_tooling():
-    """The instance's required files, directories and Python libraries, from
-    util/required.json beside this tool: one declaration for checks, copies,
-    imports and the one-command seeder. None means the set is not carried."""
-    # A hook executes HEAD:lspec.py with no __file__; its working repository
-    # root is then the tool's directory for this read.
-    path = os.path.join(tool_root(), "util", "required.json")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if (
-        not isinstance(data.get("files"), list)
-        or not isinstance(data.get("directories"), list)
-        or not isinstance(data.get("python_libraries"), dict)
-    ):
-        return None
-    return data
-
-
-REQUIRED_TOOLING = required_tooling()
-TOOLSET_FILES = tuple(
-    name for name in (REQUIRED_TOOLING or {}).get("files", []) if name != "lspec.py"
-)
 
 
 def _toolset_package_modules(col, root):
@@ -11288,14 +11210,6 @@ def file_sha256(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest_.update(chunk)
     return digest_.hexdigest()
-
-
-def checker_sha256():
-    """The checker's identity for the receipt: the complete tool source set
-    (lspec.py plus lspec_core/**/*.py) with CRLF read as LF and stable
-    relative names, so a Windows checkout or an editor's save matches the
-    staged blobs and any package module change invalidates the receipt."""
-    return tool_source_sha256()
 
 
 def index_sha256():

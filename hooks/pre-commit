@@ -117,7 +117,9 @@ if ! command -v lspec_python >/dev/null 2>&1; then
 fi
 py=$(lspec_python)
 LSPEC_TOOL_ROOT="$root" "$py" -c '
-import importlib.util, runpy, sys
+import importlib.util, os, runpy, sys
+cwd = os.getcwd()
+sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
 p = sys.argv[1]
 s = importlib.util.spec_from_file_location("lspec_tool", p)
 m = importlib.util.module_from_spec(s)

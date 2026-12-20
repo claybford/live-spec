@@ -2623,11 +2623,7 @@ class N(unittest.TestCase):
                 )
                 lspec.flush_baselines()
             self.assertEqual(
-                [
-                    os.path.basename(w)
-                    for w in writes
-                    if os.path.basename(w) == "history.json"
-                ],
+                [os.path.basename(w) for w in writes if os.path.basename(w) == "history.json"],
                 ["history.json"],
             )
             self.assertEqual(len(lspec.read_state("history.json")["baselines"]), 2)
@@ -5051,6 +5047,7 @@ print(json.dumps({"rc": rc, "out": out.getvalue() + err.getvalue(), "calls": cal
             calls, again = self.git_calls(lambda: lspec._repo_facts(d))
         self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
         self.assertEqual(again, facts)
+
 
 
 class ParallelRefReadMemo(unittest.TestCase):
@@ -7852,9 +7849,7 @@ print(json.dumps(result, sort_keys=True))
             raw_key = lspec._index_raw_key(object_env, index_path, current_fp)
             identity = key[3]
             self.assertTrue(identity.startswith("content:"))
-            tree_key = lspec._write_tree_persistent_key(
-                object_env, index_path, identity
-            )
+            tree_key = lspec._write_tree_persistent_key(object_env, index_path, identity)
         path = state_file(d, "merge.json")
         valid = json.loads(path.read_text(encoding="utf-8"))
         self.assertIn(raw_key, valid[lspec._INDEX_RAW_SECTION])
@@ -8206,7 +8201,9 @@ print(json.dumps(result, sort_keys=True))
             raw, fp2 = lspec.index_bytes(d)
             self.assertEqual(fp, fp2)
             raw_key = lspec._index_raw_key(object_env, index_path, fp)
-            tree_key = lspec._write_tree_persistent_key(object_env, index_path, key[3])
+            tree_key = lspec._write_tree_persistent_key(
+                object_env, index_path, key[3]
+            )
             lspec.forget_history()
         sentinel_key = lspec._persistent_merge_key(
             lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
@@ -8539,17 +8536,13 @@ print(json.dumps({
             Path(d, "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             sh("git", "add", "run.sh", cwd=d)
             sh("git", "update-index", "--chmod=+x", "run.sh", cwd=d)
-            link_oid = (
-                subprocess.run(
-                    ["git", "hash-object", "-w", "--stdin"],
-                    input=b"a.txt",
-                    cwd=d,
-                    capture_output=True,
-                    check=True,
-                )
-                .stdout.decode()
-                .strip()
-            )
+            link_oid = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                input=b"a.txt",
+                cwd=d,
+                capture_output=True,
+                check=True,
+            ).stdout.decode().strip()
             sh(
                 "git",
                 "update-index",
@@ -8703,7 +8696,9 @@ print(json.dumps({
             extended_v2 = bytearray(data[:-20])
             flags_at = 12 + 40 + 20
             flags = int.from_bytes(extended_v2[flags_at : flags_at + 2], "big")
-            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(2, "big")
+            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(
+                2, "big"
+            )
             self.assertIsNone(lspec._parse_git_index(resign(bytes(extended_v2)), 20))
             body = data[:-20]
             self.assertIsNone(
@@ -9546,9 +9541,7 @@ class RevisionRegressions(unittest.TestCase):
                     lspec.subprocess, "run", side_effect=fake_run
                 ), mock.patch.object(
                     lspec, "_load_geometry_facts", return_value=None
-                ), mock.patch.object(
-                    lspec, "_store_geometry_facts"
-                ):
+                ), mock.patch.object(lspec, "_store_geometry_facts"):
                     self.assertEqual(lspec.head_status(), expected)
 
     def test_subject_types_from_subject_line_only(self):
@@ -28892,6 +28885,45 @@ class HookLauncherFallback(unittest.TestCase):
         blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
         self.assertTrue(Path(gitdir, "lspec-%s.py" % blob).is_file())
         self.assertEqual(list(Path(gitdir).glob("lspec-%s-*" % blob)), [])
+
+
+    def test_cached_launcher_without_package_does_not_import_working_tree(self):
+        """A hook loader runs the cached launcher with cwd removed from
+        sys.path, so a missing cached package fails instead of silently
+        importing a working-tree lspec_core."""
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        os.makedirs(os.path.join(repo, "lspec_core"))
+        sentinel = os.path.join(repo, "imported")
+        Path(repo, "lspec_core", "__init__.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({sentinel!r}).write_text('imported', encoding='utf-8')\n"
+            "def main(argv):\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, ignore_errors=True)
+        launcher = os.path.join(cache, "lspec.py")
+        shutil.copy2(os.path.join(self.HOOKS, "..", "lspec.py"), launcher)
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        for hook in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
+            with self.subTest(hook=hook):
+                text = (self.HOOKS / hook).read_text(encoding="utf-8")
+                marker = '"$py" -c \''
+                start = text.index(marker) + len(marker)
+                end = text.index("\n' \"$tool\"", start)
+                script = text[start:end]
+                result = subprocess.run(
+                    [sys.executable, "-c", script, launcher, "hook", hook],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(os.path.exists(sentinel))
 
 
 class ConfigSnapshotPersistence(unittest.TestCase):

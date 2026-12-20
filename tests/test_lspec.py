@@ -940,7 +940,7 @@ class SubprocessTrace(unittest.TestCase):
     def test_write_failure_does_not_change_result(self):
         self.enable()
         code = "import sys; sys.stdout.write('OK'); sys.exit(6)"
-        with mock.patch.object(lspec, "_trace_append", side_effect=OSError("disk")):
+        with mock.patch("lspec_core.trace._trace_append", side_effect=OSError("disk")):
             r = subprocess.run(
                 [sys.executable, "-c", code], capture_output=True, text=True
             )

@@ -4266,6 +4266,110 @@ class DiscoveryMemo(unittest.TestCase):
         self.assertEqual(self.bundle_calls(calls), [])
         self.assertTrue(any(c[:1] == ["config"] for c in calls), calls)
 
+    def test_default_hooks_path_reused_when_snapshot_watched_files_differ(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            facts = lspec._repo_facts(d)
+            snap = lspec._config_snapshot()
+            self.assertNotIn(("core", "", "hookspath"), snap["values"])
+            self.assertEqual(facts["hooks"], facts["common"].rstrip("/") + "/hooks")
+            snap["files"] = list(snap["files"]) + [
+                (os.path.abspath(os.path.join(d, "extra-gitconfig-origin")), None)
+            ]
+            self.assertNotEqual(facts["hooks_config_fp"], tuple(snap["files"]))
+            lspec._GIT_PATHS.clear()
+            calls, got = self.git_calls(lambda: lspec._git_path_raw("hooks"))
+        self.assertEqual(got, (0, facts["hooks"] + "\n", ""))
+        self.assertEqual(
+            self.count(
+                calls,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks",
+            ),
+            0,
+        )
+
+    def test_configured_hooks_path_keeps_exact_fingerprint_behavior(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "config", "core.hooksPath", "custom-hooks", cwd=d)
+        expected = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            facts = lspec._repo_facts(d)
+            snap = lspec._config_snapshot()
+            self.assertIn(("core", "", "hookspath"), snap["values"])
+            calls, got = self.git_calls(lambda: lspec._git_path_raw("hooks"))
+            self.assertEqual(got[1].strip(), expected)
+            self.assertEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "hooks",
+                ),
+                0,
+            )
+            snap["files"] = list(snap["files"]) + [
+                (os.path.abspath(os.path.join(d, "extra-gitconfig-origin")), None)
+            ]
+            self.assertNotEqual(facts["hooks_config_fp"], tuple(snap["files"]))
+            lspec._GIT_PATHS.clear()
+            calls, got = self.git_calls(lambda: lspec._git_path_raw("hooks"))
+            self.assertEqual(got[1].strip(), expected)
+            self.assertEqual(
+                self.count(
+                    calls,
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "hooks",
+                ),
+                1,
+            )
+
+    def test_default_hooks_path_reuse_falls_back_for_stale_facts(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        expected = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "hooks", cwd=d
+        ).strip()
+        with self.in_repo(d):
+            lspec.forget_discovery()
+            facts = lspec._repo_facts(d)
+            snap = lspec._config_snapshot()
+            self.assertNotIn(("core", "", "hookspath"), snap["values"])
+            snap["files"] = list(snap["files"]) + [
+                (os.path.abspath(os.path.join(d, "extra-gitconfig-origin")), None)
+            ]
+            stale = dict(facts)
+            stale["hooks"] = os.path.abspath(os.path.join(d, "stale-hooks"))
+            self.assertNotEqual(stale["hooks"], stale["common"].rstrip("/") + "/hooks")
+            for key, value in list(lspec._REPO_FACTS.items()):
+                if value is facts:
+                    lspec._REPO_FACTS[key] = stale
+            lspec._GIT_PATHS.clear()
+            calls, got = self.git_calls(lambda: lspec._git_path_raw("hooks"))
+        self.assertEqual(got[0], 0)
+        self.assertEqual(got[1].strip(), expected)
+        self.assertEqual(
+            self.count(
+                calls,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks",
+            ),
+            1,
+        )
+
     def test_forget_discovery_clears_bundled_repository_facts(self):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)

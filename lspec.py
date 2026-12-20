@@ -874,8 +874,10 @@ def _git_path_raw(name, cwd=None):
     """One resolved `--git-path NAME` as (returncode, stdout, stderr), memoized
     per cwd, environment and current config generation. A failed resolution or
     an unreadable config listing is never cached. The hooks path is reused from
-    the bundled repository facts while the same config files are unchanged; a
-    bare, unborn or partial discovery falls back to the single-purpose query."""
+    the bundled repository facts while the same config files are unchanged, or
+    while the config snapshot leaves core.hooksPath unset and the bundled path
+    is the default `<common>/hooks`; a bare, unborn or partial discovery falls
+    back to the single-purpose query."""
     gen = _config_generation()
     target = os.path.abspath(cwd) if cwd else os.getcwd()
     env = _repo_env_tag()
@@ -887,11 +889,21 @@ def _git_path_raw(name, cwd=None):
         if (
             name == "hooks"
             and isinstance(snap, dict)
-            and "files" in snap
             and facts is not None
             and facts.get("hooks")
-            and facts.get("hooks_config_fp") is not None
-            and facts.get("hooks_config_fp") == tuple(snap["files"])
+            and (
+                (
+                    "files" in snap
+                    and facts.get("hooks_config_fp") is not None
+                    and facts.get("hooks_config_fp") == tuple(snap["files"])
+                )
+                or (
+                    isinstance(snap.get("values"), dict)
+                    and ("core", "", "hookspath") not in snap["values"]
+                    and facts.get("common")
+                    and facts["hooks"] == facts["common"].rstrip("/") + "/hooks"
+                )
+            )
         ):
             cached = (0, facts["hooks"] + "\n", "")
             _GIT_PATHS[key] = cached

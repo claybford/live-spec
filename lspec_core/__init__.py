@@ -7015,12 +7015,23 @@ def toolset_failures(col):
     for name in TOOLSET_FILES:
         if not at(os.path.join(root, name)):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")
-    for name in ("lspec_core/__init__.py", "lspec_core/.gitignore"):
+    package_modules = {"lspec_core/__init__.py"}
+    tool_base = tool_root()
+    for dirpath, dirnames, filenames in os.walk(os.path.join(tool_base, "lspec_core")):
+        dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+        for filename in filenames:
+            if filename.endswith(".py"):
+                full = os.path.join(dirpath, filename)
+                package_modules.add(posix(os.path.relpath(full, tool_base)))
+    for name in sorted(package_modules) + ["lspec_core/.gitignore"]:
         if not at(os.path.join(root, *name.split("/"))):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")
     for name in GATE_HOOKS + ("post-commit",):
         if not at(os.path.join(root, "hooks", name)):
             out.append(f"[toolset] hooks/{name} is missing — {hint}")
+    # The four hooks load this shared helper; it is carried with the hook set.
+    if not at(os.path.join(root, "hooks", "lspec-hook-cache.py")):
+        out.append(f"[toolset] hooks/lspec-hook-cache.py is missing — {hint}")
     # The four hooks source this selector; it is carried with the hook set.
     if not at(os.path.join(root, "hooks", "python.sh")):
         out.append(f"[toolset] hooks/python.sh is missing — {hint}")
@@ -13464,6 +13475,11 @@ def missing_hooks():
     """Gate hooks not installed, or installed from an older lspec."""
     hooks = git_abs_path("hooks")
     out = []
+    helper_paths = [os.path.join(hooks, "lspec-hook-cache.py")]
+    root = repo_root()
+    if root:
+        helper_paths.append(os.path.join(root, "hooks", "lspec-hook-cache.py"))
+    helper_present = any(os.path.isfile(path) for path in helper_paths)
     for name in GATE_HOOKS:
         try:
             with open(
@@ -13475,7 +13491,8 @@ def missing_hooks():
         if (
             "hook " + name not in text
             or "hooks/python.sh" not in text
-            or "lspec_core/__init__.py" not in text
+            or "lspec-hook-cache.py" not in text
+            or not helper_present
         ):
             out.append(name)
     return out
@@ -15157,6 +15174,20 @@ def install_hooks(dest):
             except OSError:
                 continue
         installed.append(name)
+    # The shared helper travels beside the hooks and is found relative to the
+    # installed hook or the instance's hooks/ directory.
+    helper_src = os.path.join(dest, "hooks", "lspec-hook-cache.py")
+    if os.path.isfile(helper_src):
+        helper_dst = os.path.join(hooks, "lspec-hook-cache.py")
+        try:
+            if os.path.lexists(helper_dst):
+                os.remove(helper_dst)
+            os.symlink(os.path.relpath(helper_src, hooks), helper_dst)
+        except OSError:
+            try:
+                shutil.copy(helper_src, helper_dst)
+            except OSError:
+                pass
     return installed
 
 

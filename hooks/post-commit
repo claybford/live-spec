@@ -4,18 +4,17 @@
 # lspec post-commit: list files still uncommitted after this commit; print
 # nothing when there are none. The commit already succeeded. Uses the
 # committed checker, so working-tree edits to lspec.py cannot change it.
-# One rev-parse supplies the paths, the committed checker's launcher and
-# package blobs and the repository geometry Python would otherwise query
-# again. The package cache directory is keyed by both blobs. A partial
-# repository or an old revision without lspec_core fails the combined query;
-# fall back to the launcher query with no hook facts so Python performs its
-# normal discovery, and the legacy single-file cache runs when no package
-# exists.
+# One rev-parse supplies the paths, the committed launcher blob, the
+# lspec_core tree id and the repository geometry Python would otherwise query
+# again. The shared helper verifies or materializes the package cache against
+# HEAD before importing the launcher. A partial repository or an old revision
+# without lspec_core fails the combined query; fall back to the launcher query
+# with no hook facts so Python performs its normal discovery, and the legacy
+# single-file cache runs when no package exists.
 NL='
 '
 hook_facts=0
-coreblob=""
-if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index HEAD:lspec.py HEAD:lspec_core/__init__.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index HEAD:lspec.py HEAD:lspec_core --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -24,7 +23,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
-  coreblob=${rest%%"$NL"*}
+  pkg_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   shallow=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
@@ -39,7 +38,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   head_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   short=${rest%%"$NL"*}
-  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$coreblob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
+  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$pkg_tree" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
     hook_facts=1
     export LSPEC_HOOK_FACTS=1
     export LSPEC_HOOK_ROOT="$root"
@@ -59,39 +58,17 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
 fi
 if [ "$hook_facts" = 0 ]; then
   unset LSPEC_HOOK_FACTS LSPEC_HOOK_ROOT LSPEC_HOOK_GITDIR LSPEC_HOOK_SHALLOW LSPEC_HOOK_COMMON LSPEC_HOOK_OBJECT_FORMAT LSPEC_HOOK_HOOKS LSPEC_HOOK_HEAD LSPEC_HOOK_HEAD_TREE LSPEC_HOOK_SHORT LSPEC_HOOK_INDEX
-  rev=$(git rev-parse --show-toplevel --absolute-git-dir HEAD:lspec.py) || exit 0
+  rev=$(git rev-parse --show-toplevel --absolute-git-dir --show-object-format HEAD:lspec.py) || exit 0
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
+  objfmt=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
-  coreblob=$(git rev-parse --verify --quiet HEAD:lspec_core/__init__.py) || coreblob=""
-fi
-if [ -n "$coreblob" ]; then
-  cache="$gitdir/lspec-$blob-$coreblob"
-  core="$cache/lspec_core/__init__.py"
-  if [ ! -f "$core" ]; then
-    mkdir -p "$cache/lspec_core"
-    tmp="$core.$$"
-    git show HEAD:lspec_core/__init__.py > "$tmp" 2>/dev/null || exit 0
-    mv -f "$tmp" "$core" 2>/dev/null || true
-  fi
-  launcher="$cache/lspec.py"
-  if [ ! -f "$launcher" ]; then
-    mkdir -p "$cache"
-    tmp="$launcher.$$"
-    git show HEAD:lspec.py > "$tmp" 2>/dev/null || exit 0
-    mv -f "$tmp" "$launcher" 2>/dev/null || launcher="$tmp"
-  fi
-  tool="$launcher"
-else
-  cache="$gitdir/lspec-$blob.py"
-  if [ ! -f "$cache" ]; then
-    tmp="$cache.$$.py"
-    git show HEAD:lspec.py > "$tmp" 2>/dev/null || exit 0
-    mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
-  fi
-  tool="$cache"
+  pkg_tree=""
+  index=""
+  head_tree=""
 fi
 cd "$root" || exit 0
 if [ -f "$root/hooks/python.sh" ]; then
@@ -110,23 +87,31 @@ if ! command -v lspec_python >/dev/null 2>&1; then
   }
 fi
 py=$(lspec_python)
+hook_dir=${0%/*}
+if [ "$hook_dir" = "$0" ]; then hook_dir=.; fi
+helper="$hook_dir/lspec-hook-cache.py"
+if [ ! -f "$helper" ]; then
+  helper="$root/hooks/lspec-hook-cache.py"
+fi
+if [ ! -f "$helper" ]; then
+  exit 0
+fi
 # Preserve Git's selected index, including linked-worktree/alternate indexes.
 LSPEC_TOOL_ROOT="$root" "$py" -c '
-import importlib.util, os, runpy, sys
+import importlib.util, os, sys
 cwd = os.getcwd()
 sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
 p = sys.argv[1]
-s = importlib.util.spec_from_file_location("lspec_tool", p)
-m = importlib.util.module_from_spec(s)
-s.loader.exec_module(m)
-a = ["lspec.py"] + sys.argv[2:]
-sys.argv = a
-f = getattr(m, "main", None)
-if f is None:
-    runpy.run_path(p, run_name="__main__")
-else:
-    raise SystemExit(f(a))
-' "$tool" check --clean || true
+write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    s = importlib.util.spec_from_file_location("lspec_hook_cache", p)
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+finally:
+    sys.dont_write_bytecode = write_bytecode
+raise SystemExit(m.run(sys.argv[2:]))
+' "$helper" head "$root" "$gitdir" "$index" "$objfmt" "$blob" "$pkg_tree" "$head_tree" check --clean || true
 # Embed the passages this commit changed, so lspec find answers at once
 # (live-spec.html#dl-find). Detached: the commit never waits on it. lspec.py
 # runs it under .venv when the selected Python lacks numpy, and skips without one.

@@ -34,7 +34,9 @@ better.
   pattern to a new domain.
 - **`lspec.py`**, **`lspec_core/`** and **`hooks/`** — maintenance automation (Python standard
   library only, except `find`): a validator, a commit gate that asks each commit
-  the questions the protocol says to ask, git hooks that hold it to its answers,
+  the questions the protocol says to ask, git hooks that hold it to its answers
+  (sharing `hooks/lspec-hook-cache.py`, which verifies and caches the staged or
+  committed package under `.git/lspec-pkg-v2-*`),
   the verbs that move content between repositories (`import`, `export`,
   `graduate`, `copy`), and `find`, which matches a question main gives no
   direction for against the supporting specs' passages and points a session to

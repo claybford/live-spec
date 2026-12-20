@@ -12,9 +12,11 @@ Tiers (LSPEC_TIER, default all; `tests/run.py` shards them across processes):
 import argparse
 import ast
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import html
+import importlib.util
 import io
 import json
 import marshal
@@ -25,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -86,10 +89,13 @@ def needs_git():
 class Guards(unittest.TestCase):
     """The suite's own hygiene, checked mechanically (A3)."""
 
+    ROOT = Path(lspec.__file__).parent
+    PACKAGE_SOURCES = tuple(sorted((ROOT / "lspec_core").rglob("*.py")))
     SOURCES = (
         Path(__file__),
         Path(lspec.__file__),
-        Path(lspec.__file__).with_name("lspec_core") / "__init__.py",
+        *PACKAGE_SOURCES,
+        ROOT / "hooks" / "lspec-hook-cache.py",
     )
 
     def test_every_open_is_a_context_manager(self):
@@ -121,7 +127,8 @@ class Guards(unittest.TestCase):
         the file silently replaces the first (CONFIRMED_RE, 2026-11-04)."""
         for src in (
             Path(lspec.__file__),
-            Path(lspec.__file__).with_name("lspec_core") / "__init__.py",
+            *self.PACKAGE_SOURCES,
+            self.ROOT / "hooks" / "lspec-hook-cache.py",
         ):
             tree = ast.parse(src.read_text(encoding="utf-8"))
             seen, twice = {}, []
@@ -2026,6 +2033,7 @@ class C(unittest.TestCase):
         for name in lspec.GATE_HOOKS + ("post-commit",):
             files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
         files["hooks/python.sh"] = "#!/bin/sh\n"
+        files["hooks/lspec-hook-cache.py"] = "# helper\n"
         rc, out = run(files=files)
         self.assertEqual(rc, 1, out)
         self.assertIn("[toolset] lspec_core/.gitignore is missing beside lspec.py", out)
@@ -2054,9 +2062,56 @@ class C(unittest.TestCase):
         for name in lspec.GATE_HOOKS + ("post-commit",):
             files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
         files["hooks/python.sh"] = "#!/bin/sh\n"
+        files["hooks/lspec-hook-cache.py"] = "# helper\n"
         rc, out = run(files=files)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("[toolset]", out)
+
+    def test_toolset_checks_nested_package_modules_and_hook_helper(self):
+        tool = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tool, True)
+        Path(tool, "lspec_core", "nested").mkdir(parents=True)
+        Path(tool, "lspec_core", "__init__.py").write_text("# package\n")
+        Path(tool, "lspec_core", "nested", "extra.py").write_text("x = 1\n")
+        inst = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, inst, True)
+        for name in lspec.TOOLSET_FILES:
+            path = Path(inst, *name.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
+        Path(inst, "lspec.py").write_text("# tool\n")
+        Path(inst, "lspec_core").mkdir()
+        Path(inst, "lspec_core", "__init__.py").write_text("# package\n")
+        Path(inst, "lspec_core", ".gitignore").write_text("__pycache__/\n")
+        for name in lspec.GATE_HOOKS + ("post-commit",):
+            path = Path(inst, "hooks", name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+        Path(inst, "hooks", "python.sh").write_text("#!/bin/sh\n")
+        Path(inst, "hooks", "lspec-hook-cache.py").write_text("# helper\n")
+        for name in lspec.MODEL_PINS:
+            path = Path(inst, lspec.MODEL_DIR, lspec.MODEL_NAME, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+        fake = type(
+            "FakeCol",
+            (),
+            {
+                "main": os.path.join(inst, "main.html"),
+                "_exists": staticmethod(os.path.exists),
+            },
+        )()
+        with mock.patch.object(lspec, "tool_root", return_value=tool):
+            out = "\n".join(lspec.toolset_failures(fake))
+            self.assertIn(
+                "[toolset] lspec_core/nested/extra.py is missing beside lspec.py",
+                out,
+            )
+            Path(inst, "lspec_core", "nested").mkdir()
+            Path(inst, "lspec_core", "nested", "extra.py").write_text("x = 1\n")
+            Path(inst, "hooks", "lspec-hook-cache.py").unlink()
+            out = "\n".join(lspec.toolset_failures(fake))
+            self.assertIn("[toolset] hooks/lspec-hook-cache.py is missing", out)
 
 
 class Utilities(unittest.TestCase):
@@ -2103,6 +2158,8 @@ class Utilities(unittest.TestCase):
             for name in lspec.GATE_HOOKS + ("post-commit",):
                 self.assertTrue((dest / ".git" / "hooks" / name).exists(), name)
             self.assertTrue((dest / "hooks" / "python.sh").exists())
+            self.assertTrue((dest / "hooks" / "lspec-hook-cache.py").exists())
+            self.assertTrue((dest / ".git" / "hooks" / "lspec-hook-cache.py").exists())
             self.assertFalse(Path(dest, ".venv").exists())
 
     def test_shape_prints_the_same_collection_map_data(self):
@@ -10362,6 +10419,10 @@ class HookMessagePath(unittest.TestCase):
         sh("git", "init", "-q", cwd=d)
         os.makedirs(os.path.join(d, "hooks"))
         shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        shutil.copy2(
+            self.HOOKS / "lspec-hook-cache.py",
+            os.path.join(d, "hooks", "lspec-hook-cache.py"),
+        )
         for name in ("prepare-commit-msg", "commit-msg"):
             shutil.copy2(self.HOOKS / name, os.path.join(d, "hooks", name))
         # The real tool is not needed: it only has to show what the hook passed.
@@ -10374,11 +10435,19 @@ class HookMessagePath(unittest.TestCase):
             "        json.dump(argv[1:], f)\n"
             "    return 0\n"
         )
-        os.makedirs(os.path.join(d, "lspec_core"))
+        os.makedirs(os.path.join(d, "lspec_core", "nested"))
         Path(d, "lspec_core", "__init__.py").write_text("# package marker\n")
+        Path(d, "lspec_core", "nested", "extra.py").write_text("# extra\n")
         # The hooks load the staged checker blobs, so the recording stub must
         # exist in the index, not only on disk.
-        sh("git", "add", "lspec.py", "lspec_core/__init__.py", cwd=d)
+        sh(
+            "git",
+            "add",
+            "lspec.py",
+            "lspec_core/__init__.py",
+            "lspec_core/nested/extra.py",
+            cwd=d,
+        )
         sh(
             "git",
             "-c",
@@ -10454,6 +10523,10 @@ class HookIntegration(unittest.TestCase):
             os.path.join(self.HOOKS, "python.sh"),
             os.path.join(d, "hooks", "python.sh"),
         )
+        shutil.copy2(
+            os.path.join(self.HOOKS, "lspec-hook-cache.py"),
+            os.path.join(d, "hooks", "lspec-hook-cache.py"),
+        )
         for n in names:
             dst = os.path.join(d, ".git", "hooks", n)
             shutil.copy2(os.path.join(self.HOOKS, n), os.path.join(d, "hooks", n))
@@ -10481,6 +10554,10 @@ class HookIntegration(unittest.TestCase):
         shutil.copy2(
             os.path.join(self.HOOKS, "post-commit"),
             os.path.join(d, "hooks", "post-commit"),
+        )
+        shutil.copy2(
+            os.path.join(self.HOOKS, "lspec-hook-cache.py"),
+            os.path.join(d, "hooks", "lspec-hook-cache.py"),
         )
         for name, text in (
             ("lspec.css", "body{}\n"),
@@ -10702,14 +10779,16 @@ class HookIntegration(unittest.TestCase):
         self.assertNotIn("lspec_python: not found", result.stdout + result.stderr)
 
     def test_hook_reuses_a_blob_keyed_tool_copy(self):
-        """The hooks share one blob-keyed package directory, so Python's
+        """The hooks share one tree-keyed package directory, so Python's
         bytecode cache survives across them and across commits; working-tree
         edits after staging never alter the staged hook bytes."""
         d = self.hrepo()
         gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
         blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
         coreblob = sh("git", "rev-parse", ":lspec_core/__init__.py", cwd=d).strip()
-        cache = Path(gitdir, "lspec-%s-%s" % (blob, coreblob))
+        caches = list(Path(gitdir).glob("lspec-pkg-v2-*"))
+        self.assertEqual(len(caches), 1, caches)
+        cache = caches[0]
         self.assertTrue((cache / "lspec.py").is_file())
         self.assertEqual(
             (cache / "lspec.py").read_text(encoding="utf-8"),
@@ -10720,6 +10799,7 @@ class HookIntegration(unittest.TestCase):
             (cache / "lspec_core" / "__init__.py").read_text(encoding="utf-8"),
             sh("git", "show", ":lspec_core/__init__.py", cwd=d),
         )
+        self.assertFalse(Path(gitdir, "lspec-%s-%s" % (blob, coreblob)).exists())
         self.assertFalse(Path(gitdir, "lspec-%s.py" % blob).exists())
         before_launcher = (cache / "lspec.py").stat().st_mtime_ns
         before_core = (cache / "lspec_core" / "__init__.py").stat().st_mtime_ns
@@ -11386,6 +11466,151 @@ class HookIntegration(unittest.TestCase):
         )
         r = self.gcommit(c, "review: main.html#claim")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+    def _measured_commit(self, d, subject, old, new):
+        edit(d, "motor.html", old, new)
+        sh("git", "add", "--", "motor.html", cwd=d)
+        settle(d, subject, body=None)
+        trace = os.path.join(self.track(tempfile.mkdtemp()), "trace.json")
+        env = dict(os.environ, GIT_TRACE2_EVENT=trace, LSPEC_NO_WARM="1")
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "--no-edit",
+                "-m",
+                subject,
+            ],
+            cwd=d,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return _git_trace_starts(trace)
+
+    def _clear_package_caches(self, d):
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        for path in Path(gitdir).glob("lspec-pkg-v2-*"):
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    def test_hook_cache_process_counts_warm_four_cold_five_v2(self):
+        """The hook-cache layer runs four combined hook queries on a warm full
+        gated commit and adds one cold cat-file batch (five total); lspec's own
+        write-tree/status and Git's maintenance are unchanged between the two."""
+        d = self.hrepo()
+        self.install(d, "post-commit")
+        self._clear_package_caches(d)
+        cold = self._measured_commit(
+            d, "docs: cold process count", "120 kW", "105 kW"
+        )
+        warm = self._measured_commit(
+            d, "docs: warm process count", "105 kW", "95 kW"
+        )
+        cold_combined = [a for a in cold if _is_combined_hook_query(a)]
+        warm_combined = [a for a in warm if _is_combined_hook_query(a)]
+        cold_fetch = [a for a in cold if _is_hook_cache_fetch(a)]
+        warm_fetch = [a for a in warm if _is_hook_cache_fetch(a)]
+        self.assertEqual(len(cold_combined), 4, cold)
+        self.assertEqual(len(warm_combined), 4, warm)
+        self.assertEqual(
+            [_is_hook_cache_fetch(a) for a in cold_fetch], ["cat-file"]
+        )
+        self.assertEqual(warm_fetch, [])
+        self.assertEqual(len(cold_combined) + len(cold_fetch), 5)
+        self.assertEqual(len(warm_combined) + len(warm_fetch), 4)
+
+        def other(starts, subject):
+            return [
+                a
+                for a in starts
+                if not _is_combined_hook_query(a)
+                and not _is_hook_cache_fetch(a)
+                and subject not in a
+            ]
+
+        self.assertEqual(
+            other(cold, "docs: cold process count"),
+            other(warm, "docs: warm process count"),
+        )
+        self.assertFalse(
+            any(
+                "--prefix=" in arg
+                for starts in (cold, warm)
+                for a in starts
+                for arg in a
+            )
+        )
+
+    def test_index_v4_fallback_process_count_is_explicit(self):
+        """A v4 index cannot be parsed directly, so each staged hook falls back
+        to one ls-files; cold adds one cat-file. Four ls-files appear here:
+        three from the staged hook helpers and one from the existing checker's
+        pre-commit index fallback. This is measured, not hidden."""
+        d = self.hrepo()
+        self.install(d, "post-commit")
+
+        def measured(subject, old, new):
+            edit(d, "motor.html", old, new)
+            sh("git", "add", "--", "motor.html", cwd=d)
+            result = subprocess.run(
+                ["git", "update-index", "--index-version", "4"],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                self.skipTest("git update-index --index-version 4 unavailable")
+            settle(d, subject, body=None)
+            trace = os.path.join(self.track(tempfile.mkdtemp()), "trace.json")
+            env = dict(os.environ, GIT_TRACE2_EVENT=trace, LSPEC_NO_WARM="1")
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "--allow-empty",
+                    "--no-edit",
+                    "-m",
+                    subject,
+                ],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return _git_trace_starts(trace)
+
+        self._clear_package_caches(d)
+        cold = measured("docs: v4 cold count", "120 kW", "105 kW")
+        warm = measured("docs: v4 warm count", "105 kW", "95 kW")
+        for starts, cold_run in ((cold, True), (warm, False)):
+            combined = [a for a in starts if _is_combined_hook_query(a)]
+            ls_files = [
+                a for a in starts if _is_hook_cache_fetch(a) == "ls-files"
+            ]
+            cat_file = [
+                a for a in starts if _is_hook_cache_fetch(a) == "cat-file"
+            ]
+            self.assertEqual(len(combined), 4, starts)
+            self.assertEqual(len(ls_files), 4, starts)
+            self.assertEqual(len(cat_file), 1 if cold_run else 0, starts)
+            self.assertFalse(
+                any(_is_hook_cache_fetch(a) in ("ls-tree", "show") for a in starts)
+            )
 
 
 # ------------------------------------------------- staged-tree fidelity
@@ -16806,6 +17031,10 @@ class StartHooks(unittest.TestCase):
         )
         for name in ("prepare-commit-msg", "commit-msg"):
             shutil.copy(os.path.join(HookIntegration.HOOKS, name), hooks / name)
+        shutil.copy(
+            os.path.join(HookIntegration.HOOKS, "lspec-hook-cache.py"),
+            hooks / "lspec-hook-cache.py",
+        )
         out = cli(d, "start")[1]
         self.assertIn("older lspec: pre-commit;", out)
         shutil.copy(
@@ -16815,7 +17044,7 @@ class StartHooks(unittest.TestCase):
         old_style = (
             (hooks / "pre-commit")
             .read_text(encoding="utf-8")
-            .replace("lspec_core/__init__.py", "checker")
+            .replace("lspec-hook-cache.py", "checker")
         )
         (hooks / "pre-commit").write_text(old_style)
         self.assertIn("older lspec: pre-commit", cli(d, "start")[1])
@@ -28803,6 +29032,10 @@ class HookLauncherFallback(unittest.TestCase):
         sh("git", "init", "-q", cwd=d)
         os.makedirs(os.path.join(d, "hooks"))
         shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        shutil.copy2(
+            self.HOOKS / "lspec-hook-cache.py",
+            os.path.join(d, "hooks", "lspec-hook-cache.py"),
+        )
         shutil.copy2(self.HOOKS / "pre-commit", os.path.join(d, "hooks", "pre-commit"))
         Path(d, "lspec.py").write_text(
             "import json, os, sys\n"
@@ -28844,6 +29077,10 @@ class HookLauncherFallback(unittest.TestCase):
         sh("git", "init", "-q", cwd=d)
         os.makedirs(os.path.join(d, "hooks"))
         shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        shutil.copy2(
+            self.HOOKS / "lspec-hook-cache.py",
+            os.path.join(d, "hooks", "lspec-hook-cache.py"),
+        )
         shutil.copy2(self.HOOKS / "pre-commit", os.path.join(d, "hooks", "pre-commit"))
         out = os.path.join(d, "args.json")
         Path(d, "lspec.py").write_text(
@@ -28906,17 +29143,21 @@ class HookLauncherFallback(unittest.TestCase):
         self.addCleanup(shutil.rmtree, cache, ignore_errors=True)
         launcher = os.path.join(cache, "lspec.py")
         shutil.copy2(os.path.join(self.HOOKS, "..", "lspec.py"), launcher)
+        helper = os.path.join(self.HOOKS, "lspec-hook-cache.py")
+        script = (
+            "import importlib.util, os, sys\n"
+            "cwd = os.getcwd()\n"
+            "s = importlib.util.spec_from_file_location('lspec_hook_cache', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(s)\n"
+            "s.loader.exec_module(m)\n"
+            "raise SystemExit(m._run_tool(sys.argv[2], sys.argv[3:]))\n"
+        )
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
         for hook in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
             with self.subTest(hook=hook):
-                text = (self.HOOKS / hook).read_text(encoding="utf-8")
-                marker = '"$py" -c \''
-                start = text.index(marker) + len(marker)
-                end = text.index("\n' \"$tool\"", start)
-                script = text[start:end]
                 result = subprocess.run(
-                    [sys.executable, "-c", script, launcher, "hook", hook],
+                    [sys.executable, "-c", script, helper, launcher, "hook", hook],
                     cwd=repo,
                     env=env,
                     capture_output=True,
@@ -28924,6 +29165,733 @@ class HookLauncherFallback(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(os.path.exists(sentinel))
+
+
+def _git_trace_starts(path):
+    starts = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "start" and isinstance(event.get("argv"), list):
+                starts.append(event["argv"])
+    return starts
+
+
+def _is_git_command(argv, *prefix):
+    if not argv or os.path.basename(argv[0]).lower() not in ("git", "git.exe"):
+        return False
+    return argv[1 : 1 + len(prefix)] == list(prefix)
+
+
+def _is_combined_hook_query(argv):
+    if not _is_git_command(argv, "rev-parse"):
+        return False
+    args = argv[1:]
+    return (
+        "--show-object-format" in args
+        and "--is-shallow-repository" in args
+        and "--path-format=absolute" in args
+        and "--git-path" in args
+        and any(arg in (":lspec.py", "HEAD:lspec.py") for arg in args)
+    )
+
+
+def _is_hook_cache_fetch(argv):
+    if _is_git_command(argv, "cat-file", "--batch"):
+        return "cat-file"
+    if _is_git_command(argv, "ls-files", "-s") and "--full-name" in argv:
+        return "ls-files"
+    if _is_git_command(argv, "ls-tree"):
+        return "ls-tree"
+    if _is_git_command(argv, "show"):
+        return "show"
+    return None
+
+
+class HookCacheV2(unittest.TestCase):
+    """The whole-package hook cache: index-derived tree identity, independent
+    verification, atomic publication, legacy/Phase 1 compatibility and explicit
+    index fallbacks."""
+
+    HOOKS = Path(__file__).resolve().parent.parent / "hooks"
+
+    def setUp(self):
+        needs_git()
+        self._cleanup = []
+
+    def tearDown(self):
+        for d in self._cleanup:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def track(self, d):
+        self._cleanup.append(d)
+        return d
+
+    def helper(self):
+        spec = importlib.util.spec_from_file_location(
+            "lspec_hook_cache_under_test", self.HOOKS / "lspec-hook-cache.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = previous
+        return module
+
+    def stub_launcher(self, with_package=True):
+        if not with_package:
+            return (
+                "import os\n"
+                "def main(argv):\n"
+                "    with open(os.environ['LSPEC_HOOK_OUT'], 'a', encoding='utf-8') as f:\n"
+                "        f.write('legacy:' + ','.join(argv[1:]) + '\\n')\n"
+                "    return 0\n"
+            )
+        return (
+            "import os, sys\n"
+            "_HERE = os.path.dirname(os.path.abspath(__file__))\n"
+            "while _HERE in sys.path:\n"
+            "    sys.path.remove(_HERE)\n"
+            "sys.path.insert(0, _HERE)\n"
+            "import lspec_core\n"
+            "def main(argv):\n"
+            "    with open(os.environ['LSPEC_HOOK_OUT'], 'a', encoding='utf-8') as f:\n"
+            "        f.write(lspec_core.MARKER + ':' + ','.join(argv[1:]) + '\\n')\n"
+            "    return 0\n"
+        )
+
+    def package_files(self, marker="v1", nested="nested", with_nested=True):
+        files = {
+            "lspec.py": self.stub_launcher(True),
+            "lspec_core/__init__.py": (
+                "from .nested import extra\nMARKER = %r + '+' + extra.MARKER\n" % marker
+                if with_nested
+                else "MARKER = %r\n" % marker
+            ),
+            "lspec_core/bin/tool.py": "# tool\n",
+        }
+        if with_nested:
+            files["lspec_core/nested/__init__.py"] = ""
+            files["lspec_core/nested/extra.py"] = "MARKER = %r\n" % nested
+        return files
+
+    def make_repo(self, files, executable=(), object_format="sha1", name=None):
+        base = self.track(tempfile.mkdtemp())
+        d = base if name is None else os.path.join(base, name)
+        if name is not None:
+            os.makedirs(d)
+        for rel, text in files.items():
+            path = Path(d, rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        for rel in executable:
+            os.chmod(os.path.join(d, rel), 0o755)
+        init = ["git", "init", "-q"]
+        if object_format != "sha1":
+            init.append("--object-format=" + object_format)
+        result = subprocess.run(init + [d], capture_output=True, text=True)
+        if result.returncode:
+            self.skipTest("git init --object-format=%s failed" % object_format)
+        return d
+
+    def install_hooks(
+        self,
+        d,
+        names=("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"),
+    ):
+        hooks = Path(d, "hooks")
+        hooks.mkdir(exist_ok=True)
+        for name in ("python.sh", "lspec-hook-cache.py"):
+            shutil.copy2(self.HOOKS / name, hooks / name)
+        for name in names:
+            shutil.copy2(self.HOOKS / name, hooks / name)
+            os.chmod(hooks / name, 0o755)
+
+    def git_state(self, d):
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        index = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "index", cwd=d
+        ).strip()
+        objfmt = sh("git", "rev-parse", "--show-object-format", cwd=d).strip()
+        return gitdir, index, objfmt
+
+    def hook_env(self, d, out, trace=None):
+        env = dict(
+            os.environ,
+            LSPEC_PYTHON=sys.executable,
+            LSPEC_HOOK_OUT=out,
+            LSPEC_NO_WARM="1",
+        )
+        if trace:
+            env["GIT_TRACE2_EVENT"] = trace
+        return env
+
+    def run_precommit(self, d, trace=None):
+        out = os.path.join(d, "hook-out.txt")
+        if os.path.exists(out):
+            os.unlink(out)
+        result = subprocess.run(
+            ["sh", os.path.join(d, "hooks", "pre-commit")],
+            cwd=d,
+            env=self.hook_env(d, out, trace),
+            capture_output=True,
+            text=True,
+        )
+        return result, out
+
+    def test_tree_identity_matches_git_write_tree_and_head_in_both_formats(self):
+        m = self.helper()
+        for fmt in ("sha1", "sha256"):
+            with self.subTest(object_format=fmt):
+                d = self.make_repo(
+                    self.package_files(),
+                    executable=("lspec_core/bin/tool.py",),
+                    object_format=fmt,
+                )
+                sh("git", "add", "-A", cwd=d)
+                gitdir, index, objfmt = self.git_state(d)
+                self.assertEqual(objfmt, fmt)
+                plan = m._staged_plan(d, gitdir, index, fmt)
+                self.assertEqual(plan["kind"], "package")
+                self.assertEqual(
+                    plan["tree_oid"].hex(),
+                    sh("git", "write-tree", "--prefix=lspec_core/", cwd=d).strip(),
+                )
+                modes = {rel: mode for rel, mode, _oid in plan["package_entries"]}
+                self.assertEqual(modes[b"bin/tool.py"], 0o100755)
+                self.assertEqual(modes[b"nested/extra.py"], 0o100644)
+                sh(
+                    "git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "docs: seed",
+                    cwd=d,
+                )
+                head_tree = sh("git", "rev-parse", "HEAD:lspec_core", cwd=d).strip()
+                self.assertEqual(plan["tree_oid"].hex(), head_tree)
+                head_root = sh("git", "rev-parse", "HEAD^{tree}", cwd=d).strip()
+                blob = sh("git", "rev-parse", "HEAD:lspec.py", cwd=d).strip()
+                head_plan = m._head_plan(
+                    d, gitdir, index, fmt, blob, head_tree, head_root
+                )
+                self.assertEqual(head_plan["tree_oid"].hex(), head_tree)
+                self.assertEqual(head_plan["key"], plan["key"])
+                tool = m._prepare(
+                    "head", d, gitdir, index, fmt, blob, head_tree, head_root
+                )
+                self.assertTrue(os.path.isfile(tool))
+                self.assertEqual(
+                    Path(tool).parent.name, "lspec-pkg-v2-" + plan["key"]
+                )
+
+    def test_unsupported_index_shapes_are_explicitly_rejected(self):
+        m = self.helper()
+
+        def index(version=2, ext=None):
+            body = b"DIRC" + version.to_bytes(4, "big") + (0).to_bytes(4, "big")
+            if ext is not None:
+                body += ext + (0).to_bytes(4, "big")
+            return body + hashlib.sha1(body).digest()
+
+        for ext in (b"link", b"sdir"):
+            with self.subTest(extension=ext):
+                with self.assertRaises(m._UnsupportedIndex):
+                    m.parse_index(index(2, ext), 20)
+        v4 = b"DIRC" + (4).to_bytes(4, "big") + (0).to_bytes(4, "big") + b"\0" * 20
+        with self.assertRaises(m._UnsupportedIndex):
+            m.parse_index(v4, 20)
+        with self.assertRaises(m._InvalidIndex):
+            m.parse_index(
+                b"DIRC" + (2).to_bytes(4, "big") + (0).to_bytes(4, "big") + b"\0" * 20,
+                20,
+            )
+
+    def test_staged_cache_materializes_verified_package_and_ignores_worktree(self):
+        d = self.make_repo(
+            self.package_files(), executable=("lspec_core/bin/tool.py",)
+        )
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        gitdir, index, objfmt = self.git_state(d)
+        m = self.helper()
+        plan = m._staged_plan(d, gitdir, index, objfmt)
+        cache = Path(plan["path"])
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(
+            [p.name for p in Path(gitdir).glob("lspec-pkg-v2-*")], [cache.name]
+        )
+        files = sorted(
+            p.relative_to(cache).as_posix()
+            for p in cache.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+        self.assertEqual(
+            files,
+            [
+                ".lspec-cache.json",
+                "lspec.py",
+                "lspec_core/__init__.py",
+                "lspec_core/bin/tool.py",
+                "lspec_core/nested/__init__.py",
+                "lspec_core/nested/extra.py",
+            ],
+        )
+        m._verify_package(
+            cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+        )
+        self.assertEqual(
+            (cache / "lspec_core" / "bin" / "tool.py").read_text(encoding="utf-8"),
+            "# tool\n",
+        )
+        if os.name != "nt":
+            self.assertTrue(
+                os.stat(cache / "lspec_core" / "bin" / "tool.py").st_mode & 0o111
+            )
+        Path(d, "lspec_core", "__init__.py").write_text(
+            "MARKER = 'worktree'\n", encoding="utf-8"
+        )
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = Path(out).read_text(encoding="utf-8")
+        self.assertIn("v1+nested:hook,pre-commit", text)
+        self.assertNotIn("worktree", text)
+
+    def test_tampered_missing_and_extra_cache_files_are_rejected(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        gitdir, index, objfmt = self.git_state(d)
+        m = self.helper()
+        plan = m._staged_plan(d, gitdir, index, objfmt)
+        cache = Path(plan["path"])
+
+        def verify():
+            m._verify_package(
+                cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+            )
+
+        verify()
+        target = cache / "lspec_core" / "nested" / "extra.py"
+        original = target.read_bytes()
+        tampered = b"MARKER = 'tampered'\n"
+        target.write_bytes(tampered)
+        with self.assertRaises(m.CacheError):
+            verify()
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertEqual(target.read_bytes(), tampered)
+        target.write_bytes(original)
+        verify()
+        target.unlink()
+        with self.assertRaises(m.CacheError):
+            verify()
+        target.write_bytes(original)
+        verify()
+        stray = cache / "lspec_core" / "stray.py"
+        stray.write_text("x = 1\n", encoding="utf-8")
+        with self.assertRaises(m.CacheError):
+            verify()
+        stray.unlink()
+        stray = cache / "stray"
+        stray.write_text("x\n", encoding="utf-8")
+        with self.assertRaises(m.CacheError):
+            verify()
+        stray.unlink()
+        launcher = cache / "lspec.py"
+        launcher_original = launcher.read_bytes()
+        launcher.write_bytes(launcher_original + b"\n")
+        with self.assertRaises(m.CacheError):
+            verify()
+        launcher.write_bytes(launcher_original)
+        manifest = cache / ".lspec-cache.json"
+        manifest_original = manifest.read_bytes()
+        base = json.loads(manifest_original)
+        for changes in (
+            {"entries": [dict(base["entries"][0], mode=0o100755 if base["entries"][0]["mode"] != 0o100755 else 0o100644)] + base["entries"][1:]},
+            {"entries": [dict(base["entries"][0], oid="0" * len(base["entries"][0]["oid"]))] + base["entries"][1:]},
+            {"tree_oid": "0" * len(base["tree_oid"])},
+            {"key": "0" * len(base["key"])},
+        ):
+            bad = dict(base, **changes)
+            manifest.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(m.CacheError):
+                verify()
+        manifest.write_bytes(manifest_original)
+        verify()
+
+    def test_stale_or_malicious_receipt_does_not_select_the_checker(self):
+        d = self.make_repo(self.package_files(marker="v1"))
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        gitdir, index, objfmt = self.git_state(d)
+        old = [p.name for p in Path(gitdir).glob("lspec-pkg-v2-*")]
+        self.assertEqual(len(old), 1)
+        Path(d, "lspec_core", "__init__.py").write_text(
+            "from .nested import extra\nMARKER = 'v2+' + extra.MARKER\n",
+            encoding="utf-8",
+        )
+        Path(d, "lspec_core", "nested", "extra.py").write_text(
+            "MARKER = 'nested2'\n", encoding="utf-8"
+        )
+        sh("git", "add", "--", "lspec_core", cwd=d)
+        state = Path(gitdir, "lspec")
+        state.mkdir(exist_ok=True)
+        (state / "receipt.json").write_text(
+            json.dumps(
+                {
+                    "format": 3,
+                    "checker_sha256": old[0].removeprefix("lspec-pkg-v2-"),
+                    "cache_key": old[0],
+                    "subject": "docs: stale receipt",
+                }
+            ),
+            encoding="utf-8",
+        )
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = Path(out).read_text(encoding="utf-8")
+        self.assertIn("v2+nested2:hook,pre-commit", text)
+        self.assertNotIn("v1+nested", text)
+        now = sorted(p.name for p in Path(gitdir).glob("lspec-pkg-v2-*"))
+        self.assertEqual(len(now), 2)
+        self.assertIn(old[0], now)
+        old_cache = Path(gitdir, old[0])
+        self.assertIn(
+            "MARKER = 'nested'\n",
+            (old_cache / "lspec_core" / "nested" / "extra.py").read_text(
+                encoding="utf-8"
+            ),
+        )
+
+    def test_concurrent_cold_publication_and_corrupt_canonical_fallback(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        gitdir, index, objfmt = self.git_state(d)
+        m = self.helper()
+        plan = m._staged_plan(d, gitdir, index, objfmt)
+        canonical = Path(plan["path"])
+        self.assertFalse(canonical.exists())
+        barrier = threading.Barrier(2)
+        real_publish = m._publish
+
+        def synced_publish(*args, **kwargs):
+            barrier.wait(timeout=20)
+            return real_publish(*args, **kwargs)
+
+        m._publish = synced_publish
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [
+                    pool.submit(
+                        m._prepare,
+                        "staged",
+                        d,
+                        gitdir,
+                        index,
+                        objfmt,
+                        "",
+                        "",
+                        "",
+                    )
+                    for _ in range(2)
+                ]
+                tools = [f.result(timeout=60) for f in futures]
+        finally:
+            m._publish = real_publish
+        self.assertEqual(
+            set(tools), {os.path.join(str(canonical), "lspec.py")}
+        )
+        m._verify_package(
+            canonical, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+        )
+        self.assertEqual(
+            list(Path(gitdir).glob("lspec-pkg-v2-*.tmp-*")), []
+        )
+        target = canonical / "lspec_core" / "nested" / "extra.py"
+        original = target.read_bytes()
+        tampered = b"MARKER = 'corrupt'\n"
+        target.write_bytes(tampered)
+        tool = m._prepare(
+            "staged", d, gitdir, index, objfmt, "", "", ""
+        )
+        self.assertNotEqual(os.path.dirname(tool), str(canonical))
+        self.assertTrue(os.path.isfile(tool))
+        self.assertEqual(target.read_bytes(), tampered)
+        self.assertEqual(
+            (Path(os.path.dirname(tool)) / "lspec_core" / "nested" / "extra.py").read_bytes(),
+            original,
+        )
+
+    def test_legacy_single_file_and_phase1_package_cache_compatibility(self):
+        m = self.helper()
+        d = self.make_repo({"lspec.py": self.stub_launcher(False)})
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        gitdir, _index, _objfmt = self.git_state(d)
+        old_dir = Path(gitdir, "lspec-old-sentinel")
+        old_dir.mkdir()
+        (old_dir / "keep").write_text("keep", encoding="utf-8")
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("legacy:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
+        legacy = Path(gitdir, "lspec-%s.py" % blob)
+        self.assertTrue(legacy.is_file())
+        self.assertEqual(
+            legacy.read_text(encoding="utf-8"),
+            Path(d, "lspec.py").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(list(Path(gitdir).glob("lspec-pkg-v2-*")), [])
+        self.assertEqual((old_dir / "keep").read_text(encoding="utf-8"), "keep")
+
+        d2 = self.make_repo(
+            {
+                "lspec.py": self.stub_launcher(True),
+                "lspec_core/__init__.py": "MARKER = 'phase1'\n",
+            }
+        )
+        self.install_hooks(d2)
+        sh("git", "add", "-A", cwd=d2)
+        gitdir2, index2, objfmt2 = self.git_state(d2)
+        blob2 = sh("git", "rev-parse", ":lspec.py", cwd=d2).strip()
+        core2 = sh(
+            "git", "rev-parse", ":lspec_core/__init__.py", cwd=d2
+        ).strip()
+        old_phase = Path(gitdir2, "lspec-%s-%s" % (blob2, core2))
+        old_phase.mkdir()
+        (old_phase / "keep").write_text("keep", encoding="utf-8")
+        result, out = self.run_precommit(d2)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("phase1:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        plan = m._staged_plan(d2, gitdir2, index2, objfmt2)
+        self.assertEqual(plan["kind"], "package")
+        self.assertEqual(
+            plan["tree_oid"].hex(),
+            sh("git", "write-tree", "--prefix=lspec_core/", cwd=d2).strip(),
+        )
+        cache = Path(plan["path"])
+        self.assertTrue((cache / "lspec_core" / "__init__.py").is_file())
+        self.assertEqual((old_phase / "keep").read_text(encoding="utf-8"), "keep")
+        self.assertFalse(Path(gitdir2, "lspec-%s.py" % blob2).exists())
+
+    def test_split_index_falls_back_to_ls_files(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        result = subprocess.run(
+            ["git", "update-index", "--split-index"],
+            cwd=d,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            self.skipTest("git update-index --split-index unavailable")
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+
+    def test_v4_index_stub_commit_process_counts_are_measured(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed",
+            cwd=d,
+        )
+        sh("git", "config", "core.hooksPath", os.path.join(d, "hooks"), cwd=d)
+        out = os.path.join(d, "hook-out.txt")
+        counts = []
+        for run in range(2):
+            result = subprocess.run(
+                ["git", "update-index", "--index-version", "4"],
+                cwd=d,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                self.skipTest("git update-index --index-version 4 unavailable")
+            if os.path.exists(out):
+                os.unlink(out)
+            trace = os.path.join(self.track(tempfile.mkdtemp()), "trace.json")
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "--allow-empty",
+                    "--no-edit",
+                    "-m",
+                    "docs: v4 %d" % run,
+                ],
+                cwd=d,
+                env=self.hook_env(d, out, trace),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            starts = _git_trace_starts(trace)
+            combined = [a for a in starts if _is_combined_hook_query(a)]
+            ls_files = [
+                a for a in starts if _is_hook_cache_fetch(a) == "ls-files"
+            ]
+            cat_file = [
+                a for a in starts if _is_hook_cache_fetch(a) == "cat-file"
+            ]
+            counts.append((len(combined), len(ls_files), len(cat_file)))
+        self.assertEqual(counts, [(4, 3, 1), (4, 3, 0)])
+
+    def test_linked_worktree_and_spaces_path_use_their_own_gitdir_cache(self):
+        d = self.make_repo(self.package_files(), name="repo with spaces")
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed",
+            cwd=d,
+        )
+        wbase = self.track(tempfile.mkdtemp())
+        w = os.path.join(wbase, "worktree with spaces")
+        sh("git", "worktree", "add", "-q", "-b", "side", w, cwd=d)
+        Path(w, "lspec_core", "nested", "extra.py").write_text(
+            "MARKER = 'wt'\n", encoding="utf-8"
+        )
+        sh("git", "add", "--", "lspec_core/nested/extra.py", cwd=w)
+        out = os.path.join(wbase, "wt-out.txt")
+        result = subprocess.run(
+            ["sh", os.path.join(w, "hooks", "pre-commit")],
+            cwd=w,
+            env=self.hook_env(w, out),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v1+wt:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        main_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        wt_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=w).strip()
+        self.assertNotEqual(main_gitdir, wt_gitdir)
+        caches = list(Path(wt_gitdir).glob("lspec-pkg-v2-*"))
+        self.assertEqual(len(caches), 1)
+        self.assertEqual(
+            (caches[0] / "lspec_core" / "nested" / "extra.py").read_text(
+                encoding="utf-8"
+            ),
+            "MARKER = 'wt'\n",
+        )
+
+    def test_helper_failure_does_not_import_working_tree(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        gitdir, index, objfmt = self.git_state(d)
+        sentinel = Path(d, "imported")
+        Path(d, "lspec_core", "__init__.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(sentinel)!r}).write_text('imported', encoding='utf-8')\n"
+            "MARKER = 'working'\n",
+            encoding="utf-8",
+        )
+        m = self.helper()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = m.run(
+                ["staged", d, gitdir, index, "bogus", "", "", "", "hook", "pre-commit"]
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse(sentinel.exists())
+        self.assertIn("lspec hook cache", err.getvalue())
+
+    def test_post_commit_head_materializes_one_batch_and_keeps_cache_warm(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed",
+            cwd=d,
+        )
+        out = os.path.join(d, "post-out.txt")
+        counts = []
+        for _ in range(2):
+            if os.path.exists(out):
+                os.unlink(out)
+            trace = os.path.join(self.track(tempfile.mkdtemp()), "trace.json")
+            result = subprocess.run(
+                ["sh", os.path.join(d, "hooks", "post-commit")],
+                cwd=d,
+                env=self.hook_env(d, out, trace),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(
+                "v1+nested:check,--clean", Path(out).read_text(encoding="utf-8")
+            )
+            starts = _git_trace_starts(trace)
+            combined = [a for a in starts if _is_combined_hook_query(a)]
+            fetches = [a for a in starts if _is_hook_cache_fetch(a)]
+            self.assertEqual(len(combined), 1, starts)
+            self.assertTrue(
+                any("HEAD:lspec_core" in a for a in combined), combined
+            )
+            self.assertEqual(
+                [f for f in fetches if _is_hook_cache_fetch(f) == "ls-tree"], []
+            )
+            counts.append((len(combined), len(fetches)))
+        self.assertEqual(counts, [(1, 1), (1, 0)])
 
 
 class ConfigSnapshotPersistence(unittest.TestCase):

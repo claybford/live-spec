@@ -6,18 +6,17 @@
 # Install:
 #   ln -sf ../../hooks/commit-msg .git/hooks/commit-msg
 set -e
-# One rev-parse supplies the paths, the staged checker's launcher and package
-# blobs and the repository geometry Python would otherwise query again; the
-# blob-keyed package cache reuses Python's bytecode cache across hooks and
-# commits. A partial repository or an old revision without lspec_core fails
+# One rev-parse supplies the paths and repository geometry Python would
+# otherwise query again. The shared helper parses the selected index directly,
+# derives the lspec_core tree identity and verifies cached bytes against Git
+# before importing the launcher. A partial repository or an old revision fails
 # the combined query; fall back to the launcher query with no hook facts so
 # Python performs its normal discovery, and the legacy single-file cache runs
 # when no package exists.
 NL='
 '
 hook_facts=0
-coreblob=""
-if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py :lspec_core/__init__.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -25,8 +24,6 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   index=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
-  rest=${rest#*"$NL"}
-  coreblob=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   shallow=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
@@ -41,7 +38,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   head_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   short=${rest%%"$NL"*}
-  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$coreblob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
+  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
     hook_facts=1
     export LSPEC_HOOK_FACTS=1
     export LSPEC_HOOK_ROOT="$root"
@@ -58,7 +55,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
 fi
 if [ "$hook_facts" = 0 ]; then
   unset LSPEC_HOOK_FACTS LSPEC_HOOK_ROOT LSPEC_HOOK_GITDIR LSPEC_HOOK_SHALLOW LSPEC_HOOK_COMMON LSPEC_HOOK_OBJECT_FORMAT LSPEC_HOOK_HOOKS LSPEC_HOOK_HEAD LSPEC_HOOK_HEAD_TREE LSPEC_HOOK_SHORT LSPEC_HOOK_INDEX
-  rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py)
+  rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --show-object-format)
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -66,7 +63,8 @@ if [ "$hook_facts" = 0 ]; then
   index=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
-  coreblob=$(git rev-parse --verify --quiet :lspec_core/__init__.py) || coreblob=""
+  rest=${rest#*"$NL"}
+  objfmt=${rest%%"$NL"*}
 fi
 case "$1" in
   # POSIX absolute, Windows drive-letter absolute, and UNC (\\server or //server)
@@ -76,32 +74,6 @@ esac
 export GIT_DIR="$gitdir"
 export GIT_INDEX_FILE="$index"
 export GIT_OPTIONAL_LOCKS=0
-if [ -n "$coreblob" ]; then
-  cache="$gitdir/lspec-$blob-$coreblob"
-  core="$cache/lspec_core/__init__.py"
-  if [ ! -f "$core" ]; then
-    mkdir -p "$cache/lspec_core"
-    tmp="$core.$$"
-    git show :lspec_core/__init__.py > "$tmp"
-    mv -f "$tmp" "$core" 2>/dev/null || true
-  fi
-  launcher="$cache/lspec.py"
-  if [ ! -f "$launcher" ]; then
-    mkdir -p "$cache"
-    tmp="$launcher.$$"
-    git show :lspec.py > "$tmp"
-    mv -f "$tmp" "$launcher" 2>/dev/null || launcher="$tmp"
-  fi
-  tool="$launcher"
-else
-  cache="$gitdir/lspec-$blob.py"
-  if [ ! -f "$cache" ]; then
-    tmp="$cache.$$.py"
-    git show :lspec.py > "$tmp"
-    mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
-  fi
-  tool="$cache"
-fi
 cd "$root"
 if [ -f "$root/hooks/python.sh" ]; then
   . "$root/hooks/python.sh"
@@ -119,19 +91,28 @@ if ! command -v lspec_python >/dev/null 2>&1; then
   }
 fi
 py=$(lspec_python)
+hook_dir=${0%/*}
+if [ "$hook_dir" = "$0" ]; then hook_dir=.; fi
+helper="$hook_dir/lspec-hook-cache.py"
+if [ ! -f "$helper" ]; then
+  helper="$root/hooks/lspec-hook-cache.py"
+fi
+if [ ! -f "$helper" ]; then
+  printf '%s\n' "commit-msg: lspec-hook-cache.py is missing beside the hooks; copy the complete hooks/ set" >&2
+  exit 1
+fi
 LSPEC_TOOL_ROOT="$root" "$py" -c '
-import importlib.util, os, runpy, sys
+import importlib.util, os, sys
 cwd = os.getcwd()
 sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
 p = sys.argv[1]
-s = importlib.util.spec_from_file_location("lspec_tool", p)
-m = importlib.util.module_from_spec(s)
-s.loader.exec_module(m)
-a = ["lspec.py"] + sys.argv[2:]
-sys.argv = a
-f = getattr(m, "main", None)
-if f is None:
-    runpy.run_path(p, run_name="__main__")
-else:
-    raise SystemExit(f(a))
-' "$tool" hook commit-msg "$msg"
+write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    s = importlib.util.spec_from_file_location("lspec_hook_cache", p)
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+finally:
+    sys.dont_write_bytecode = write_bytecode
+raise SystemExit(m.run(sys.argv[2:]))
+' "$helper" staged "$root" "$gitdir" "$index" "$objfmt" "$blob" "" "" hook commit-msg "$msg"

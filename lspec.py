@@ -20255,43 +20255,83 @@ def _resolve_cached_tree_peel(target, base, env, object_env, expr):
 
 
 def _tree_listing_matches_files(listing, files):
-    if not isinstance(listing, dict):
+    if not isinstance(listing, dict) or not isinstance(files, dict):
         return False
-    seen = 0
+    directories = set()
+    for path in files:
+        if not isinstance(path, str) or not path or "\0" in path:
+            return False
+        parts = path.split("/")
+        if any(not part for part in parts):
+            return False
+        for i in range(1, len(parts)):
+            directories.add("/".join(parts[:i]))
+    seen, trees = 0, set()
     for path, entry in listing.items():
+        if not isinstance(path, str) or not path or "\0" in path:
+            return False
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             return False
         kind, oid = entry
+        if (
+            not isinstance(kind, str)
+            or not isinstance(oid, str)
+            or not _FULL_OID_RE.fullmatch(oid)
+        ):
+            return False
         if kind == "tree":
+            if path not in directories:
+                return False
+            trees.add(path)
             continue
+        if kind not in ("blob", "commit"):
+            return False
         found = files.get(path)
-        if found is None:
+        if not isinstance(found, (list, tuple)) or len(found) != 2:
             return False
         mode, file_oid = found
         if file_oid != oid or _tree_kind_from_mode(mode) != kind:
             return False
         seen += 1
-    return seen == len(files)
+    return seen == len(files) and trees == directories
 
 
-def _reconstruct_tree_listing(files, root_oid):
-    """Full -r -t listing rebuilt from a recursive leaf ls-tree and its root
-    id by hashing the directory entries, without a Git process. None when the
-    path shape, mode or hash disagrees with ROOT_OID."""
-    algo = {40: hashlib.sha1, 64: hashlib.sha256}.get(len(root_oid))
-    if algo is None:
+def _reconstruct_tree(files, root_oid=None, operand_len=None):
+    """(computed tree id, full -r -t listing) rebuilt from a recursive leaf
+    ls-tree by hashing the directory entries, without a Git process. With
+    ROOT_OID the hash must match it; without it OPERAND_LEN or every file id
+    names the hash length. None when path shape, mode or hash is invalid."""
+    if not isinstance(files, dict):
         return None
+    algo, oid_len = None, None
+    if root_oid is not None:
+        if not isinstance(root_oid, str) or len(root_oid) not in (40, 64):
+            return None
+        oid_len = len(root_oid)
+        algo = {40: hashlib.sha1, 64: hashlib.sha256}[oid_len]
+    elif operand_len in (40, 64):
+        oid_len = operand_len
+        algo = {40: hashlib.sha1, 64: hashlib.sha256}[oid_len]
     tree = {}
     try:
         for path, entry in files.items():
+            if not isinstance(path, str) or not path or "\0" in path:
+                return None
             if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                 return None
             mode, oid = entry
             if (
                 _tree_kind_from_mode(mode) not in ("blob", "commit")
+                or not isinstance(oid, str)
                 or not _FULL_OID_RE.fullmatch(oid)
-                or len(oid) != len(root_oid)
             ):
+                return None
+            if oid_len is None:
+                oid_len = len(oid)
+                algo = {40: hashlib.sha1, 64: hashlib.sha256}.get(oid_len)
+                if algo is None:
+                    return None
+            elif len(oid) != oid_len:
                 return None
             parts = os.fsencode(path).split(b"/")
             if any(not part for part in parts):
@@ -20308,6 +20348,8 @@ def _reconstruct_tree_listing(files, root_oid):
             if parts[-1] in node:
                 return None
             node[parts[-1]] = (mode, oid)
+        if algo is None:
+            return None
 
         def build(node, prefix):
             items = []
@@ -20343,41 +20385,55 @@ def _reconstruct_tree_listing(files, root_oid):
             return digest, entries
 
         digest, entries = build(tree, b"")
-        if digest != root_oid:
+        if digest is None or entries is None:
+            return None
+        if root_oid is not None and digest != root_oid:
             return None
         full = {}
         for path, kind, oid in entries:
             full[_git_text_decode(path)] = (kind, oid)
-        return full
+        return digest, full
     except (KeyError, TypeError, ValueError, UnicodeDecodeError):
         return None
 
 
+def _reconstruct_tree_listing(files, root_oid):
+    built = _reconstruct_tree(files, root_oid)
+    return built[1] if built is not None else None
+
+
 def _fallback_tree_pair(target, base, env, object_env, tree, tree_oid, files):
-    leaf_full = {}
-    for path, entry in files.items():
-        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+    if not isinstance(files, dict) or not isinstance(tree, str):
+        return None
+    if tree.endswith("^{tree}") and _FULL_OID_RE.fullmatch(tree[:-7]):
+        operand_len = len(tree) - 7
+    elif _FULL_OID_RE.fullmatch(tree):
+        operand_len = len(tree)
+    else:
+        return None
+    full = None
+    if tree_oid is not None:
+        for key_oid in dict.fromkeys((tree_oid, tree)):
+            if not isinstance(key_oid, str) or not _FULL_OID_RE.fullmatch(key_oid):
+                continue
+            listing = _canonical_tree_listing(target, base, env, object_env, key_oid)
+            if listing is not None and _tree_listing_matches_files(listing, files):
+                full = listing
+                break
+    if full is None:
+        built = _reconstruct_tree(files, tree_oid, operand_len)
+        if built is None:
             return None
-        mode, oid = entry
-        kind = _tree_kind_from_mode(mode)
-        if kind not in ("blob", "commit") or not _FULL_OID_RE.fullmatch(oid):
-            return None
-        leaf_full[path] = (kind, oid)
-    full = leaf_full
-    for key_oid in dict.fromkeys((tree_oid, tree)):
-        if not isinstance(key_oid, str) or not _FULL_OID_RE.fullmatch(key_oid):
-            continue
-        listing = _canonical_tree_listing(target, base, env, object_env, key_oid)
-        if listing is not None and _tree_listing_matches_files(listing, files):
-            full = listing
-            break
-    if full is leaf_full:
-        rebuilt = _reconstruct_tree_listing(files, tree_oid)
-        if rebuilt is not None:
-            full = rebuilt
+        tree_oid, full = built
+    if (
+        not isinstance(tree_oid, str)
+        or len(tree_oid) != operand_len
+        or not _FULL_OID_RE.fullmatch(tree_oid)
+    ):
+        return None
     if _valid_tree_pair_payload({"full": full, "files": files}) is None:
         return None
-    return full, files
+    return tree_oid, (full, files)
 
 
 def _known_par_tree_oid(target, base, env, object_env, tree):
@@ -20449,15 +20505,22 @@ def _par_tree_files(tree):
         target = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
         base, env = _tree_cache_base(cwd), _repo_env_tag()
         object_env = _persistent_object_environment(target)
-        tree_oid, peel_expr = _known_par_tree_oid(target, base, env, object_env, tree)
-        if tree_oid is not None and object_env is not None:
-            pair = _fallback_tree_pair(
-                target, base, env, object_env, tree, tree_oid, out
+        if object_env is not None:
+            tree_oid, peel_expr = _known_par_tree_oid(
+                target, base, env, object_env, tree
             )
-            if pair is not None:
-                _remember_tree_pair(object_env, base, env, tree_oid, pair)
-                if peel_expr:
-                    _store_object_peel(object_env, peel_expr, tree_oid)
+            if tree_oid is not None or peel_expr:
+                result = _fallback_tree_pair(
+                    target, base, env, object_env, tree, tree_oid, out
+                )
+                if result is not None:
+                    tree_oid, pair = result
+                    _remember_tree_pair(object_env, base, env, tree_oid, pair)
+                    if peel_expr:
+                        _store_object_peel(object_env, peel_expr, tree_oid)
+                        for lookup in dict.fromkeys((target, base)):
+                            _OBJECT_RESOLUTIONS[(lookup, env, peel_expr)] = tree_oid
+                            _OBJECT_EXISTS[(lookup, env, peel_expr)] = True
     return dict(out)
 
 
@@ -24206,6 +24269,11 @@ def par_archived_records(tree, roots):
         return list(cached)
     candidates = []
     files = _par_cached_archive_files(os.getcwd(), tree)
+    if files is None:
+        try:
+            files = _par_tree_files(tree)
+        except (ParallelError, OSError):
+            files = None
     if files is not None:
         for path in sorted(files):
             name = re.fullmatch(

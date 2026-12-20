@@ -18945,12 +18945,13 @@ class ParallelDispositionCache(unittest.TestCase):
         self.assertTrue(blobs)
         lspec.forget_history()
         commit(self.d, "docs: advance")
+        advanced = sh("git", "rev-parse", "HEAD", cwd=self.d).strip()
         lspec.forget_history()
         with contextlib.chdir(self.d):
             _, trees, blobs = self.observed(
                 lambda: lspec.MergeScanner("main.html").scan("HEAD")
             )
-        self.assertEqual(trees, [])
+        self.assertEqual(trees, [advanced])
         self.assertEqual(blobs, [])
 
     def test_pair_lookup_preserves_direction_type_and_missing_endpoints(self):
@@ -19959,12 +19960,7 @@ class ArchivedRecordsMemo(unittest.TestCase):
 
     @staticmethod
     def archive_trees(calls):
-        return [
-            cmd
-            for cmd in calls
-            if cmd[:4] == ("git", "ls-tree", "-r", "--full-tree")
-            and cmd[-2:] == ("--", lspec.PAR_ARCHIVE)
-        ]
+        return [cmd for cmd in calls if cmd[:2] == ("git", "ls-tree")]
 
     def test_same_tree_and_roots_reuse_success_but_different_roots_do_not(self):
         with contextlib.chdir(self.d):
@@ -19989,11 +19985,11 @@ class ArchivedRecordsMemo(unittest.TestCase):
 
             message, calls = self.launches(rejected_roots)
             self.assertIn("outside the target history", message)
-            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            self.assertEqual(self.archive_trees(calls), [], calls)
             # An error is not cached: the same rejected roots re-run the lookup.
             message, calls = self.launches(rejected_roots)
             self.assertIn("outside the target history", message)
-            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            self.assertEqual(self.archive_trees(calls), [], calls)
 
             empty, calls = self.launches(
                 lambda: lspec.par_archived_records(self.c2, [self.c2])
@@ -20030,7 +20026,7 @@ class ArchivedRecordsMemo(unittest.TestCase):
             self.assertEqual(len(ls_trees), 1, calls)
             self.assertEqual(
                 ls_trees[0][1:],
-                ("ls-tree", "-r", "--full-tree", self.c4, "--", lspec.PAR_ARCHIVE),
+                ("ls-tree", "--full-tree", "-r", "-z", self.c4),
             )
             lspec.forget_history()
             self.warm_tree_files(self.c4, self.c2, self.c3)
@@ -20183,6 +20179,7 @@ import lspec
 os.chdir(repo)
 lspec.forget_history()
 lspec._repo_facts(repo)
+lspec.config_get("core.quotepath")
 calls = []
 real = lspec.subprocess.run
 def spy(cmd, *a, **k):
@@ -20191,16 +20188,14 @@ def spy(cmd, *a, **k):
     return real(cmd, *a, **k)
 lspec.subprocess.run = spy
 try:
-    if phase == "cold":
-        lspec._batch_resolve_objects([commit + "^{tree}"], cwd=repo)
-        calls.clear()
+    records = lspec.par_archived_records(commit, ())
     files = lspec._par_tree_files(commit)
     archive_r = lspec._par_archive_ls_tree(commit, recursive=True)
     archive_n = lspec._par_archive_ls_tree(commit)
 finally:
     lspec.subprocess.run = real
 lspec.flush_merges()
-print(json.dumps({"calls": calls, "files": files,
+print(json.dumps({"calls": calls, "files": files, "records": records,
                   "archive_r": archive_r, "archive_n": archive_n}, sort_keys=True))
 """
 
@@ -20264,6 +20259,21 @@ print(json.dumps({"calls": calls, "files": files,
                 mode, _, oid = meta.decode().split()
                 files[os.fsdecode(path)] = (mode, oid)
         return files
+
+    def expected_tree_listing(self, d, rev):
+        out = subprocess.run(
+            ["git", "ls-tree", "-r", "-t", "-z", "--full-tree", rev],
+            cwd=d,
+            capture_output=True,
+            check=True,
+        ).stdout
+        listing = {}
+        for ent in out.split(b"\0"):
+            if ent:
+                meta, path = ent.split(b"\t", 1)
+                mode, kind, oid = meta.decode().split()
+                listing[os.fsdecode(path)] = (kind, oid)
+        return listing
 
     def make_archive_repo(self, fmt="sha1"):
         d = tempfile.mkdtemp()
@@ -20507,7 +20517,10 @@ print(json.dumps({"calls": calls, "files": files,
         expected_r = self.real_archive(d, head, True)
         expected_n = self.real_archive(d, head, False)
         cold = self.run_child(d, head, "cold")
-        self.assertEqual(self.count(cold["calls"], "ls-tree"), 1, cold)
+        self.assertEqual(
+            cold["calls"], [["ls-tree", "--full-tree", "-r", "-z", head]]
+        )
+        self.assertEqual(cold["records"], [])
         self.assertEqual(
             {k: tuple(v) for k, v in cold["files"].items()},
             self.expected_files(d, head),
@@ -20518,9 +20531,170 @@ print(json.dumps({"calls": calls, "files": files,
             with self.subTest(label):
                 warm = self.run_child(target, head, "warm")
                 self.assertEqual(warm["calls"], [], label)
+                self.assertEqual(warm["records"], [], label)
                 self.assertEqual(warm["files"], cold["files"])
                 self.assertEqual(warm["archive_r"], expected_r)
                 self.assertEqual(warm["archive_n"], expected_n)
+
+    def test_cold_fallback_computes_exact_tree_id_and_reuses(self):
+        for fmt in ("sha1", "sha256"):
+            with self.subTest(fmt):
+                d, commits, trees, _ = self.make_archive_repo(fmt)
+                c1, root1 = commits[0], trees[0]
+                subtree = sh(
+                    "git", "rev-parse", c1 + ":.lspec/landings", cwd=d
+                ).strip()
+                real_tree = sh("git", "rev-parse", c1 + "^{tree}", cwd=d).strip()
+                self.assertEqual(real_tree, root1)
+                self.assertEqual(
+                    sh("git", "rev-parse", root1 + "^{tree}", cwd=d).strip(), root1
+                )
+                self.assertEqual(
+                    sh("git", "rev-parse", subtree + "^{tree}", cwd=d).strip(),
+                    subtree,
+                )
+                expected_files = self.expected_files(d, c1)
+                expected_r = self.real_archive(d, c1, True)
+                expected_n = self.real_archive(d, c1, False)
+                cold = self.run_child(d, c1, "cold")
+                self.assertEqual(
+                    cold["calls"], [["ls-tree", "--full-tree", "-r", "-z", c1]]
+                )
+                self.assertEqual(
+                    {k: tuple(v) for k, v in cold["files"].items()}, expected_files
+                )
+                self.assertEqual(cold["archive_r"], expected_r)
+                self.assertEqual(cold["archive_n"], expected_n)
+                self.assertEqual(cold["records"], [])
+                path = state_file(d, "merge.json")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertTrue(
+                    any(
+                        k.endswith("\0" + real_tree)
+                        for k in data.get("tree_pairs", {})
+                    )
+                )
+                peels = data.get("object_peels", {})
+                peel_keys = [
+                    k for k in peels if k.endswith("\0" + c1 + "^{tree}")
+                ]
+                self.assertEqual(len(peel_keys), 1, peel_keys)
+                self.assertEqual(peels[peel_keys[0]]["data"], {"oid": real_tree})
+                warm = self.run_child(d, c1, "warm")
+                self.assertEqual(warm["calls"], [])
+                self.assertEqual(warm["files"], cold["files"])
+                self.assertEqual(warm["archive_r"], expected_r)
+                self.assertEqual(warm["archive_n"], expected_n)
+                self.assertEqual(warm["records"], [])
+                tree_cold = self.run_child(d, subtree, "cold")
+                self.assertEqual(
+                    tree_cold["calls"],
+                    [["ls-tree", "--full-tree", "-r", "-z", subtree]],
+                )
+                self.assertEqual(
+                    {k: tuple(v) for k, v in tree_cold["files"].items()},
+                    self.expected_files(d, subtree),
+                )
+                data = json.loads(path.read_text(encoding="utf-8"))
+                peels = data.get("object_peels", {})
+                tree_peel_keys = [
+                    k for k in peels if k.endswith("\0" + subtree + "^{tree}")
+                ]
+                self.assertEqual(len(tree_peel_keys), 1, tree_peel_keys)
+                self.assertEqual(
+                    peels[tree_peel_keys[0]]["data"], {"oid": subtree}
+                )
+                tree_warm = self.run_child(d, subtree, "warm")
+                self.assertEqual(tree_warm["calls"], [])
+                self.assertEqual(tree_warm["files"], tree_cold["files"])
+
+    def test_failed_reconstruction_never_stores_leaf_only_pair(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings", "sub").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        Path(d, ".lspec", "landings", "sub", "file").write_text("y")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        tree_oid = sh("git", "rev-parse", head + "^{tree}", cwd=d).strip()
+        expected_files = self.expected_files(d, head)
+        expected_listing = self.expected_tree_listing(d, head)
+        leaf_only = {
+            path: ("commit" if mode == "160000" else "blob", oid)
+            for path, (mode, oid) in expected_files.items()
+        }
+        self.assertFalse(
+            lspec._tree_listing_matches_files(leaf_only, expected_files)
+        )
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with mock.patch.object(lspec, "_reconstruct_tree", return_value=None):
+                calls, files = self.git_calls(lambda: lspec._par_tree_files(head))
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            self.assertEqual(files, expected_files)
+            lspec.flush_merges()
+            path = state_file(d, "merge.json")
+            data = (
+                json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            )
+            self.assertFalse(
+                any(
+                    k.endswith("\0" + tree_oid)
+                    for k in data.get("tree_pairs", {})
+                ),
+                data.get("tree_pairs"),
+            )
+            self.assertFalse(
+                any(
+                    k.endswith("\0" + head + "^{tree}")
+                    for k in data.get("object_peels", {})
+                ),
+                data.get("object_peels"),
+            )
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            self.assertIsNone(lspec._par_tree_files_from_raw(d, head))
+            calls, listing = self.git_calls(lambda: lspec.tree_listing(d, head))
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+        self.assertEqual(listing, expected_listing)
+        self.assertIn(".lspec", listing)
+        self.assertIn(".lspec/landings", listing)
+        self.assertIn(".lspec/landings/sub", listing)
+        self.assertEqual(
+            listing[".lspec"],
+            ("tree", sh("git", "rev-parse", head + ":.lspec", cwd=d).strip()),
+        )
+
+    def test_mismatched_known_peel_does_not_store_pair(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        tree_oid = sh("git", "rev-parse", head + "^{tree}", cwd=d).strip()
+        wrong = ("0" if tree_oid[0] != "0" else "1") * len(tree_oid)
+        expected_files = self.expected_files(d, head)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+            self.assertIsNotNone(object_env)
+            lspec._store_object_peel(object_env, head + "^{tree}", wrong)
+            calls, files = self.git_calls(lambda: lspec._par_tree_files(head))
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            self.assertEqual(files, expected_files)
+            lspec.flush_merges()
+            path = state_file(d, "merge.json")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(
+                any(
+                    k.endswith("\0" + tree_oid) or k.endswith("\0" + wrong)
+                    for k in data.get("tree_pairs", {})
+                ),
+                data.get("tree_pairs"),
+            )
 
     def test_corrupt_stored_views_miss_and_match_git(self):
         d = repo()
@@ -26546,7 +26720,6 @@ class TreeListingBatch(unittest.TestCase):
                 got = lspec._batch_resolve_objects([root2 + "^{tree}"], cwd=d)
         self.assertEqual(got, {root2 + "^{tree}": root2})
         self.assertGreaterEqual(self.count(calls, "ls-tree"), 2)
-        self.assertGreaterEqual(self.count(calls, "cat-file", "--batch-check"), 1)
 
     def test_object_environment_changes_invalidate_tree_persistence(self):
         d, first, second, _, root2, _ = self.make_repo()

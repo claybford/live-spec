@@ -1108,7 +1108,7 @@ _INDEX_RAW_LIMIT = 16
 _INDEX_RAW_BYTES = 768 * 1024
 _INDEX_RAW_RAW_BYTES = 512 * 1024
 _WRITE_TREE_SECTION = "write_trees"
-_WRITE_TREE_SCHEMA = "write-tree-v1"
+_WRITE_TREE_SCHEMA = "write-tree-v2"
 _WRITE_TREE_LIMIT = 64
 _WRITE_TREE_BYTES = 1024
 
@@ -3046,8 +3046,9 @@ def _basis_read_ref(basis, root):
 _TREES = {}  # (root, sha) -> {repo path: (kind, oid)}: one ls-tree per tree
 _INDEX = {}  # root -> (index fingerprint, {repo path: oid}): one ls-files per index
 _INDEX_RAW = {}  # (root, index fingerprint) -> raw `ls-files -s -z` bytes
+_INDEX_PARSED = {}  # (index path, stat fingerprint, env) -> (raw bytes, identity)
 _COMMIT_BODIES = {}  # (absolute cwd, sha) -> commit message body
-_WRITE_TREES = {}  # (target, env, index path, index fingerprint) -> tree id
+_WRITE_TREES = {}  # (target, env, index path, index identity) -> tree id
 _TREE_OBJECTS = {}  # (cache base, env, tree oid) -> parsed raw tree entries
 _TREE_LISTINGS = {}  # (cache base, env, tree oid) -> (full listing, file listing)
 _TREE_MODE_RE = re.compile(rb"[0-7]{1,6}")
@@ -3403,62 +3404,252 @@ def _index_file_path(target):
     return os.path.abspath(os.path.join(git_dir_for(target), "index"))
 
 
-def _write_tree_key(target):
-    """Memo key and index fingerprint for a `git write-tree` run at TARGET,
-    naming the actual index path (GIT_INDEX_FILE and linked worktrees included).
-    GIT_INDEX_FILE is used directly, relative to TARGET, and otherwise the
-    memoized git_dir_for() names the index without another `--git-path index`
-    or config discovery; an unresolvable path yields fingerprint None, so the
-    caller runs git without caching."""
+_INDEX_ENTRY_MODES = frozenset((0o100644, 0o100755, 0o120000, 0o160000))
+
+
+def _parse_git_index(data, oid_len):
+    """Parse a Git index file (DIRC) version 2 or 3 with oid_len-byte object
+    ids, returning (`git ls-files -s -z --full-name` bytes, content identity)
+    or None for any unsupported or malformed input."""
+    if oid_len not in (20, 32) or not isinstance(data, (bytes, bytearray)):
+        return None
+    if len(data) < 12 + oid_len or data[:4] != b"DIRC":
+        return None
+    version = int.from_bytes(data[4:8], "big")
+    if version not in (2, 3):
+        return None
+    count = int.from_bytes(data[8:12], "big")
+    body_end = len(data) - oid_len
+    digest = hashlib.sha1() if oid_len == 20 else hashlib.sha256()
+    digest.update(data[:body_end])
+    if digest.digest() != data[body_end:]:
+        return None
+    pos = 12
+    raw = bytearray()
+    content = hashlib.sha256()
+    content.update(b"index-content\0")
+    for _ in range(count):
+        if pos + 40 + oid_len + 2 > body_end:
+            return None
+        entry_start = pos
+        mode = int.from_bytes(data[pos + 24 : pos + 28], "big")
+        if mode not in _INDEX_ENTRY_MODES:
+            return None
+        pos += 40
+        oid = data[pos : pos + oid_len]
+        pos += oid_len
+        flags = int.from_bytes(data[pos : pos + 2], "big")
+        pos += 2
+        extended = bool(flags & 0x4000)
+        ext_flags = 0
+        if extended:
+            if version < 3 or pos + 2 > body_end:
+                return None
+            ext_flags = int.from_bytes(data[pos : pos + 2], "big")
+            pos += 2
+        stage = (flags >> 12) & 0x3
+        name_len = flags & 0x0FFF
+        if name_len < 0x0FFF:
+            if name_len == 0 or pos + name_len + 1 > body_end:
+                return None
+            name = bytes(data[pos : pos + name_len])
+            if b"\0" in name or data[pos + name_len] != 0:
+                return None
+            name_end = pos + name_len + 1
+        else:
+            nul = data.find(b"\0", pos, body_end)
+            if nul <= pos:
+                return None
+            name = bytes(data[pos:nul])
+            name_end = nul + 1
+        entry_len = name_end - entry_start
+        entry_end = entry_start + ((entry_len + 7) & ~7)
+        if entry_end > body_end:
+            return None
+        if any(data[name_end:entry_end]):
+            return None
+        pos = entry_end
+        raw.extend(
+            f"{mode:06o} {oid.hex()} {stage}\t".encode("ascii") + name + b"\0"
+        )
+        content.update(
+            f"{mode:06o}\0{oid.hex()}\0{stage}\0{flags}\0{ext_flags}\0".encode("ascii")
+        )
+        content.update(f"{len(name)}\0".encode("ascii") + name + b"\0")
+    ext_pos = pos
+    while ext_pos < body_end:
+        if body_end - ext_pos < 8:
+            return None
+        signature = data[ext_pos : ext_pos + 4]
+        size = int.from_bytes(data[ext_pos + 4 : ext_pos + 8], "big")
+        ext_pos += 8
+        if signature == b"link" or size > body_end - ext_pos:
+            return None
+        ext_pos += size
+    return bytes(raw), "content:" + content.hexdigest()
+
+
+def _index_oid_len(target, env):
+    """Object-id width for TARGET from bundled repository facts only; None
+    without a Git process when the facts or format are unavailable."""
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    if not isinstance(facts, dict):
+        return None
+    fmt = facts.get("object_format")
+    if fmt == "sha1":
+        return 20
+    if fmt == "sha256":
+        return 32
+    return None
+
+
+def _index_parsed(target, index, fingerprint):
+    """(raw listing bytes, content identity) parsed from INDEX at FINGERPRINT,
+    memoized per index path, stat fingerprint and environment; None on any
+    uncertainty so callers fall back to git."""
+    if index is None or fingerprint is None:
+        return None
     env = _repo_env_tag()
+    key = (index, fingerprint, env)
+    cached = _INDEX_PARSED.get(key)
+    if cached is not None:
+        return cached
+    oid_len = _index_oid_len(target, env)
+    if oid_len is None:
+        return None
+    try:
+        before = _stat_fp(index)
+        if before != fingerprint:
+            return None
+        with open(index, "rb") as f:
+            data = f.read()
+        after = _stat_fp(index)
+    except OSError:
+        return None
+    if after != before:
+        return None
+    parsed = _parse_git_index(data, oid_len)
+    if parsed is None:
+        return None
+    _INDEX_PARSED[key] = parsed
+    return parsed
+
+
+def _index_identity_for(target, index):
+    """(stat fingerprint, tagged identity) for INDEX: `content:<hex>` from the
+    parsed index or `stat:<tag>` when parsing is unavailable."""
+    if index is None:
+        return None, None
+    fingerprint = _stat_fp(index)
+    if fingerprint is None:
+        return None, None
+    parsed = _index_parsed(target, index, fingerprint)
+    if parsed is not None:
+        return fingerprint, parsed[1]
+    return fingerprint, "stat:" + _stat_fingerprint_tag(fingerprint)
+
+
+def _known_index_path(target):
+    """The index path for TARGET from GIT_INDEX_FILE or existing discovery
+    memos only; never starts Git."""
+    value = os.environ.get("GIT_INDEX_FILE")
+    if value is not None:
+        if not value:
+            return None
+        return os.path.abspath(os.path.join(target, value))
+    env = _repo_env_tag()
+    gitdir = _GITDIRS.get((target, env))
+    if gitdir is None:
+        facts = _REPO_FACTS.get((target, env))
+        if facts is None:
+            root = _ROOTS.get((target, env))
+            if root is not None:
+                facts = _REPO_FACTS.get((os.path.abspath(root), env))
+        if isinstance(facts, dict):
+            gitdir = facts.get("gitdir")
+    if not gitdir:
+        return None
+    return os.path.abspath(os.path.join(gitdir, "index"))
+
+
+def _index_identity_state(target):
+    """(index path, stat fingerprint, identity) for TARGET: `content:<hex>`
+    from the parsed index or `stat:<tag>` when parsing is unavailable; adds no
+    Git process."""
     try:
         index = _index_file_path(target)
     except (OSError, RuntimeError):
-        return (target, env, None, None), None
+        return None, None, None
+    fingerprint, identity = _index_identity_for(target, index)
+    return index, fingerprint, identity
+
+
+def _index_identity(target):
+    """Tagged content or stat identity for TARGET's index, or None; adds no
+    Git process."""
+    target = os.path.abspath(target) if target else os.getcwd()
+    return _index_identity_for(target, _known_index_path(target))[1]
+
+
+def _write_tree_key(target):
+    """Memo key and stat fingerprint for a `git write-tree` run at TARGET,
+    naming the actual index path (GIT_INDEX_FILE and linked worktrees included)
+    and its content identity when parseable, else its stat fingerprint. An
+    unresolvable path yields identity None, so the caller runs git without
+    caching."""
+    env = _repo_env_tag()
+    index, fingerprint, identity = _index_identity_state(target)
     if index is None:
         return (target, env, None, None), None
-    fingerprint = _stat_fp(index)
-    return (target, env, index, fingerprint), fingerprint
+    return (target, env, index, identity), fingerprint
 
 
 def write_tree_cached(target, run):
     """A successful `git write-tree` result for TARGET, memoized per process
-    under the target, repository environment and actual index path and
-    fingerprint. RUN performs the git call with its caller's exception behavior;
-    a failure is never cached. L2 is the bounded write_trees section of
-    merge.json under the persistent object-environment identity, exact index
-    path and index fingerprint. `git write-tree` can refresh the index
-    cache-tree on a first call, changing the fingerprint; the successful tree
-    is stored under both the pre-call and the observed post-call fingerprint so
-    a following process with the refreshed index reuses it."""
+    under the target, repository environment and actual index path and its
+    content identity (or stat fingerprint when parsing is unavailable). RUN
+    performs the git call with its caller's exception behavior; a failure is
+    never cached. L2 is the bounded write_trees section of merge.json under the
+    persistent object-environment identity, exact index path and the same
+    identity. Content-keyed results survive the index stat refresh `git
+    write-tree` may perform; stat-keyed fallback stores the observed post-call
+    fingerprint as before."""
     target = os.path.abspath(target) if target else os.getcwd()
     key, fingerprint = _write_tree_key(target)
+    identity = key[3]
+    content_identity = isinstance(identity, str) and identity.startswith("content:")
     cached = _WRITE_TREES.get(key)
-    if cached is not None and fingerprint is not None:
+    if cached is not None and identity is not None:
         return cached
     index_path, env = key[2], key[1]
     object_env = None
-    if fingerprint is not None and index_path is not None:
+    if identity is not None and index_path is not None:
         object_env = _persistent_object_environment(target)
         if object_env is not None:
-            persisted = _cached_write_tree(object_env, index_path, fingerprint)
+            persisted = _cached_write_tree(object_env, index_path, identity)
             if persisted is not None:
                 _WRITE_TREES[key] = persisted
                 return persisted
     tree = run().strip()
-    if fingerprint is None or index_path is None:
+    if identity is None or index_path is None:
         return tree
     if not _FULL_OID_RE.fullmatch(tree):
         return tree
     _WRITE_TREES[key] = tree
     if object_env is not None:
-        _store_write_tree(object_env, index_path, fingerprint, tree)
-    post_fingerprint = _stat_fp(index_path)
-    if post_fingerprint is not None and post_fingerprint != fingerprint:
-        post_key = (target, env, index_path, post_fingerprint)
-        _WRITE_TREES[post_key] = tree
-        if object_env is not None:
-            _store_write_tree(object_env, index_path, post_fingerprint, tree)
+        _store_write_tree(object_env, index_path, identity, tree)
+    if not content_identity:
+        post_fingerprint = _stat_fp(index_path)
+        if post_fingerprint is not None and post_fingerprint != fingerprint:
+            post_identity = "stat:" + _stat_fingerprint_tag(post_fingerprint)
+            post_key = (target, env, index_path, post_identity)
+            _WRITE_TREES[post_key] = tree
+            if object_env is not None:
+                _store_write_tree(object_env, index_path, post_identity, tree)
     return tree
 
 
@@ -3468,7 +3659,8 @@ def index_bytes(root):
     parsed listing and the receipt digest. L2 is the bounded index_raw section
     of merge.json, keyed by the persistent object-environment identity, exact
     index path and index fingerprint; a successful read is stored only when the
-    index fingerprint is unchanged before and after Git reads it. Returns (raw
+    index fingerprint is unchanged before and after Git reads it. The index is
+    parsed directly when safe, falling back to Git unchanged. Returns (raw
     bytes, fingerprint)."""
     target = os.path.abspath(root) if root else os.getcwd()
     index = _index_file_path(target)
@@ -3486,6 +3678,14 @@ def index_bytes(root):
             if persisted is not None:
                 _INDEX_RAW[memo_key] = persisted
                 return persisted, fingerprint
+    parsed = _index_parsed(target, index, fingerprint)
+    if parsed is not None:
+        raw = parsed[0]
+        if fingerprint is not None and index is not None:
+            _INDEX_RAW[memo_key] = raw
+            if object_env is not None:
+                _store_index_raw(object_env, index, fingerprint, raw)
+        return raw, fingerprint
     r = subprocess.run(
         ["git", "ls-files", "-s", "-z", "--full-name"],
         capture_output=True,
@@ -3578,12 +3778,15 @@ def prefetch_blobs(root, wanted):
 
 _DIFFS = (
     {}
-)  # (root, index fingerprint, head) -> {"names": [...], "hunks": {path: text}}
+)  # (root, index identity, head) -> {"names": [...], "hunks": {path: text}}
 
 
 def _candidate_key(root):
     index_listing(root)  # refresh the index fingerprint
-    return (root, _INDEX[root][0], head_commit(root))
+    identity = _index_identity(root)
+    if identity is None:
+        identity = "stat:" + _stat_fingerprint_tag(_INDEX[root][0])
+    return (root, identity, head_commit(root))
 
 
 def _parse_staged_fused(out):
@@ -5206,12 +5409,12 @@ def _store_index_raw(object_env, index_path, fingerprint, raw):
     )
 
 
-def _write_tree_persistent_key(object_env, index_path, fingerprint):
+def _write_tree_persistent_key(object_env, index_path, identity):
     return _persistent_merge_key(
         _WRITE_TREE_SCHEMA,
         object_env,
         index_path,
-        _stat_fingerprint_tag(fingerprint),
+        identity,
     )
 
 
@@ -5229,28 +5432,28 @@ def _valid_write_tree_payload(data):
     return oid
 
 
-def _cached_write_tree(object_env, index_path, fingerprint):
-    if object_env is None or index_path is None or fingerprint is None:
+def _cached_write_tree(object_env, index_path, identity):
+    if object_env is None or index_path is None or identity is None:
         return None
     return _persistent_get(
         _WRITE_TREE_SECTION,
-        _write_tree_persistent_key(object_env, index_path, fingerprint),
+        _write_tree_persistent_key(object_env, index_path, identity),
         _valid_write_tree_payload,
     )
 
 
-def _store_write_tree(object_env, index_path, fingerprint, oid):
+def _store_write_tree(object_env, index_path, identity, oid):
     if (
         object_env is None
         or index_path is None
-        or fingerprint is None
+        or identity is None
         or not isinstance(oid, str)
         or not _FULL_OID_RE.fullmatch(oid)
     ):
         return
     _persistent_store(
         _WRITE_TREE_SECTION,
-        _write_tree_persistent_key(object_env, index_path, fingerprint),
+        _write_tree_persistent_key(object_env, index_path, identity),
         {"oid": oid},
         _WRITE_TREE_LIMIT,
         _valid_write_tree_payload,
@@ -23722,6 +23925,7 @@ _DISCOVERY_MEMOS = [
     _MERGE_BASE_MEMO,
     _ANCESTRY_OBJECT_ENV,
     _WRITE_TREES,
+    _INDEX_PARSED,
     _PAR_REFS_CACHE,
 ]
 _HISTORY_MEMOS = [

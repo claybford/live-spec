@@ -35,8 +35,10 @@ better.
 - **`lspec.py`**, **`lspec_core/`** and **`hooks/`** — maintenance automation (Python standard
   library only, except `find`): a validator, a commit gate that asks each commit
   the questions the protocol says to ask, git hooks that hold it to its answers
-  (sharing `hooks/lspec-hook-cache.py`, which verifies and caches the staged or
-  committed package under `.git/lspec-pkg-v2-*`),
+  (sharing `hooks/lspec-hook-cache.py`, which verifies the installed helper
+  against the selected Git blob, fetches a blob-keyed copy only on a miss and
+  caches verified staged or committed package sources with checked-hash
+  bytecode under `.git/lspec-pkg-v2-*`; old two-blob caches are read unchanged),
   the verbs that move content between repositories (`import`, `export`,
   `graduate`, `copy`), and `find`, which matches a question main gives no
   direction for against the supporting specs' passages and points a session to

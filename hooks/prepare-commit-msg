@@ -6,17 +6,20 @@
 # Commit with `git commit --no-edit`. Install:
 #   ln -sf ../../hooks/prepare-commit-msg .git/hooks/prepare-commit-msg
 set -e
-# One rev-parse supplies the paths and repository geometry Python would
-# otherwise query again. The shared helper parses the selected index directly,
-# derives the lspec_core tree identity and verifies cached bytes against Git
-# before importing the launcher. A partial repository or an old revision fails
-# the combined query; fall back to the launcher query with no hook facts so
-# Python performs its normal discovery, and the legacy single-file cache runs
-# when no package exists.
+# One combined rev-parse supplies the paths, the staged launcher and helper
+# blobs, and the repository geometry Python would otherwise query again.
+# The shared helper parses the selected index directly, derives the lspec_core
+# tree identity and verifies cached bytes against Git before importing the
+# launcher. A partial repository (unborn HEAD, bare) or an old revision
+# without the helper fails this query; the fallbacks carry no hook facts.
 NL='
 '
 hook_facts=0
-if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+helper_oid=""
+coreblob=""
+pkg_tree=""
+head_tree=""
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py :hooks/lspec-hook-cache.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -24,6 +27,8 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   index=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  helper_oid=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   shallow=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
@@ -38,7 +43,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   head_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   short=${rest%%"$NL"*}
-  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
+  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$helper_oid" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
     hook_facts=1
     export LSPEC_HOOK_FACTS=1
     export LSPEC_HOOK_ROOT="$root"
@@ -55,7 +60,35 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
 fi
 if [ "$hook_facts" = 0 ]; then
   unset LSPEC_HOOK_FACTS LSPEC_HOOK_ROOT LSPEC_HOOK_GITDIR LSPEC_HOOK_SHALLOW LSPEC_HOOK_COMMON LSPEC_HOOK_OBJECT_FORMAT LSPEC_HOOK_HOOKS LSPEC_HOOK_HEAD LSPEC_HOOK_HEAD_TREE LSPEC_HOOK_SHORT LSPEC_HOOK_INDEX
-  rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --show-object-format)
+  helper_oid=""
+  coreblob=""
+  pkg_tree=""
+  head_tree=""
+  if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py :hooks/lspec-hook-cache.py --show-object-format); then
+  root=${rev%%"$NL"*}
+  rest=${rev#*"$NL"}
+  gitdir=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  index=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  blob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  helper_oid=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  objfmt=${rest%%"$NL"*}
+  elif rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py :lspec_core/__init__.py --show-object-format); then
+  root=${rev%%"$NL"*}
+  rest=${rev#*"$NL"}
+  gitdir=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  index=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  blob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  coreblob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  objfmt=${rest%%"$NL"*}
+  elif rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --show-object-format); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -65,6 +98,12 @@ if [ "$hook_facts" = 0 ]; then
   blob=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   objfmt=${rest%%"$NL"*}
+  else
+    exit 1
+  fi
+  if [ -z "$root" ] || [ -z "$gitdir" ] || [ -z "$index" ] || [ -z "$blob" ] || [ -z "$objfmt" ]; then
+    exit 1
+  fi
 fi
 case "$1" in
   # POSIX absolute, Windows drive-letter absolute, and UNC (\\server or //server)
@@ -97,22 +136,301 @@ helper="$hook_dir/lspec-hook-cache.py"
 if [ ! -f "$helper" ]; then
   helper="$root/hooks/lspec-hook-cache.py"
 fi
-if [ ! -f "$helper" ]; then
-  printf '%s\n' "prepare-commit-msg: lspec-hook-cache.py is missing beside the hooks; copy the complete hooks/ set" >&2
-  exit 1
-fi
 LSPEC_TOOL_ROOT="$root" "$py" -c '
-import importlib.util, os, sys
+import atexit, hashlib, importlib.util, os, subprocess, sys, tempfile, types
 cwd = os.getcwd()
 sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
-p = sys.argv[1]
-write_bytecode = sys.dont_write_bytecode
-sys.dont_write_bytecode = True
-try:
-    s = importlib.util.spec_from_file_location("lspec_hook_cache", p)
-    m = importlib.util.module_from_spec(s)
-    s.loader.exec_module(m)
-finally:
-    sys.dont_write_bytecode = write_bytecode
-raise SystemExit(m.run(sys.argv[2:]))
-' "$helper" staged "$root" "$gitdir" "$index" "$objfmt" "$blob" "" "" hook prepare-commit-msg "$msg" ${2:+"$2"}
+helper_path = sys.argv[1]
+expected_helper = sys.argv[2]
+mode = sys.argv[3]
+root = sys.argv[4]
+gitdir = sys.argv[5]
+index = sys.argv[6]
+objfmt = sys.argv[7]
+blob = sys.argv[8]
+coreblob = sys.argv[9]
+pkg_tree = sys.argv[10]
+head_tree = sys.argv[11]
+tool_args = sys.argv[12:]
+
+def git_env():
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    if gitdir:
+        env["GIT_DIR"] = gitdir
+    if index:
+        env["GIT_INDEX_FILE"] = index
+    return env
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+def oid_len():
+    if objfmt == "sha1":
+        return 20
+    if objfmt == "sha256":
+        return 32
+    return 0
+
+def blob_hex(data, width):
+    if width == 20:
+        digest = hashlib.sha1()
+    else:
+        digest = hashlib.sha256()
+    digest.update(b"blob " + str(len(data)).encode("ascii") + b"\0")
+    digest.update(data)
+    return digest.hexdigest()
+
+def git_blobs(oids):
+    width = oid_len()
+    if width == 0:
+        raise SystemExit("hook: unknown Git object format")
+    oids = [x.lower() for x in oids]
+    if not oids:
+        return {}
+    request = "".join(x + "\n" for x in oids).encode("ascii")
+    try:
+        result = subprocess.run(["git", "cat-file", "--batch"], cwd=root, env=git_env(), input=request, capture_output=True)
+    except OSError as exc:
+        raise SystemExit("hook: cannot run git cat-file: %s" % (exc,))
+    if result.returncode:
+        raise SystemExit("hook: cannot read selected Git objects")
+    out = result.stdout
+    pos = 0
+    found = {}
+    for oid in oids:
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            raise SystemExit("hook: malformed git cat-file output")
+        fields = out[pos:nl].split(b" ")
+        if len(fields) != 3:
+            raise SystemExit("hook: Git object %s is unavailable" % (oid,))
+        try:
+            size = int(fields[2])
+        except ValueError:
+            raise SystemExit("hook: malformed git cat-file size")
+        start = nl + 1
+        end = start + size
+        if end + 1 > len(out) or out[end:end + 1] != b"\n":
+            raise SystemExit("hook: truncated git cat-file output")
+        data = out[start:end]
+        if blob_hex(data, width) != oid:
+            raise SystemExit("hook: Git object %s does not match its id" % (oid,))
+        found[oid] = data
+        pos = end + 1
+    return found
+
+def load_helper(data, filename):
+    module = types.ModuleType("lspec_hook_cache")
+    module.__file__ = filename
+    sys.modules["lspec_hook_cache"] = module
+    exec(compile(data, filename, "exec"), module.__dict__)
+    return module
+
+if expected_helper:
+    width = oid_len()
+    if width == 0:
+        raise SystemExit("hook: unknown Git object format")
+    expected_helper = expected_helper.lower()
+    data = read_bytes(helper_path)
+    if data is not None and blob_hex(data, width) == expected_helper:
+        module = load_helper(data, helper_path)
+    else:
+        target = os.path.join(gitdir, "lspec-helper-" + expected_helper + ".py")
+        cached = read_bytes(target)
+        if cached is not None and blob_hex(cached, width) == expected_helper:
+            module = load_helper(cached, target)
+        else:
+            data = git_blobs([expected_helper])[expected_helper]
+            published = False
+            temp_path = None
+            try:
+                os.makedirs(gitdir, exist_ok=True)
+                fd, temp_path = tempfile.mkstemp(prefix="lspec-helper-" + expected_helper + ".tmp-", suffix=".py", dir=gitdir)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                if not os.path.lexists(target):
+                    try:
+                        os.rename(temp_path, target)
+                        temp_path = None
+                        published = True
+                    except OSError:
+                        pass
+                if temp_path is not None:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
+            except OSError:
+                if temp_path is not None:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
+            module = load_helper(data, target if published else helper_path)
+    raise SystemExit(module.run([mode, root, gitdir, index, objfmt, blob, pkg_tree, head_tree] + tool_args))
+
+width = oid_len()
+if width == 0:
+    raise SystemExit("hook: unknown Git object format")
+
+def write_bytes(path, data, mode_bits=0o644):
+    parent = os.path.dirname(path)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        os.chmod(path, mode_bits)
+    except OSError as exc:
+        raise SystemExit("hook: cannot write cached file: %s" % (exc,))
+
+def write_new(target, data):
+    parent = os.path.dirname(target)
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError:
+        return False
+    if os.path.lexists(target):
+        return False
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix=os.path.basename(target) + ".tmp-", suffix=".py", dir=parent)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if not os.path.lexists(target):
+            try:
+                os.rename(temp_path, target)
+                temp_path = None
+                return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+    return False
+
+def temp_dir(prefix):
+    try:
+        path = tempfile.mkdtemp(prefix=prefix, dir=gitdir)
+    except OSError:
+        try:
+            path = tempfile.mkdtemp(prefix=prefix)
+        except OSError as exc:
+            raise SystemExit("hook: cannot create temporary cache: %s" % (exc,))
+    atexit.register(lambda p=path: __import__("shutil").rmtree(p, ignore_errors=True))
+    return path
+
+def has_bytecode(directory):
+    for dirpath, dirnames, filenames in os.walk(directory):
+        for name in filenames:
+            if name.endswith(".pyc"):
+                return True
+    return False
+
+def run_source(tool):
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        data = read_bytes(tool)
+        if data is None:
+            raise SystemExit("hook: cached launcher is missing")
+        argv = ["lspec.py"] + list(tool_args)
+        sys.argv = argv
+        module = types.ModuleType("lspec_tool")
+        module.__file__ = tool
+        module.__package__ = ""
+        exec(compile(data, tool, "exec"), module.__dict__)
+        main = getattr(module, "main", None)
+        if main is None:
+            main_module = types.ModuleType("__main__")
+            main_module.__file__ = tool
+            main_module.__package__ = ""
+            exec(compile(data, tool, "exec"), main_module.__dict__)
+            raise SystemExit(0)
+        raise SystemExit(main(argv))
+    finally:
+        sys.dont_write_bytecode = previous
+
+if coreblob:
+    cache_dir = os.path.join(gitdir, "lspec-" + blob + "-" + coreblob)
+    launcher = os.path.join(cache_dir, "lspec.py")
+    core = os.path.join(cache_dir, "lspec_core", "__init__.py")
+    launcher_data = read_bytes(launcher)
+    core_data = read_bytes(core)
+    launcher_ok = launcher_data is not None and blob_hex(launcher_data, width) == blob.lower()
+    core_ok = core_data is not None and blob_hex(core_data, width) == coreblob.lower()
+    poisoned = has_bytecode(cache_dir) if os.path.isdir(cache_dir) else False
+    if launcher_ok and core_ok and not poisoned:
+        run_source(launcher)
+    if (launcher_data is not None and not launcher_ok) or (core_data is not None and not core_ok) or poisoned:
+        missing = []
+        if not launcher_ok:
+            missing.append(blob)
+        if not core_ok:
+            missing.append(coreblob)
+        fetched = git_blobs(missing) if missing else {}
+        if not launcher_ok:
+            launcher_data = fetched[blob.lower()]
+        if not core_ok:
+            core_data = fetched[coreblob.lower()]
+        directory = temp_dir("lspec-" + blob + "-" + coreblob + ".tmp-")
+        tool = os.path.join(directory, "lspec.py")
+        write_bytes(tool, launcher_data)
+        write_bytes(os.path.join(directory, "lspec_core", "__init__.py"), core_data)
+        run_source(tool)
+    missing = []
+    if not launcher_ok:
+        missing.append(blob)
+    if not core_ok:
+        missing.append(coreblob)
+    fetched = git_blobs(missing) if missing else {}
+    if not launcher_ok:
+        launcher_data = fetched[blob.lower()]
+    if not core_ok:
+        core_data = fetched[coreblob.lower()]
+    try:
+        write_new(launcher, launcher_data)
+        write_new(core, core_data)
+    except OSError:
+        pass
+    launcher_data = read_bytes(launcher)
+    core_data = read_bytes(core)
+    if launcher_data is not None and core_data is not None and blob_hex(launcher_data, width) == blob.lower() and blob_hex(core_data, width) == coreblob.lower() and not has_bytecode(cache_dir):
+        run_source(launcher)
+    directory = temp_dir("lspec-" + blob + "-" + coreblob + ".tmp-")
+    tool = os.path.join(directory, "lspec.py")
+    write_bytes(tool, launcher_data if launcher_data is not None else fetched[blob.lower()])
+    write_bytes(os.path.join(directory, "lspec_core", "__init__.py"), core_data if core_data is not None else fetched[coreblob.lower()])
+    run_source(tool)
+else:
+    canonical = os.path.join(gitdir, "lspec-" + blob + ".py")
+    data = read_bytes(canonical)
+    if data is not None and blob_hex(data, width) == blob.lower():
+        run_source(canonical)
+    fetched = git_blobs([blob])[blob.lower()]
+    if data is not None:
+        directory = temp_dir("lspec-" + blob + ".tmp-")
+        tool = os.path.join(directory, "lspec-" + blob + ".py")
+        write_bytes(tool, fetched)
+        run_source(tool)
+    try:
+        write_new(canonical, fetched)
+    except OSError:
+        pass
+    current = read_bytes(canonical)
+    if current is not None and blob_hex(current, width) == blob.lower():
+        run_source(canonical)
+    directory = temp_dir("lspec-" + blob + ".tmp-")
+    tool = os.path.join(directory, "lspec-" + blob + ".py")
+    write_bytes(tool, fetched)
+    run_source(tool)
+' "$helper" "$helper_oid" staged "$root" "$gitdir" "$index" "$objfmt" "$blob" "$coreblob" "$pkg_tree" "$head_tree" hook prepare-commit-msg "$msg" ${2:+"$2"}

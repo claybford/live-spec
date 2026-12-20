@@ -6994,6 +6994,47 @@ TOOLSET_FILES = tuple(
 )
 
 
+def _toolset_package_modules(col, root):
+    """The lspec_core Python modules the selected basis carries beside main:
+    a worktree walk for worktree reads, selected index entries for staged reads
+    and selected tree entries for a commit basis, reusing those listings."""
+    package_modules = {"lspec_core/__init__.py"}
+    basis = getattr(col, "basis", "worktree")
+    if basis == "worktree":
+        for dirpath, dirnames, filenames in os.walk(
+            os.path.join(root, "lspec_core")
+        ):
+            dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+            for filename in filenames:
+                if filename.endswith(".py"):
+                    full = os.path.join(dirpath, filename)
+                    package_modules.add(
+                        posix(os.path.relpath(full, root))
+                    )
+        return package_modules
+    top = repo_root()
+    if top is None:
+        return package_modules
+    prefix = posix(os.path.relpath(canon(root), canon(top)))
+    prefix = "" if prefix in ("", ".") else prefix.rstrip("/") + "/"
+    package_prefix = prefix + "lspec_core/"
+    if basis == "staged":
+        names = index_listing(top)
+    else:
+        ref = getattr(col, "_read_basis", basis)
+        names = [
+            name
+            for name, (kind, _oid) in tree_listing(top, ref).items()
+            if kind == "blob"
+        ]
+    for name in names:
+        if name.startswith(package_prefix) and name.endswith(".py"):
+            package_modules.add(
+                "lspec_core/" + name[len(package_prefix) :]
+            )
+    return package_modules
+
+
 def toolset_failures(col):
     """An instance that carries lspec.py carries the rest of the tool set at
     the same revision: the stylesheet, the launchers, the line-ending
@@ -7015,14 +7056,7 @@ def toolset_failures(col):
     for name in TOOLSET_FILES:
         if not at(os.path.join(root, name)):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")
-    package_modules = {"lspec_core/__init__.py"}
-    tool_base = tool_root()
-    for dirpath, dirnames, filenames in os.walk(os.path.join(tool_base, "lspec_core")):
-        dirnames[:] = [name for name in dirnames if name != "__pycache__"]
-        for filename in filenames:
-            if filename.endswith(".py"):
-                full = os.path.join(dirpath, filename)
-                package_modules.add(posix(os.path.relpath(full, tool_base)))
+    package_modules = _toolset_package_modules(col, root)
     for name in sorted(package_modules) + ["lspec_core/.gitignore"]:
         if not at(os.path.join(root, *name.split("/"))):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")

@@ -1,12 +1,13 @@
 # Part of lspec (github.com/claybford/live-spec). Copyright (c) 2026 Clayton Ford.
 # MIT License; the full notice heads lspec.py.
 """Shared hook cache materializer: one verified whole-package directory per
-staged or HEAD lspec.py launcher and lspec_core tree identity.
+staged or HEAD lspec.py launcher, lspec_core tree identity and Python cache tag.
 
 The four hooks run this module in their existing Python process. On the normal
 DIRC v2/v3 path no Git process is added when the cache is warm; a cold package
-uses one `git cat-file --batch` process. Cached bytes are verified against the
-selected Git index or HEAD tree identity before the launcher is imported.
+uses one `git cat-file --batch` process. Cached sources, checked-hash bytecode
+and launcher are verified against the selected Git index or HEAD tree identity
+before the launcher is imported; the hooks verify this helper the same way.
 """
 
 import atexit
@@ -15,11 +16,14 @@ import hashlib
 import importlib.util
 import json
 import os
+import py_compile
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import types
 
 CACHE_PREFIX = "lspec-pkg-v2-"
 LEGACY_PREFIX = "lspec-"
@@ -397,10 +401,17 @@ def _package_entries(entries, oid_len):
     return launcher, package
 
 
-def _cache_key(oid_len, launcher_oid, tree_oid):
+def _cache_tag():
+    return sys.implementation.cache_tag or "none"
+
+
+def _cache_key(oid_len, launcher_oid, tree_oid, cache_tag=None):
+    if cache_tag is None:
+        cache_tag = _cache_tag()
     digest = hashlib.sha256()
     digest.update(b"lspec-pkg-v2\0")
     digest.update(_object_format(oid_len).encode("ascii") + b"\0")
+    digest.update(cache_tag.encode("ascii") + b"\0")
     digest.update(launcher_oid.hex().encode("ascii") + b"\0")
     digest.update(tree_oid.hex().encode("ascii"))
     return digest.hexdigest()[:32]
@@ -426,7 +437,8 @@ def _staged_plan(root, gitdir, index, objfmt):
             "path": _legacy_path(gitdir, launcher_oid),
         }
     tree_oid = _build_tree(package, oid_len)
-    key = _cache_key(oid_len, launcher_oid, tree_oid)
+    cache_tag = _cache_tag()
+    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
     return {
         "kind": "package",
         "oid_len": oid_len,
@@ -434,6 +446,7 @@ def _staged_plan(root, gitdir, index, objfmt):
         "launcher_mode": launcher_mode,
         "package_entries": package,
         "tree_oid": tree_oid,
+        "cache_tag": cache_tag,
         "key": key,
         "path": os.path.join(gitdir, CACHE_PREFIX + key),
     }
@@ -463,7 +476,8 @@ def _head_plan(root, gitdir, index, objfmt, blob, pkg_tree, head_tree):
         raise CacheError("malformed HEAD package tree object id")
     if len(tree_oid) != oid_len:
         raise CacheError("malformed HEAD package tree object id")
-    key = _cache_key(oid_len, launcher_oid, tree_oid)
+    cache_tag = _cache_tag()
+    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
     return {
         "kind": "package",
         "oid_len": oid_len,
@@ -472,6 +486,7 @@ def _head_plan(root, gitdir, index, objfmt, blob, pkg_tree, head_tree):
         "package_entries": None,
         "tree_oid": tree_oid,
         "head_tree": head_tree,
+        "cache_tag": cache_tag,
         "key": key,
         "path": os.path.join(gitdir, CACHE_PREFIX + key),
     }
@@ -534,8 +549,74 @@ def _read_manifest(cache_dir):
         raise CacheError("cache manifest is malformed")
 
 
-def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid):
-    if not os.path.isdir(cache_dir):
+def _check_cached_mode(path, mode):
+    if os.name == "nt":
+        return
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise CacheError("cannot stat cached file: %s" % (exc,))
+    if not stat.S_ISREG(st.st_mode):
+        raise CacheError("cached file is not a regular file")
+    if bool(st.st_mode & 0o111) != (mode == 0o100755):
+        raise CacheError("cached file mode does not match the manifest")
+
+
+def _walk_cache_bytecode(cache_dir):
+    found = {}
+    stack = [(cache_dir, "")]
+    while stack:
+        directory, prefix = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            raise CacheError("cannot read cached directory: %s" % (exc,))
+        for entry in entries:
+            if entry.is_symlink():
+                raise CacheError("unsupported cached symlink")
+            rel = prefix + entry.name
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((entry.path, rel + "/"))
+            elif entry.is_file(follow_symlinks=False):
+                if entry.name.endswith(".pyc"):
+                    found[rel] = entry.path
+                elif "__pycache__" in rel.split("/"):
+                    raise CacheError("unexpected cached bytecode entry")
+            else:
+                raise CacheError("unsupported cached file type")
+    return found
+
+
+def _verify_pyc_header(data, source_bytes):
+    if len(data) < 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+        raise CacheError("cached bytecode is not valid for this Python")
+    flags = int.from_bytes(data[4:8], "little")
+    if flags != 0b11:
+        raise CacheError("cached bytecode must use checked-hash invalidation")
+    source_hash = getattr(importlib.util, "source_hash", None)
+    if source_hash is None or data[8:16] != source_hash(source_bytes):
+        raise CacheError("cached bytecode does not match the verified source")
+
+
+def _expected_pyc_map(cache_dir, sources):
+    expected = {}
+    for rel, source_path in sources.items():
+        if not rel.endswith(b".py"):
+            continue
+        try:
+            cached = importlib.util.cache_from_source(source_path)
+        except (NotImplementedError, ValueError):
+            raise CacheError("cannot locate the bytecode path for this Python")
+        rel_pyc = os.path.relpath(cached, cache_dir).replace(os.sep, "/")
+        expected[rel_pyc] = source_path
+    return expected
+
+
+def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid, cache_tag=None):
+    cache_tag = _cache_tag() if cache_tag is None else cache_tag
+    if cache_tag != _cache_tag():
+        raise CacheError("cache bytecode tag does not match this Python")
+    if not os.path.isdir(cache_dir) or os.path.islink(cache_dir):
         raise CacheError("cache directory is missing")
     manifest = _read_manifest(cache_dir)
     if not isinstance(manifest, dict):
@@ -544,13 +625,18 @@ def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid):
         raise CacheError("cache manifest has the wrong format")
     if manifest.get("object_format") != _object_format(oid_len):
         raise CacheError("cache manifest has the wrong object format")
-    expected_key = _cache_key(oid_len, launcher_oid, tree_oid)
+    if manifest.get("cache_tag") != cache_tag:
+        raise CacheError("cache manifest has the wrong bytecode tag")
+    expected_key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
     if manifest.get("key") != expected_key:
         raise CacheError("cache manifest has the wrong key")
     if manifest.get("launcher_oid") != launcher_oid.hex():
         raise CacheError("cache manifest has the wrong launcher")
     if manifest.get("tree_oid") != tree_oid.hex():
         raise CacheError("cache manifest has the wrong tree")
+    launcher_mode = manifest.get("launcher_mode")
+    if launcher_mode not in _REGULAR_MODES:
+        raise CacheError("cache manifest launcher mode is malformed")
     items = manifest.get("entries")
     if not isinstance(items, list):
         raise CacheError("cache manifest entries are malformed")
@@ -571,7 +657,7 @@ def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid):
             raise CacheError("cache manifest entry is malformed")
         expected[rel] = (mode, oid)
     package_dir = os.path.join(cache_dir, "lspec_core")
-    if not os.path.isdir(package_dir):
+    if not os.path.isdir(package_dir) or os.path.islink(package_dir):
         raise CacheError("cached package directory is missing")
     actual = {}
     _walk_package(package_dir, b"", actual)
@@ -582,10 +668,13 @@ def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid):
             continue
         raise CacheError("unexpected cached entry %s" % (entry,))
     tree_entries = []
+    sources = {}
     for rel, (mode, manifest_oid) in expected.items():
         computed = _file_blob_oid(actual[rel], oid_len)
         if computed != manifest_oid:
             raise CacheError("cached package content does not match the manifest")
+        _check_cached_mode(actual[rel], mode)
+        sources[b"lspec_core/" + rel] = actual[rel]
         tree_entries.append((rel, mode, computed))
     if _build_tree(tree_entries, oid_len) != tree_oid:
         raise CacheError("cached package tree does not match Git")
@@ -594,6 +683,54 @@ def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid):
         raise CacheError("cached launcher is missing")
     if _file_blob_oid(launcher_path, oid_len) != launcher_oid:
         raise CacheError("cached launcher does not match Git")
+    _check_cached_mode(launcher_path, launcher_mode)
+    sources[b"lspec.py"] = launcher_path
+    bytecode = manifest.get("bytecode")
+    pycs = manifest.get("pycs")
+    if not isinstance(bytecode, bool) or not isinstance(pycs, list):
+        raise CacheError("cache manifest bytecode fields are malformed")
+    actual_pycs = _walk_cache_bytecode(cache_dir)
+    if not bytecode:
+        if pycs:
+            raise CacheError("cache manifest lists bytecode while disabled")
+        if actual_pycs:
+            raise CacheError("unexpected cached bytecode file")
+        return manifest
+    expected_pycs = _expected_pyc_map(cache_dir, sources)
+    manifest_pycs = {}
+    for item in pycs:
+        if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
+            raise CacheError("cache manifest bytecode entry is malformed")
+        path_value = item["path"]
+        sha256 = item["sha256"]
+        _path_bytes(path_value)
+        if (
+            not isinstance(sha256, str)
+            or len(sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in sha256)
+        ):
+            raise CacheError("cache manifest bytecode entry is malformed")
+        if path_value in manifest_pycs:
+            raise CacheError("cache manifest bytecode entry is duplicated")
+        manifest_pycs[path_value] = sha256
+    if set(manifest_pycs) != set(expected_pycs):
+        raise CacheError("cache manifest bytecode paths do not match the sources")
+    if set(actual_pycs) != set(expected_pycs):
+        raise CacheError("cached bytecode files do not match the manifest")
+    for rel_pyc, source_path in expected_pycs.items():
+        try:
+            with open(actual_pycs[rel_pyc], "rb") as fh:
+                pyc_data = fh.read()
+        except OSError as exc:
+            raise CacheError("cannot read cached bytecode: %s" % (exc,))
+        if hashlib.sha256(pyc_data).hexdigest() != manifest_pycs[rel_pyc]:
+            raise CacheError("cached bytecode content does not match the manifest")
+        try:
+            with open(source_path, "rb") as fh:
+                source_data = fh.read()
+        except OSError as exc:
+            raise CacheError("cannot read cached source: %s" % (exc,))
+        _verify_pyc_header(pyc_data, source_data)
     return manifest
 
 
@@ -741,6 +878,20 @@ def _write_file(path, data, mode):
         pass
 
 
+def _write_manifest(cache_dir, manifest):
+    data = json.dumps(
+        manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    )
+    try:
+        with open(
+            os.path.join(cache_dir, MANIFEST_NAME),
+            "wb",
+        ) as fh:
+            fh.write(data.encode("utf-8") + b"\n")
+    except OSError as exc:
+        raise CacheError("cannot write cache manifest: %s" % (exc,))
+
+
 def _write_package_dir(path, plan, blobs):
     launcher_path = os.path.join(path, "lspec.py")
     _write_file(
@@ -760,9 +911,13 @@ def _write_package_dir(path, plan, blobs):
     manifest = {
         "format": SCHEMA,
         "object_format": _object_format(plan["oid_len"]),
+        "cache_tag": plan["cache_tag"],
         "key": plan["key"],
         "launcher_oid": plan["launcher_oid"].hex(),
         "tree_oid": plan["tree_oid"].hex(),
+        "launcher_mode": plan.get("launcher_mode", 0o100644),
+        "bytecode": False,
+        "pycs": [],
         "entries": [
             {
                 "path": _manifest_path(rel),
@@ -772,17 +927,75 @@ def _write_package_dir(path, plan, blobs):
             for rel, mode, oid in sorted(plan["package_entries"])
         ],
     }
-    data = json.dumps(
-        manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-    )
+    _write_manifest(path, manifest)
+
+
+def _remove_bytecode(cache_dir):
     try:
-        with open(
-            os.path.join(path, MANIFEST_NAME),
-            "wb",
-        ) as fh:
-            fh.write(data.encode("utf-8") + b"\n")
-    except OSError as exc:
-        raise CacheError("cannot write cache manifest: %s" % (exc,))
+        for dirpath, dirnames, filenames in os.walk(cache_dir, topdown=False):
+            for name in filenames:
+                if name.endswith(".pyc"):
+                    try:
+                        os.unlink(os.path.join(dirpath, name))
+                    except OSError:
+                        pass
+            if os.path.basename(dirpath) == "__pycache__":
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _compile_package(cache_dir, plan):
+    manifest = _read_manifest(cache_dir)
+    if sys.dont_write_bytecode or sys.implementation.cache_tag is None:
+        return
+    try:
+        pycs = []
+        canonical = plan["path"]
+        launcher_src = _safe_join(cache_dir, b"lspec.py")
+        sources = [(b"lspec.py", launcher_src)]
+        package_dir = os.path.join(cache_dir, "lspec_core")
+        for rel, _mode, _oid in plan["package_entries"]:
+            sources.append((b"lspec_core/" + rel, _safe_join(package_dir, rel)))
+        for rel, src_path in sources:
+            if not rel.endswith(b".py"):
+                continue
+            pyc_path = importlib.util.cache_from_source(src_path)
+            try:
+                os.makedirs(os.path.dirname(pyc_path), exist_ok=True)
+            except OSError as exc:
+                raise CacheError("cannot create bytecode directory: %s" % (exc,))
+            dfile = _safe_join(canonical, rel)
+            py_compile.compile(
+                src_path,
+                cfile=pyc_path,
+                dfile=dfile,
+                doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+            )
+            try:
+                with open(pyc_path, "rb") as fh:
+                    pyc_data = fh.read()
+            except OSError as exc:
+                raise CacheError("cannot read generated bytecode: %s" % (exc,))
+            rel_pyc = os.path.relpath(pyc_path, cache_dir).replace(os.sep, "/")
+            pycs.append(
+                {
+                    "path": rel_pyc,
+                    "sha256": hashlib.sha256(pyc_data).hexdigest(),
+                }
+            )
+        manifest["bytecode"] = True
+        manifest["pycs"] = sorted(pycs, key=lambda item: item["path"])
+        _write_manifest(cache_dir, manifest)
+    except Exception:
+        _remove_bytecode(cache_dir)
+        manifest["bytecode"] = False
+        manifest["pycs"] = []
+        _write_manifest(cache_dir, manifest)
 
 
 def _cleanup_later(path, directory):
@@ -852,19 +1065,28 @@ def _materialize_package(plan, root, gitdir, reader_factory, head_entries=False)
         blobs = _fetch_blobs(reader, plan, oid_len)
     finally:
         reader.close()
+    private_temp = False
     try:
         os.makedirs(gitdir, exist_ok=True)
         temp_path = tempfile.mkdtemp(
             prefix=CACHE_PREFIX + plan["key"] + ".tmp-", dir=gitdir
         )
-    except OSError as exc:
-        raise CacheError("cannot create a hook cache directory: %s" % (exc,))
+    except OSError:
+        try:
+            temp_path = tempfile.mkdtemp(prefix=CACHE_PREFIX + plan["key"] + ".tmp-")
+        except OSError as exc:
+            raise CacheError("cannot create a hook cache directory: %s" % (exc,))
+        private_temp = True
     try:
         _write_package_dir(temp_path, plan, blobs)
+        _compile_package(temp_path, plan)
         _verify_package(temp_path, oid_len, launcher_oid, tree_oid)
     except Exception:
         shutil.rmtree(temp_path, ignore_errors=True)
         raise
+    if private_temp:
+        _cleanup_later(temp_path, True)
+        return temp_path
     return _publish(temp_path, canonical, oid_len, launcher_oid, tree_oid, True)
 
 
@@ -883,17 +1105,31 @@ def _materialize_legacy(plan, root, gitdir, reader_factory):
     finally:
         reader.close()
     data = blobs[launcher_oid]
-    os.makedirs(os.path.dirname(canonical), exist_ok=True)
+    parent = os.path.dirname(canonical)
+    temp_dir = parent
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError:
+        temp_dir = None
     try:
         fd, temp_path = tempfile.mkstemp(
             prefix=LEGACY_PREFIX + launcher_oid.hex() + ".py.tmp-",
-            dir=os.path.dirname(canonical),
+            suffix=".py",
+            dir=temp_dir,
         )
         os.close(fd)
-    except OSError as exc:
-        raise CacheError("cannot create a legacy hook cache file: %s" % (exc,))
+    except OSError:
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix=LEGACY_PREFIX + launcher_oid.hex() + ".py.tmp-",
+                suffix=".py",
+            )
+            os.close(fd)
+        except OSError as exc:
+            raise CacheError("cannot create a legacy hook cache file: %s" % (exc,))
     try:
         _write_file(temp_path, data, 0o644)
+        _verify_legacy(temp_path, oid_len, launcher_oid)
         if os.path.lexists(canonical):
             try:
                 _verify_legacy(canonical, oid_len, launcher_oid)
@@ -948,19 +1184,60 @@ def _prepare(mode, root, gitdir, index, objfmt, blob, pkg_tree, head_tree):
     raise CacheError("unknown hook cache mode")
 
 
+def _read_manifest_safely(cache_dir):
+    try:
+        return _read_manifest(cache_dir)
+    except CacheError:
+        return None
+
+
+def _run_source_tool(tool, argv):
+    try:
+        with open(tool, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise CacheError("cannot read cached tool: %s" % (exc,))
+    code = compile(data, tool, "exec")
+    module = types.ModuleType("lspec_tool")
+    module.__file__ = tool
+    module.__package__ = ""
+    sys.argv = argv
+    exec(code, module.__dict__)
+    main = getattr(module, "main", None)
+    if main is None:
+        main_module = types.ModuleType("__main__")
+        main_module.__file__ = tool
+        main_module.__package__ = ""
+        exec(code, main_module.__dict__)
+        return 0
+    return main(argv)
+
+
 def _run_tool(tool, tool_args):
     cwd = os.getcwd()
     sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
-    spec = importlib.util.spec_from_file_location("lspec_tool", tool)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
     argv = ["lspec.py"] + list(tool_args)
-    sys.argv = argv
-    main = getattr(module, "main", None)
-    if main is None:
-        runpy.run_path(tool, run_name="__main__")
-        return 0
-    return main(argv)
+    cache_dir = os.path.dirname(os.path.abspath(tool))
+    manifest = _read_manifest_safely(cache_dir)
+    if manifest is None:
+        return _run_source_tool(tool, argv)
+    use_bytecode = manifest.get("bytecode") is True
+    previous = sys.dont_write_bytecode
+    if not use_bytecode:
+        sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("lspec_tool", tool)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.argv = argv
+        main = getattr(module, "main", None)
+        if main is None:
+            runpy.run_path(tool, run_name="__main__")
+            return 0
+        return main(argv)
+    finally:
+        if not use_bytecode:
+            sys.dont_write_bytecode = previous
 
 
 def _run_tool_or_exit(tool, tool_args):

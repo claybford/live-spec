@@ -16,7 +16,7 @@ helper_oid=""
 coreblob=""
 pkg_tree=""
 head_tree=""
-if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index HEAD:lspec.py HEAD:lspec_core HEAD:hooks/lspec-hook-cache.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index HEAD:lspec.py HEAD:lspec_core HEAD:hooks/lspec-hook-cache.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD 2>/dev/null); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -67,7 +67,7 @@ if [ "$hook_facts" = 0 ]; then
   pkg_tree=""
   head_tree=""
   index=""
-  if rev=$(git rev-parse --show-toplevel --absolute-git-dir --show-object-format HEAD:lspec.py HEAD:lspec_core HEAD:hooks/lspec-hook-cache.py); then
+  if rev=$(git rev-parse --show-toplevel --absolute-git-dir --show-object-format HEAD:lspec.py HEAD:lspec_core HEAD:hooks/lspec-hook-cache.py 2>/dev/null); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -79,7 +79,7 @@ if [ "$hook_facts" = 0 ]; then
   pkg_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   helper_oid=${rest%%"$NL"*}
-  elif rev=$(git rev-parse --show-toplevel --absolute-git-dir --show-object-format HEAD:lspec.py HEAD:hooks/lspec-hook-cache.py); then
+  elif rev=$(git rev-parse --show-toplevel --absolute-git-dir --show-object-format HEAD:lspec.py HEAD:hooks/lspec-hook-cache.py 2>/dev/null); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}

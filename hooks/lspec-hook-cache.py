@@ -1,7 +1,8 @@
 # Part of lspec (github.com/claybford/live-spec). Copyright (c) 2026 Clayton Ford.
 # MIT License; the full notice heads lspec.py.
 """Shared hook cache materializer: one verified whole-package directory per
-staged or HEAD lspec.py launcher, lspec_core tree identity and Python cache tag.
+staged or HEAD lspec.py launcher, lspec_core tree identity, Python cache tag
+and optimization level.
 
 The four hooks run this module in their existing Python process. On the normal
 DIRC v2/v3 path no Git process is added when the cache is warm; a cold package
@@ -405,13 +406,20 @@ def _cache_tag():
     return sys.implementation.cache_tag or "none"
 
 
-def _cache_key(oid_len, launcher_oid, tree_oid, cache_tag=None):
+def _optimize():
+    return int(sys.flags.optimize)
+
+
+def _cache_key(oid_len, launcher_oid, tree_oid, cache_tag=None, optimize=None):
     if cache_tag is None:
         cache_tag = _cache_tag()
+    if optimize is None:
+        optimize = _optimize()
     digest = hashlib.sha256()
     digest.update(b"lspec-pkg-v2\0")
     digest.update(_object_format(oid_len).encode("ascii") + b"\0")
     digest.update(cache_tag.encode("ascii") + b"\0")
+    digest.update(("optimize=%d" % optimize).encode("ascii") + b"\0")
     digest.update(launcher_oid.hex().encode("ascii") + b"\0")
     digest.update(tree_oid.hex().encode("ascii"))
     return digest.hexdigest()[:32]
@@ -438,7 +446,8 @@ def _staged_plan(root, gitdir, index, objfmt):
         }
     tree_oid = _build_tree(package, oid_len)
     cache_tag = _cache_tag()
-    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
+    optimize = _optimize()
+    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag, optimize)
     return {
         "kind": "package",
         "oid_len": oid_len,
@@ -447,6 +456,7 @@ def _staged_plan(root, gitdir, index, objfmt):
         "package_entries": package,
         "tree_oid": tree_oid,
         "cache_tag": cache_tag,
+        "optimize": optimize,
         "key": key,
         "path": os.path.join(gitdir, CACHE_PREFIX + key),
     }
@@ -477,7 +487,8 @@ def _head_plan(root, gitdir, index, objfmt, blob, pkg_tree, head_tree):
     if len(tree_oid) != oid_len:
         raise CacheError("malformed HEAD package tree object id")
     cache_tag = _cache_tag()
-    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
+    optimize = _optimize()
+    key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag, optimize)
     return {
         "kind": "package",
         "oid_len": oid_len,
@@ -487,6 +498,7 @@ def _head_plan(root, gitdir, index, objfmt, blob, pkg_tree, head_tree):
         "tree_oid": tree_oid,
         "head_tree": head_tree,
         "cache_tag": cache_tag,
+        "optimize": optimize,
         "key": key,
         "path": os.path.join(gitdir, CACHE_PREFIX + key),
     }
@@ -612,10 +624,15 @@ def _expected_pyc_map(cache_dir, sources):
     return expected
 
 
-def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid, cache_tag=None):
+def _verify_package(
+    cache_dir, oid_len, launcher_oid, tree_oid, cache_tag=None, optimize=None
+):
     cache_tag = _cache_tag() if cache_tag is None else cache_tag
+    optimize = _optimize() if optimize is None else optimize
     if cache_tag != _cache_tag():
         raise CacheError("cache bytecode tag does not match this Python")
+    if optimize != _optimize():
+        raise CacheError("cache optimization level does not match this Python")
     if not os.path.isdir(cache_dir) or os.path.islink(cache_dir):
         raise CacheError("cache directory is missing")
     manifest = _read_manifest(cache_dir)
@@ -627,7 +644,9 @@ def _verify_package(cache_dir, oid_len, launcher_oid, tree_oid, cache_tag=None):
         raise CacheError("cache manifest has the wrong object format")
     if manifest.get("cache_tag") != cache_tag:
         raise CacheError("cache manifest has the wrong bytecode tag")
-    expected_key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag)
+    if manifest.get("optimize") != optimize:
+        raise CacheError("cache manifest has the wrong optimization level")
+    expected_key = _cache_key(oid_len, launcher_oid, tree_oid, cache_tag, optimize)
     if manifest.get("key") != expected_key:
         raise CacheError("cache manifest has the wrong key")
     if manifest.get("launcher_oid") != launcher_oid.hex():
@@ -912,6 +931,7 @@ def _write_package_dir(path, plan, blobs):
         "format": SCHEMA,
         "object_format": _object_format(plan["oid_len"]),
         "cache_tag": plan["cache_tag"],
+        "optimize": plan["optimize"],
         "key": plan["key"],
         "launcher_oid": plan["launcher_oid"].hex(),
         "tree_oid": plan["tree_oid"].hex(),

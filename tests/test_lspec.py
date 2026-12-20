@@ -29999,6 +29999,7 @@ class HookCacheV2(unittest.TestCase):
         manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
         self.assertEqual(manifest["cache_tag"], m._cache_tag())
+        self.assertEqual(manifest["optimize"], sys.flags.optimize)
         self.assertTrue(manifest["bytecode"])
         recorded = {item["path"]: item["sha256"] for item in manifest["pycs"]}
         source = cache / "lspec_core" / "nested" / "extra.py"
@@ -30069,6 +30070,12 @@ class HookCacheV2(unittest.TestCase):
             m._verify_package(
                 cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
             )
+        bad = dict(json.loads(manifest_bytes), optimize=sys.flags.optimize + 1)
+        manifest_path.write_text(json.dumps(bad), encoding="utf-8")
+        with self.assertRaises(m.CacheError):
+            m._verify_package(
+                cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+            )
         manifest_path.write_bytes(manifest_bytes)
         m._verify_package(
             cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
@@ -30084,6 +30091,79 @@ class HookCacheV2(unittest.TestCase):
             m._verify_package(
                 cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
             )
+
+    def test_optimized_python_uses_separate_bytecode_cache_identity(self):
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        out = os.path.join(d, "hook-out.txt")
+
+        def run(env):
+            if os.path.exists(out):
+                os.unlink(out)
+            result = subprocess.run(
+                ["sh", os.path.join(d, "hooks", "pre-commit")],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(
+                "v1+nested:hook,pre-commit",
+                Path(out).read_text(encoding="utf-8"),
+            )
+            self.assertEqual(result.stderr, "")
+
+        base_env = self.hook_env(d, out)
+        base_env.pop("PYTHONOPTIMIZE", None)
+        run(base_env)
+        run(dict(base_env, PYTHONOPTIMIZE="1"))
+
+        gitdir, index, objfmt = self.git_state(d)
+        caches = sorted(Path(gitdir).glob("lspec-pkg-v2-*"))
+        self.assertEqual(len(caches), 2)
+        manifests = {}
+        for cache in caches:
+            manifest = json.loads(
+                (cache / ".lspec-cache.json").read_text(encoding="utf-8")
+            )
+            manifests[manifest["optimize"]] = manifest
+        self.assertEqual(sorted(manifests), [0, 1])
+        self.assertNotEqual(manifests[0]["key"], manifests[1]["key"])
+        self.assertTrue(manifests[0]["bytecode"])
+        self.assertTrue(manifests[1]["bytecode"])
+        self.assertTrue(
+            all(".opt-1." in item["path"] for item in manifests[1]["pycs"])
+        )
+        self.assertTrue(
+            all(".opt-" not in item["path"] for item in manifests[0]["pycs"])
+        )
+        m = self.helper()
+        plan = m._staged_plan(d, gitdir, index, objfmt)
+        current = int(sys.flags.optimize)
+        other = 1 if current == 0 else 0
+        self.assertEqual(plan["optimize"], current)
+        self.assertEqual(
+            plan["key"],
+            m._cache_key(
+                plan["oid_len"],
+                plan["launcher_oid"],
+                plan["tree_oid"],
+                plan["cache_tag"],
+                current,
+            ),
+        )
+        self.assertNotEqual(
+            plan["key"],
+            m._cache_key(
+                plan["oid_len"],
+                plan["launcher_oid"],
+                plan["tree_oid"],
+                plan["cache_tag"],
+                other,
+            ),
+        )
 
     def test_bytecode_disabled_and_unwritable_cache_fallbacks_are_source_safe(self):
         d = self.make_repo(self.package_files())
@@ -30403,6 +30483,59 @@ class HookCacheV2(unittest.TestCase):
         cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
         self.assertEqual(len(rev_parse), 4, starts)
         self.assertEqual(len(cat_file), 0, starts)
+
+    def test_phase1_pre_helper_fallback_is_quiet(self):
+        d = self.make_repo(
+            {
+                "lspec.py": self.stub_launcher(True),
+                "lspec_core/__init__.py": "MARKER = 'phase1'\n",
+            }
+        )
+        self.install_hooks(d)
+        sh("git", "add", "lspec.py", "lspec_core/__init__.py", cwd=d)
+        out = os.path.join(d, "quiet-out.txt")
+        env = self.hook_env(d, out)
+        msg = os.path.join(d, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: phase1\n", encoding="utf-8")
+        for name, args, expected in (
+            ("pre-commit", [], "phase1:hook,pre-commit"),
+            ("prepare-commit-msg", [msg], "phase1:hook,prepare-commit-msg"),
+            ("commit-msg", [msg], "phase1:hook,commit-msg"),
+        ):
+            if os.path.exists(out):
+                os.unlink(out)
+            result = subprocess.run(
+                ["sh", os.path.join(d, "hooks", name)] + args,
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                result.returncode, 0, name + ": " + result.stdout + result.stderr
+            )
+            self.assertEqual(result.stderr, "", name + ": " + result.stderr)
+            self.assertIn(expected, Path(out).read_text(encoding="utf-8"))
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed phase1",
+            cwd=d,
+        )
+        result, out = self.run_postcommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "phase1:check,--clean", Path(out).read_text(encoding="utf-8")
+        )
+        self.assertEqual(result.stderr, "")
 
     def test_toolset_failures_enumerate_package_modules_from_checked_basis(self):
         d = self.make_repo(

@@ -20171,6 +20171,495 @@ class ArchivedRecordsMemo(unittest.TestCase):
             self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
 
 
+class TreeCanonicalViewReuse(unittest.TestCase):
+    """Canonical tree pairs/listings serve tree-file maps and literal archive
+    ls-tree views without repeated Git launches, falling back exactly."""
+
+    CHILD = r"""
+import json, os, sys
+root, repo, commit, phase = sys.argv[1:5]
+sys.path.insert(0, root)
+import lspec
+os.chdir(repo)
+lspec.forget_history()
+lspec._repo_facts(repo)
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(part) for part in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    if phase == "cold":
+        lspec._batch_resolve_objects([commit + "^{tree}"], cwd=repo)
+        calls.clear()
+    files = lspec._par_tree_files(commit)
+    archive_r = lspec._par_archive_ls_tree(commit, recursive=True)
+    archive_n = lspec._par_archive_ls_tree(commit)
+finally:
+    lspec.subprocess.run = real
+lspec.flush_merges()
+print(json.dumps({"calls": calls, "files": files,
+                  "archive_r": archive_r, "archive_n": archive_n}, sort_keys=True))
+"""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def git_calls(self, fn):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(part) for part in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            result = fn()
+        return calls, result
+
+    def count(self, calls, *prefix):
+        return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
+
+    def run_child(self, *args):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        r = subprocess.run(
+            [sys.executable, "-c", self.CHILD, root, *args],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1"),
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def real_archive(self, d, rev, recursive):
+        argv = [
+            "git",
+            "ls-tree",
+            *(["-r"] if recursive else []),
+            "--full-tree",
+            rev,
+            "--",
+            lspec.PAR_ARCHIVE,
+        ]
+        return subprocess.run(
+            argv, cwd=d, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def expected_files(self, d, rev):
+        out = subprocess.run(
+            ["git", "ls-tree", "--full-tree", "-r", "-z", rev],
+            cwd=d,
+            capture_output=True,
+            check=True,
+        ).stdout
+        files = {}
+        for ent in out.split(b"\0"):
+            if ent:
+                meta, path = ent.split(b"\t", 1)
+                mode, _, oid = meta.decode().split()
+                files[os.fsdecode(path)] = (mode, oid)
+        return files
+
+    def make_archive_repo(self, fmt="sha1"):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        try:
+            sh("git", "init", "-q", "--object-format", fmt, cwd=d)
+        except subprocess.CalledProcessError:
+            self.skipTest(f"{fmt} object format unsupported")
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+
+        def blob(data):
+            return (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=data,
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .decode()
+            )
+
+        def mktree(entries):
+            data = b"".join(
+                f"{mode} {kind} {oid}\t".encode() + name + b"\0"
+                for mode, kind, oid, name in entries
+            )
+            return (
+                subprocess.run(
+                    ["git", "mktree", "-z"],
+                    input=data,
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .decode()
+            )
+
+        def commit_tree(tree, message, parents=()):
+            argv = ["git", "commit-tree", tree, "-m", message]
+            for parent in parents:
+                argv += ["-p", parent]
+            return sh(*argv, cwd=d).strip()
+
+        b = blob(b"archive\n")
+        exe = blob(b"#!/bin/sh\n")
+        link = blob(b"target")
+        seed = commit_tree(mktree([]), "seed")
+        sub = mktree(
+            [
+                ("100644", "blob", b, b"nested file"),
+                ("120000", "blob", link, b"link"),
+            ]
+        )
+        landings = mktree(
+            [
+                ("100644", "blob", b, b"a.commit"),
+                ("100644", "blob", b, b"space name"),
+                ("100644", "blob", b, b"tab\tname"),
+                ("100644", "blob", b, b"line\nname"),
+                ("100644", "blob", b, "unicod\u00e9-\u6587\u4ef6".encode()),
+                ("100644", "blob", b, b'quote"name'),
+                ("100644", "blob", b, b"back\\slash"),
+                ("100644", "blob", b, b"-leading-dash"),
+                ("100755", "blob", exe, b"run.sh"),
+                ("120000", "blob", link, b"link"),
+                ("160000", "commit", seed, b"submod"),
+                ("040000", "tree", sub, b"sub"),
+            ]
+        )
+        landings2 = mktree([("100644", "blob", b, b"other")])
+        lspec_tree = mktree(
+            [
+                ("040000", "tree", landings, b"landings"),
+                ("040000", "tree", landings2, b"landings2"),
+            ]
+        )
+        root1 = mktree(
+            [
+                ("040000", "tree", lspec_tree, b".lspec"),
+                ("100644", "blob", b, b"normal.txt"),
+            ]
+        )
+        lspec2 = mktree([("040000", "tree", landings2, b"landings2")])
+        root2 = mktree([("040000", "tree", lspec2, b".lspec")])
+        lspec3 = mktree(
+            [
+                ("160000", "commit", seed, b"landings"),
+                ("100644", "blob", b, b"other"),
+            ]
+        )
+        root3 = mktree([("040000", "tree", lspec3, b".lspec")])
+        lspec4 = mktree([("100644", "blob", b, b"landings")])
+        root4 = mktree([("040000", "tree", lspec4, b".lspec")])
+        c1 = commit_tree(root1, "c1")
+        c2 = commit_tree(root2, "c2", [c1])
+        c3 = commit_tree(root3, "c3", [c2])
+        c4 = commit_tree(root4, "c4", [c3])
+        branch = sh("git", "symbolic-ref", "--short", "HEAD", cwd=d).strip()
+        sh("git", "update-ref", f"refs/heads/{branch}", c4, cwd=d)
+        return d, (c1, c2, c3, c4), (root1, root2, root3, root4), branch
+
+    def test_filtered_archive_views_match_git_for_tree_shapes(self):
+        for fmt in ("sha1", "sha256"):
+            with self.subTest(fmt):
+                d, commits, trees, _ = self.make_archive_repo(fmt)
+                c1, c2, c3, c4 = commits
+                revs = (*commits, *trees, c1 + "^{tree}", c4 + "^{tree}")
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                    lspec._repo_facts(d)
+                    lspec.config_get("core.quotepath")
+                    self.assertTrue(
+                        lspec._prefetch_tree_listings(
+                            [c + "^{tree}" for c in commits], cwd=d
+                        )
+                    )
+                    expected = {
+                        (rev, rec): self.real_archive(d, rev, rec)
+                        for rev in revs
+                        for rec in (False, True)
+                    }
+                    self.assertEqual(expected[(c2, False)], "")
+                    self.assertEqual(expected[(c2, True)], "")
+                    self.assertNotIn("landings2", expected[(c1, False)])
+                    self.assertIn("submod", expected[(c1, True)])
+                    calls, got = self.git_calls(
+                        lambda: [
+                            (rev, rec, lspec._par_archive_ls_tree(rev, recursive=rec))
+                            for rev in revs
+                            for rec in (False, True)
+                        ]
+                    )
+                    self.assertEqual(calls, [])
+                    for rev, rec, value in got:
+                        self.assertEqual(value, expected[(rev, rec)], (rev, rec))
+                    calls, got = self.git_calls(
+                        lambda: [
+                            (
+                                rev,
+                                rec,
+                                lspec._par_filtered_ls_tree(
+                                    rev, lspec.PAR_ARCHIVE, recursive=rec
+                                ),
+                            )
+                            for rev in revs
+                            for rec in (False, True)
+                        ]
+                    )
+                    self.assertEqual(calls, [])
+                    for rev, rec, value in got:
+                        self.assertIsNotNone(value)
+                        self.assertEqual(value, expected[(rev, rec)], (rev, rec))
+                    sh("git", "config", "core.quotepath", "false", cwd=d)
+                    lspec.config_get("core.quotepath")
+                    expected_raw = self.real_archive(d, c1, True)
+                    calls, got = self.git_calls(
+                        lambda: lspec._par_archive_ls_tree(c1, recursive=True)
+                    )
+                    self.assertEqual(got, expected_raw)
+                    self.assertEqual(calls, [])
+
+    def test_canonical_listing_serves_archive_and_rejects_unknown_modes(self):
+        d, commits, _, _ = self.make_archive_repo()
+        c1, c2 = commits[0], commits[1]
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, _ = self.git_calls(lambda: lspec.tree_listing(d, c1))
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            calls, _ = self.git_calls(lambda: lspec.tree_listing(d, c2))
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            lspec.flush_merges()
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            real_n = self.real_archive(d, c1, False)
+            real_r = self.real_archive(d, c1, True)
+            calls, got_n = self.git_calls(lambda: lspec._par_archive_ls_tree(c1))
+            self.assertEqual(got_n, real_n)
+            self.assertEqual(self.count(calls, "ls-tree"), 0, calls)
+            calls, got_r = self.git_calls(
+                lambda: lspec._par_archive_ls_tree(c1, recursive=True)
+            )
+            self.assertEqual(got_r, real_r)
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            for recursive in (False, True):
+                calls, got = self.git_calls(
+                    lambda r=recursive: lspec._par_archive_ls_tree(c2, recursive=r)
+                )
+                self.assertEqual(got, "")
+                self.assertEqual(self.count(calls, "ls-tree"), 0, calls)
+
+    def test_mutable_short_and_unknown_operands_fall_back_once(self):
+        d, commits, _, branch = self.make_archive_repo()
+        c1 = commits[0]
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            for name in ("HEAD", branch, c1[:8]):
+                with self.subTest(name=name):
+                    self.assertIsNone(
+                        lspec._par_filtered_ls_tree(name, lspec.PAR_ARCHIVE)
+                    )
+                    calls, got = self.git_calls(
+                        lambda n=name: lspec._par_archive_ls_tree(n)
+                    )
+                    self.assertEqual(got, self.real_archive(d, name, False))
+                    self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            for bad in ("0" * 40 + "^{tree}", "0" * 40):
+                with self.subTest(bad=bad[:12]):
+                    self.assertIsNone(
+                        lspec._par_filtered_ls_tree(bad, lspec.PAR_ARCHIVE)
+                    )
+
+                    def call():
+                        try:
+                            lspec._par_archive_ls_tree(bad)
+                        except lspec.ParallelError as exc:
+                            return str(exc)
+                        return None
+
+                    calls, message = self.git_calls(call)
+                    self.assertTrue(message)
+                    self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+
+    def test_persistent_fallback_reuses_in_fresh_process_and_worktree(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings", "sub").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        Path(d, ".lspec", "landings", "sub", "space name").write_text("y")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        wt = tempfile.mkdtemp()
+        os.rmdir(wt)
+        sh("git", "worktree", "add", "-q", "-b", "side", wt, cwd=d)
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        expected_r = self.real_archive(d, head, True)
+        expected_n = self.real_archive(d, head, False)
+        cold = self.run_child(d, head, "cold")
+        self.assertEqual(self.count(cold["calls"], "ls-tree"), 1, cold)
+        self.assertEqual(
+            {k: tuple(v) for k, v in cold["files"].items()},
+            self.expected_files(d, head),
+        )
+        self.assertEqual(cold["archive_r"], expected_r)
+        self.assertEqual(cold["archive_n"], expected_n)
+        for label, target in (("main", d), ("linked", wt)):
+            with self.subTest(label):
+                warm = self.run_child(target, head, "warm")
+                self.assertEqual(warm["calls"], [], label)
+                self.assertEqual(warm["files"], cold["files"])
+                self.assertEqual(warm["archive_r"], expected_r)
+                self.assertEqual(warm["archive_n"], expected_n)
+
+    def test_corrupt_stored_views_miss_and_match_git(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        expected_files = self.expected_files(d, head)
+        expected_r = self.real_archive(d, head, True)
+        expected_n = self.real_archive(d, head, False)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            lspec._batch_resolve_objects([head + "^{tree}"], cwd=d)
+            calls, files = self.git_calls(lambda: lspec._par_tree_files(head))
+            self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+            self.assertEqual(files, expected_files)
+            lspec.flush_merges()
+            path = state_file(d, "merge.json")
+            valid = path.read_text(encoding="utf-8")
+
+        def mutate_json(kind):
+            data = json.loads(valid)
+            if kind == "wrong-digest":
+                for section in ("tree_pairs", "tree_listings"):
+                    for entry in data.get(section, {}).values():
+                        entry["digest"] = "0" * 64
+            elif kind == "malformed":
+                for section, payload in (
+                    (
+                        "tree_pairs",
+                        {
+                            "full": {"bad": ["blob", "0" * 40]},
+                            "files": {"bad": ["999999", "0" * 40]},
+                        },
+                    ),
+                    ("tree_listings", {"bad": ["not-a-kind", "0" * 40]}),
+                ):
+                    for key, entry in data.get(section, {}).items():
+                        entry["data"] = payload
+                        entry["digest"] = lspec._pdigest([key, payload])
+            elif kind == "peel-digest":
+                for entry in data.get("object_peels", {}).values():
+                    entry["digest"] = "0" * 64
+            return data
+
+        cases = (
+            ("corrupt", None, None),
+            ("wrong-digest", "wrong-digest", None),
+            ("malformed", "malformed", None),
+            ("peel-digest", "peel-digest", None),
+            ("oversized", None, True),
+        )
+        for label, mutate, oversized in cases:
+            with self.subTest(label):
+                with contextlib.chdir(d):
+                    lspec.forget_history()
+                if label == "corrupt":
+                    path.write_text("{", encoding="utf-8")
+                elif mutate is not None:
+                    path.write_text(json.dumps(mutate_json(mutate)), encoding="utf-8")
+                else:
+                    path.write_text(valid, encoding="utf-8")
+                with contextlib.chdir(d):
+                    lspec._repo_facts(d)
+                    patches = []
+                    if oversized:
+                        patches = [
+                            mock.patch.object(lspec, "_TREE_LISTING_BYTES", 10),
+                            mock.patch.object(lspec, "_TREE_PAIR_BYTES", 10),
+                        ]
+                        for p in patches:
+                            p.start()
+                    try:
+                        calls, got = self.git_calls(
+                            lambda: (
+                                lspec._par_tree_files(head),
+                                lspec._par_archive_ls_tree(head, recursive=True),
+                                lspec._par_archive_ls_tree(head),
+                            )
+                        )
+                    finally:
+                        for p in reversed(patches):
+                            p.stop()
+                self.assertEqual(got[0], expected_files)
+                self.assertEqual(got[1], expected_r)
+                self.assertEqual(got[2], expected_n)
+                self.assertGreaterEqual(self.count(calls, "ls-tree"), 1, calls)
+                self.assertTrue(all(c[:1] == ["ls-tree"] for c in calls), calls)
+
+    def test_cache_write_failure_is_swallowed(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        expected_files = self.expected_files(d, head)
+        expected_r = self.real_archive(d, head, True)
+        expected_n = self.real_archive(d, head, False)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            lspec._batch_resolve_objects([head + "^{tree}"], cwd=d)
+            with mock.patch.object(lspec, "write_json", side_effect=OSError("no")):
+                calls, got = self.git_calls(
+                    lambda: (
+                        lspec._par_tree_files(head),
+                        lspec._par_archive_ls_tree(head, recursive=True),
+                        lspec._par_archive_ls_tree(head),
+                        lspec.flush_merges(),
+                    )
+                )
+        self.assertEqual(got[0], expected_files)
+        self.assertEqual(got[1], expected_r)
+        self.assertEqual(got[2], expected_n)
+        self.assertEqual(self.count(calls, "ls-tree"), 1, calls)
+
+    def test_par_active_archive_check_reuses_canonical_pair(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, ".lspec", "landings").mkdir(parents=True)
+        Path(d, ".lspec", "landings", "a.commit").write_text("x")
+        commit(d, "docs: archive")
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            lspec._batch_resolve_objects([head + "^{tree}"], cwd=d)
+            lspec._par_tree_files(head)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            calls, got = self.git_calls(lambda: lspec.par_active([head]))
+        self.assertIs(got, True)
+        self.assertEqual(self.count(calls, "log"), 1, calls)
+        self.assertEqual(self.count(calls, "ls-tree"), 0, calls)
+
+
 def gated(*answers):
     """A digest-valid gate receipt naming ANSWERS, as a commit-body suffix."""
     return (

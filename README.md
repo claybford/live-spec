@@ -32,7 +32,7 @@ better.
 - **`background.html`** — how the pattern maps across hardware, software, process,
   agentic and project work; the anti-patterns; why HTML. Read it when adapting the
   pattern to a new domain.
-- **`lspec.py`** and **`hooks/`** — maintenance automation (Python standard
+- **`lspec.py`**, **`lspec_core/`** and **`hooks/`** — maintenance automation (Python standard
   library only, except `find`): a validator, a commit gate that asks each commit
   the questions the protocol says to ask, git hooks that hold it to its answers,
   the verbs that move content between repositories (`import`, `export`,
@@ -71,8 +71,8 @@ checkout of this repository as the artifact under test.
 ## Using it
 
 Hand this repository to an AI coding agent — a clone, or at least its HTML
-files, `lspec.py`, `lspec.css`, `hooks/`, `models/`, `util/`, `serve.sh`,
-`serve.bat` and `.gitattributes` — along with the work you want
+files, `lspec.py`, `lspec_core/`, `lspec.css`, `hooks/`, `models/`, `util/`,
+`serve.sh`, `serve.bat` and `.gitattributes` — along with the work you want
 captured, and say "capture this into this format." The agent instantiates a
 living specification: a persistent, cross-session, human- and machine-readable
 definition that any future session, or you, can pick up cold. The spec's

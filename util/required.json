@@ -11,6 +11,7 @@
         "util/shape.py"
     ],
     "directories": [
+        "lspec_core",
         "hooks",
         "models"
     ],

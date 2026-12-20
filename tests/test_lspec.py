@@ -86,7 +86,11 @@ def needs_git():
 class Guards(unittest.TestCase):
     """The suite's own hygiene, checked mechanically (A3)."""
 
-    SOURCES = (Path(__file__), Path(lspec.__file__))
+    SOURCES = (
+        Path(__file__),
+        Path(lspec.__file__),
+        Path(lspec.__file__).with_name("lspec_core") / "__init__.py",
+    )
 
     def test_every_open_is_a_context_manager(self):
         """-W error::ResourceWarning cannot fail the suite (the warning is
@@ -115,19 +119,25 @@ class Guards(unittest.TestCase):
     def test_no_top_level_name_is_bound_twice(self):
         """A module-level constant or function rebound later in
         the file silently replaces the first (CONFIRMED_RE, 2026-11-04)."""
-        tree = ast.parse(Path(lspec.__file__).read_text(encoding="utf-8"))
-        seen, twice = {}, []
-        for node in tree.body:
-            names = []
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                names = [node.name]
-            elif isinstance(node, ast.Assign):
-                names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            for n in names:
-                if n in seen:
-                    twice.append(f"{n} (lines {seen[n]} and {node.lineno})")
-                seen[n] = node.lineno
-        self.assertEqual(twice, [], f"lspec.py binds a top-level name twice: {twice}")
+        for src in (
+            Path(lspec.__file__),
+            Path(lspec.__file__).with_name("lspec_core") / "__init__.py",
+        ):
+            tree = ast.parse(src.read_text(encoding="utf-8"))
+            seen, twice = {}, []
+            for node in tree.body:
+                names = []
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    names = [node.name]
+                elif isinstance(node, ast.Assign):
+                    names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                for n in names:
+                    if n in seen:
+                        twice.append(f"{n} (lines {seen[n]} and {node.lineno})")
+                    seen[n] = node.lineno
+            self.assertEqual(
+                twice, [], f"{src.name} binds a top-level name twice: {twice}"
+            )
 
 
 MAIN = """<html><body><main>
@@ -371,6 +381,41 @@ class Units(unittest.TestCase):
                 self.assertNotEqual(
                     lspec.checker_sha256(), hashes[1]
                 )  # content still binds
+
+    def test_checker_hash_covers_the_package_sources(self):
+        with tempfile.TemporaryDirectory() as d:
+            launcher = Path(d, "lspec.py")
+            package = Path(d, "lspec_core")
+            package.mkdir()
+            launcher.write_bytes(b"# launcher\n")
+            core = package / "__init__.py"
+            core.write_bytes(b"x = 1\n")
+            (package / "extra.py").write_bytes(b"y = 1\n")
+            with mock.patch.object(lspec, "__file__", str(launcher)):
+                first = lspec.checker_sha256()
+                core.write_bytes(b"x = 1\r\n")
+                self.assertEqual(lspec.checker_sha256(), first)
+                core.write_bytes(b"x = 2\n")
+                self.assertNotEqual(lspec.checker_sha256(), first)
+                (package / "extra.py").unlink()
+                self.assertNotEqual(lspec.checker_sha256(), first)
+                old_tag = lspec._PARSER_TAG
+                try:
+                    lspec._PARSER_TAG = None
+                    self.assertEqual(
+                        lspec.parser_tag(),
+                        lspec.checker_sha256()[:16]
+                        + f"-{sys.version_info[0]}{sys.version_info[1]}",
+                    )
+                finally:
+                    lspec._PARSER_TAG = old_tag
+
+    def test_spawn_paths_run_the_launcher_not_the_package(self):
+        root = os.path.dirname(lspec.__file__)
+        pkg = os.path.join(root, "lspec_core", "__init__.py")
+        with mock.patch.object(lspec, "__file__", pkg):
+            self.assertEqual(lspec.launcher_path(), os.path.join(root, "lspec.py"))
+            self.assertEqual(lspec.tool_root(), root)
 
     def test_parser_tag_survives_a_no_file_execution(self):
         """A hook can execute HEAD:lspec.py with no __file__; parser_tag must
@@ -854,7 +899,12 @@ class SubprocessTrace(unittest.TestCase):
         rec = found[0]
         self.assertEqual(rec["call_function"], "git")
         self.assertGreater(rec["call_line"], 0)
-        self.assertEqual(rec["call_file"], os.path.basename(lspec.__file__))
+        self.assertEqual(
+            rec["call_file"],
+            os.path.basename(
+                Path(lspec.__file__).with_name("lspec_core") / "__init__.py"
+            ),
+        )
         self.assertEqual(rec["argv"], ["git", "--version"])
         self.assertTrue(rec["resolved"])
         self.assertIn("git", os.path.basename(rec["resolved"]).lower())
@@ -1955,6 +2005,37 @@ class C(unittest.TestCase):
             f"[toolset] models/{lspec.MODEL_NAME}/weights.npz is missing", out
         )
         self.assertIn("[toolset] util/required.json is missing", out)
+        self.assertIn(
+            "[toolset] lspec_core/__init__.py is missing beside lspec.py", out
+        )
+        self.assertIn("[toolset] lspec_core/.gitignore is missing beside lspec.py", out)
+
+    def test_a_partial_lspec_core_package_fails(self):
+        files = {
+            "lspec.py": "# tool\n",
+            "lspec.css": "body{}\n",
+            "serve.sh": "#!/bin/sh\n",
+            "serve.bat": "@echo off\n",
+            ".gitattributes": "lspec.py text eol=lf\n",
+            "lspec_core/__init__.py": "# package\n",
+            f"models/{lspec.MODEL_NAME}/weights.npz": "",
+            f"models/{lspec.MODEL_NAME}/LICENSE": "",
+        }
+        for name in lspec.TOOLSET_FILES:
+            files.setdefault(name, "{}\n")
+        for name in lspec.GATE_HOOKS + ("post-commit",):
+            files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
+        files["hooks/python.sh"] = "#!/bin/sh\n"
+        rc, out = run(files=files)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("[toolset] lspec_core/.gitignore is missing beside lspec.py", out)
+        del files["lspec_core/__init__.py"]
+        files["lspec_core/.gitignore"] = "__pycache__/\n"
+        rc, out = run(files=files)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(
+            "[toolset] lspec_core/__init__.py is missing beside lspec.py", out
+        )
 
     def test_a_complete_tool_set_passes(self):
         files = {
@@ -1963,6 +2044,8 @@ class C(unittest.TestCase):
             "serve.sh": "#!/bin/sh\n",
             "serve.bat": "@echo off\n",
             ".gitattributes": "lspec.py text eol=lf\n",
+            "lspec_core/__init__.py": "# package\n",
+            "lspec_core/.gitignore": "__pycache__/\n",
             f"models/{lspec.MODEL_NAME}/weights.npz": "",
             f"models/{lspec.MODEL_NAME}/LICENSE": "",
         }
@@ -1987,6 +2070,8 @@ class Utilities(unittest.TestCase):
         for name in data["files"] + data["directories"]:
             self.assertTrue((self.ROOT / name).exists(), name)
         self.assertIn("numpy", data["python_libraries"])
+        self.assertIn("lspec_core", data["directories"])
+        self.assertIn("lspec_core", lspec.TOOL_FILES)
         self.assertIn("util/shape.py", lspec.TOOL_FILES)
         self.assertIn("util/seed.py", lspec.TOOL_FILES)
 
@@ -2009,6 +2094,8 @@ class Utilities(unittest.TestCase):
             data = lspec.required_tooling()
             for name in data["files"] + data["directories"]:
                 self.assertTrue((dest / name).exists(), name)
+            self.assertTrue((dest / "lspec_core" / "__init__.py").exists())
+            self.assertTrue((dest / "lspec_core" / ".gitignore").exists())
             self.assertTrue(
                 (dest / "models" / lspec.MODEL_NAME / "weights.npz").exists()
             )
@@ -2536,7 +2623,11 @@ class N(unittest.TestCase):
                 )
                 lspec.flush_baselines()
             self.assertEqual(
-                [os.path.basename(w) for w in writes if os.path.basename(w) == "history.json"],
+                [
+                    os.path.basename(w)
+                    for w in writes
+                    if os.path.basename(w) == "history.json"
+                ],
                 ["history.json"],
             )
             self.assertEqual(len(lspec.read_state("history.json")["baselines"]), 2)
@@ -4960,7 +5051,6 @@ print(json.dumps({"rc": rc, "out": out.getvalue() + err.getvalue(), "calls": cal
             calls, again = self.git_calls(lambda: lspec._repo_facts(d))
         self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
         self.assertEqual(again, facts)
-
 
 
 class ParallelRefReadMemo(unittest.TestCase):
@@ -7762,7 +7852,9 @@ print(json.dumps(result, sort_keys=True))
             raw_key = lspec._index_raw_key(object_env, index_path, current_fp)
             identity = key[3]
             self.assertTrue(identity.startswith("content:"))
-            tree_key = lspec._write_tree_persistent_key(object_env, index_path, identity)
+            tree_key = lspec._write_tree_persistent_key(
+                object_env, index_path, identity
+            )
         path = state_file(d, "merge.json")
         valid = json.loads(path.read_text(encoding="utf-8"))
         self.assertIn(raw_key, valid[lspec._INDEX_RAW_SECTION])
@@ -8114,9 +8206,7 @@ print(json.dumps(result, sort_keys=True))
             raw, fp2 = lspec.index_bytes(d)
             self.assertEqual(fp, fp2)
             raw_key = lspec._index_raw_key(object_env, index_path, fp)
-            tree_key = lspec._write_tree_persistent_key(
-                object_env, index_path, key[3]
-            )
+            tree_key = lspec._write_tree_persistent_key(object_env, index_path, key[3])
             lspec.forget_history()
         sentinel_key = lspec._persistent_merge_key(
             lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
@@ -8449,13 +8539,17 @@ print(json.dumps({
             Path(d, "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             sh("git", "add", "run.sh", cwd=d)
             sh("git", "update-index", "--chmod=+x", "run.sh", cwd=d)
-            link_oid = subprocess.run(
-                ["git", "hash-object", "-w", "--stdin"],
-                input=b"a.txt",
-                cwd=d,
-                capture_output=True,
-                check=True,
-            ).stdout.decode().strip()
+            link_oid = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=b"a.txt",
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
             sh(
                 "git",
                 "update-index",
@@ -8609,9 +8703,7 @@ print(json.dumps({
             extended_v2 = bytearray(data[:-20])
             flags_at = 12 + 40 + 20
             flags = int.from_bytes(extended_v2[flags_at : flags_at + 2], "big")
-            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(
-                2, "big"
-            )
+            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(2, "big")
             self.assertIsNone(lspec._parse_git_index(resign(bytes(extended_v2)), 20))
             body = data[:-20]
             self.assertIsNone(
@@ -9185,7 +9277,7 @@ class RevisionRegressions(unittest.TestCase):
             ("[ADAPT: 40]", "40"),
             ("[ADAPT: lspec]", "lspec"),
             (
-                "[ADAPT: the commit this seed, lspec.py, lspec.css, serve.sh, serve.bat, .gitattributes, hooks/, models/ and util/ were copied from]",
+                "[ADAPT: the commit this seed, lspec.py, lspec_core/, lspec.css, serve.sh, serve.bat, .gitattributes, hooks/, models/ and util/ were copied from]",
                 "0123456",
             ),
         ]:
@@ -9454,7 +9546,9 @@ class RevisionRegressions(unittest.TestCase):
                     lspec.subprocess, "run", side_effect=fake_run
                 ), mock.patch.object(
                     lspec, "_load_geometry_facts", return_value=None
-                ), mock.patch.object(lspec, "_store_geometry_facts"):
+                ), mock.patch.object(
+                    lspec, "_store_geometry_facts"
+                ):
                     self.assertEqual(lspec.head_status(), expected)
 
     def test_subject_types_from_subject_line_only(self):
@@ -10278,14 +10372,34 @@ class HookMessagePath(unittest.TestCase):
         for name in ("prepare-commit-msg", "commit-msg"):
             shutil.copy2(self.HOOKS / name, os.path.join(d, "hooks", name))
         # The real tool is not needed: it only has to show what the hook passed.
+        # Package mode: the launcher records the argv handed to main and the
+        # package module lets the combined rev-parse query succeed.
         Path(d, "lspec.py").write_text(
-            "import json, os, sys\n"
-            "with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
-            "    json.dump(sys.argv[1:], f)\n"
+            "import json, os\n"
+            "def main(argv):\n"
+            "    with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
+            "        json.dump(argv[1:], f)\n"
+            "    return 0\n"
         )
-        # The hooks load the staged checker blob, so the recording stub must
+        os.makedirs(os.path.join(d, "lspec_core"))
+        Path(d, "lspec_core", "__init__.py").write_text("# package marker\n")
+        # The hooks load the staged checker blobs, so the recording stub must
         # exist in the index, not only on disk.
-        sh("git", "add", "lspec.py", cwd=d)
+        sh("git", "add", "lspec.py", "lspec_core/__init__.py", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "seed: recording stub",
+            cwd=d,
+        )
         return d
 
     def message_path(self, d, hook, path, *extra):
@@ -10363,6 +10477,11 @@ class HookIntegration(unittest.TestCase):
             os.makedirs(d)
         shutil.copy(
             os.path.join(self.HOOKS, "..", "lspec.py"), os.path.join(d, "lspec.py")
+        )
+        shutil.copytree(
+            os.path.join(self.HOOKS, "..", "lspec_core"),
+            os.path.join(d, "lspec_core"),
+            ignore=shutil.ignore_patterns("__pycache__"),
         )
         shutil.copytree(os.path.join(self.HOOKS, "..", "util"), os.path.join(d, "util"))
         os.makedirs(os.path.join(d, "hooks"), exist_ok=True)
@@ -10590,22 +10709,48 @@ class HookIntegration(unittest.TestCase):
         self.assertNotIn("lspec_python: not found", result.stdout + result.stderr)
 
     def test_hook_reuses_a_blob_keyed_tool_copy(self):
-        """The hooks share one blob-keyed copy, so Python's bytecode cache
-        survives across them and across commits."""
+        """The hooks share one blob-keyed package directory, so Python's
+        bytecode cache survives across them and across commits; working-tree
+        edits after staging never alter the staged hook bytes."""
         d = self.hrepo()
         gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
         blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
-        cache = Path(gitdir, "lspec-%s.py" % blob)
-        self.assertTrue(cache.is_file())
+        coreblob = sh("git", "rev-parse", ":lspec_core/__init__.py", cwd=d).strip()
+        cache = Path(gitdir, "lspec-%s-%s" % (blob, coreblob))
+        self.assertTrue((cache / "lspec.py").is_file())
         self.assertEqual(
-            cache.read_text(encoding="utf-8"),
+            (cache / "lspec.py").read_text(encoding="utf-8"),
             sh("git", "show", ":lspec.py", cwd=d),
         )
-        before = cache.stat().st_mtime_ns
+        self.assertTrue((cache / "lspec_core" / "__init__.py").is_file())
+        self.assertEqual(
+            (cache / "lspec_core" / "__init__.py").read_text(encoding="utf-8"),
+            sh("git", "show", ":lspec_core/__init__.py", cwd=d),
+        )
+        self.assertFalse(Path(gitdir, "lspec-%s.py" % blob).exists())
+        before_launcher = (cache / "lspec.py").stat().st_mtime_ns
+        before_core = (cache / "lspec_core" / "__init__.py").stat().st_mtime_ns
+        with Path(d, "lspec_core", "__init__.py").open("a") as f:
+            f.write("\n# working-tree edit after staging\n")
         Path(d, "note.txt").write_text("note\n")
         r = self.gcommit(d, "docs: note", add=["note.txt"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(Path(gitdir, "lspec-%s.py" % blob).stat().st_mtime_ns, before)
+        self.assertEqual((cache / "lspec.py").stat().st_mtime_ns, before_launcher)
+        self.assertEqual(
+            (cache / "lspec_core" / "__init__.py").stat().st_mtime_ns, before_core
+        )
+
+    def test_unstaged_package_edit_after_reconcile_makes_hook_mismatch(self):
+        d = self.hrepo()
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with Path(d, "lspec_core", "__init__.py").open("a") as f:
+            f.write("\n# unstaged package edit\n")
+        with mock.patch.object(lspec, "__file__", os.path.join(d, "lspec.py")):
+            self.assertEqual(settle(d, "docs: derate")[0], 0)
+        r = self.gcommit(d, "docs: derate", settle_=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("checker being committed differs", r.stderr)
 
     def test_tool_root_names_the_instance_beside_a_cached_copy(self):
         """A copy loaded from .git still finds util/ and models/ in the
@@ -10990,6 +11135,11 @@ class HookIntegration(unittest.TestCase):
         d = self.track(tempfile.mkdtemp())
         shutil.copy(
             os.path.join(self.HOOKS, "..", "lspec.py"), os.path.join(d, "lspec.py")
+        )
+        shutil.copytree(
+            os.path.join(self.HOOKS, "..", "lspec_core"),
+            os.path.join(d, "lspec_core"),
+            ignore=shutil.ignore_patterns("__pycache__"),
         )
         match = re.search(
             r'<pre data-specimen="seed">(.*?)</pre>',
@@ -12195,6 +12345,9 @@ def upstream(bus="12 V"):
     Path(u, "sizing.html").write_text('<p id="x">sizing, no split row</p>')
     Path(u, "notes.md").write_text("measured\n")
     Path(u, "lspec.py").write_text("# upstream's tool copy\n")
+    Path(u, "lspec_core").mkdir()
+    Path(u, "lspec_core", "__init__.py").write_text("# upstream's package copy\n")
+    Path(u, "lspec_core", ".gitignore").write_text("__pycache__/\n")
     Path(u, "lspec.css").write_text("body{}\n")
     Path(u, "serve.sh").write_text("#!/bin/sh\n")
     Path(u, "serve.bat").write_text("@echo off\n")
@@ -12328,6 +12481,7 @@ class Imports(unittest.TestCase):
     def test_the_tool_set_carries_the_stylesheet_and_launchers(self):
         for name in (
             "lspec.py",
+            "lspec_core",
             "lspec.css",
             "serve.sh",
             "serve.bat",
@@ -13613,6 +13767,8 @@ class Graduation(unittest.TestCase):
         self.assertTrue(
             Path(b, "lspec.py").exists() and Path(b, "hooks", "pre-commit").exists()
         )
+        self.assertTrue(Path(b, "lspec_core", "__init__.py").exists())
+        self.assertTrue(Path(b, "lspec_core", ".gitignore").exists())
         self.assertTrue(Path(b, "hooks", "python.sh").exists())
         for name in ("lspec.css", "serve.sh", "serve.bat", ".gitattributes"):
             self.assertTrue(Path(b, name).exists(), name)
@@ -13870,6 +14026,8 @@ class CopyMain(unittest.TestCase):
             ".gitattributes",
         ):
             self.assertTrue(Path(n, name).exists(), name)
+        self.assertTrue(Path(n, "lspec_core", "__init__.py").exists())
+        self.assertTrue(Path(n, "lspec_core", ".gitignore").exists())
         for name in ("util/required.json", "util/seed.py", "util/shape.py"):
             self.assertTrue(Path(n, name).exists(), name)
         for name in lspec.GATE_HOOKS + ("post-commit",):
@@ -16661,6 +16819,13 @@ class StartHooks(unittest.TestCase):
             os.path.join(HookIntegration.HOOKS, "pre-commit"), hooks / "pre-commit"
         )
         self.assertNotIn("HOOKS", cli(d, "start")[1])
+        old_style = (
+            (hooks / "pre-commit")
+            .read_text(encoding="utf-8")
+            .replace("lspec_core/__init__.py", "checker")
+        )
+        (hooks / "pre-commit").write_text(old_style)
+        self.assertIn("older lspec: pre-commit", cli(d, "start")[1])
 
     def test_hooks_path_and_linked_worktrees_count_as_installed(self):
         d = repo()
@@ -18319,6 +18484,7 @@ class Find(unittest.TestCase):
             self.assertEqual(lspec_cli("--main", "main.html", "find", "anything")[0], 0)
         argv = call.call_args[0][0]
         self.assertEqual(argv[0], str(venv))
+        self.assertEqual(argv[1], os.path.abspath(lspec.__file__))
         self.assertEqual(argv[-4:], ["find", "anything", "--top", str(lspec.FIND_TOP)])
 
     def test_the_venv_warm_prints_live(self):
@@ -18332,6 +18498,7 @@ class Find(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
         with mock.patch.object(lspec.subprocess, "run") as run:
             lspec.warm_elsewhere(argparse.Namespace(main="main.html"))
+        self.assertEqual(run.call_args[0][0][1], os.path.abspath(lspec.__file__))
         self.assertEqual(run.call_args[0][0][-2:], ["find", "--warm"])
         self.assertNotIn(
             "capture_output", run.call_args[1]
@@ -18346,6 +18513,7 @@ class Find(unittest.TestCase):
 
     def test_the_model_stays_behind_on_import(self):
         self.assertIn("models", lspec.TOOL_FILES)
+        self.assertIn("lspec_core", lspec.TOOL_FILES)
 
 
 PICK_FILES = {
@@ -18469,6 +18637,11 @@ class ParallelLanding(unittest.TestCase):
         shutil.copy(
             os.path.join(self.HOOKS, "..", "lspec.py"),
             os.path.join(trusted, "lspec.py"),
+        )
+        shutil.copytree(
+            os.path.join(self.HOOKS, "..", "lspec_core"),
+            os.path.join(trusted, "lspec_core"),
+            ignore=shutil.ignore_patterns("__pycache__"),
         )
         shutil.copytree(
             os.path.join(self.HOOKS, "..", "util"), os.path.join(trusted, "util")
@@ -28665,6 +28838,60 @@ class HookLauncherFallback(unittest.TestCase):
             recorded = json.load(f)
         self.assertEqual(recorded["argv"], ["hook", "pre-commit"])
         self.assertEqual(recorded["env"], {})
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
+        self.assertTrue(Path(gitdir, "lspec-%s.py" % blob).is_file())
+        self.assertEqual(list(Path(gitdir).glob("lspec-%s-*" % blob)), [])
+
+    def test_package_absent_falls_back_to_the_single_file_cache(self):
+        if shutil.which("sh") is None:
+            self.skipTest("no POSIX shell")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", cwd=d)
+        os.makedirs(os.path.join(d, "hooks"))
+        shutil.copy2(self.HOOKS / "python.sh", os.path.join(d, "hooks", "python.sh"))
+        shutil.copy2(self.HOOKS / "pre-commit", os.path.join(d, "hooks", "pre-commit"))
+        out = os.path.join(d, "args.json")
+        Path(d, "lspec.py").write_text(
+            "import json, os\n"
+            "def main(argv):\n"
+            "    with open(os.environ['LSPEC_ARGS_FILE'], 'w', encoding='utf-8') as f:\n"
+            "        json.dump(argv[1:], f)\n"
+            "    return 0\n"
+        )
+        sh("git", "add", "lspec.py", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "seed: legacy stub",
+            cwd=d,
+        )
+        Path(d, "note.txt").write_text("x\n")
+        sh("git", "add", "note.txt", cwd=d)
+        env = dict(os.environ, LSPEC_PYTHON=sys.executable, LSPEC_ARGS_FILE=out)
+        result = subprocess.run(
+            ["sh", os.path.join(d, "hooks", "pre-commit")],
+            cwd=d,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), ["hook", "pre-commit"])
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
+        blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
+        self.assertTrue(Path(gitdir, "lspec-%s.py" % blob).is_file())
+        self.assertEqual(list(Path(gitdir).glob("lspec-%s-*" % blob)), [])
 
 
 class ConfigSnapshotPersistence(unittest.TestCase):

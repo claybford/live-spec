@@ -7,7 +7,7 @@
 # assessments and dispositions. A host merge may wrap a checked submission
 # unchanged if it already includes the target. Claim refs and other branches pass. Install in the shared
 # repository and point it at a trusted copy of the checker, never the pushed one:
-#   # Install lspec.py and util/required.json together in /trusted/path.
+#   # Install lspec.py, lspec_core/ and util/required.json together in /trusted/path.
 #   cp hooks/pre-receive SHARED.git/hooks/pre-receive
 #   git -C SHARED.git config lspec.checker /trusted/path/lspec.py
 #   git -C SHARED.git config lspec.main MAIN        (the collection's main)

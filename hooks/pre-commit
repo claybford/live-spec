@@ -7,16 +7,19 @@
 # Install with the other hooks (README):
 #   ln -sf ../../hooks/pre-commit .git/hooks/pre-commit
 set -e
-# One rev-parse supplies the three paths, the staged checker's blob and the
-# repository geometry Python would otherwise query again. The copy is keyed by
-# that blob, so Python's bytecode cache is reused across the four hooks and
-# across commits instead of recompiling this file each time. A partial
-# repository (unborn HEAD, bare) fails the combined query; fall back to the
-# launcher query with no hook facts so Python performs its normal discovery.
+# One rev-parse supplies the three paths, the staged checker's launcher and
+# package blobs and the repository geometry Python would otherwise query
+# again. The package cache directory is keyed by both blobs, so Python's
+# bytecode cache is reused across the four hooks and across commits instead
+# of recompiling this file each time. A partial repository (unborn HEAD, bare)
+# or an old revision without lspec_core fails the combined query; fall back to
+# the launcher query with no hook facts so Python performs its normal
+# discovery, and the legacy single-file cache runs when no package exists.
 NL='
 '
 hook_facts=0
-if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
+coreblob=""
+if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-path index :lspec.py :lspec_core/__init__.py --is-shallow-repository --git-common-dir --show-object-format --git-path hooks HEAD^{commit} HEAD^{tree} --short HEAD); then
   root=${rev%%"$NL"*}
   rest=${rev#*"$NL"}
   gitdir=${rest%%"$NL"*}
@@ -24,6 +27,8 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   index=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
+  rest=${rest#*"$NL"}
+  coreblob=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   shallow=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
@@ -38,7 +43,7 @@ if rev=$(git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute
   head_tree=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   short=${rest%%"$NL"*}
-  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
+  if [ -n "$root" ] && [ -n "$gitdir" ] && [ -n "$index" ] && [ -n "$blob" ] && [ -n "$coreblob" ] && [ -n "$shallow" ] && [ -n "$common" ] && [ -n "$objfmt" ] && [ -n "$hooks" ] && [ -n "$head" ] && [ -n "$head_tree" ] && [ -n "$short" ]; then
     hook_facts=1
     export LSPEC_HOOK_FACTS=1
     export LSPEC_HOOK_ROOT="$root"
@@ -63,15 +68,36 @@ if [ "$hook_facts" = 0 ]; then
   index=${rest%%"$NL"*}
   rest=${rest#*"$NL"}
   blob=${rest%%"$NL"*}
+  coreblob=$(git rev-parse --verify --quiet :lspec_core/__init__.py) || coreblob=""
 fi
 export GIT_DIR="$gitdir"
 export GIT_INDEX_FILE="$index"
 export GIT_OPTIONAL_LOCKS=0
-cache="$gitdir/lspec-$blob.py"
-if [ ! -f "$cache" ]; then
-  tmp="$cache.$$.py"
-  git show :lspec.py > "$tmp"
-  mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
+if [ -n "$coreblob" ]; then
+  cache="$gitdir/lspec-$blob-$coreblob"
+  core="$cache/lspec_core/__init__.py"
+  if [ ! -f "$core" ]; then
+    mkdir -p "$cache/lspec_core"
+    tmp="$core.$$"
+    git show :lspec_core/__init__.py > "$tmp"
+    mv -f "$tmp" "$core" 2>/dev/null || true
+  fi
+  launcher="$cache/lspec.py"
+  if [ ! -f "$launcher" ]; then
+    mkdir -p "$cache"
+    tmp="$launcher.$$"
+    git show :lspec.py > "$tmp"
+    mv -f "$tmp" "$launcher" 2>/dev/null || launcher="$tmp"
+  fi
+  tool="$launcher"
+else
+  cache="$gitdir/lspec-$blob.py"
+  if [ ! -f "$cache" ]; then
+    tmp="$cache.$$.py"
+    git show :lspec.py > "$tmp"
+    mv -f "$tmp" "$cache" 2>/dev/null || cache="$tmp"
+  fi
+  tool="$cache"
 fi
 cd "$root"
 if [ -f "$root/hooks/python.sh" ]; then
@@ -103,4 +129,4 @@ if f is None:
     runpy.run_path(p, run_name="__main__")
 else:
     raise SystemExit(f(a))
-' "$cache" hook pre-commit
+' "$tool" hook pre-commit

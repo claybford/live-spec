@@ -8836,6 +8836,56 @@ print(json.dumps({
         self.assertNotEqual(env_changed, env_unrelated)
         self.assertIsNotNone(env_first)
 
+    def test_write_tree_git_identity_ignores_fstat_stat_ctime_divergence(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "git.EXE")
+        payload = b"fake git binary\n"
+        Path(path).write_bytes(payload)
+        expected = ("content", len(payload), hashlib.sha256(payload).hexdigest())
+        self.assertEqual(lspec._write_tree_git_identity(path), expected)
+        real_stat = os.stat
+        target = os.path.abspath(path)
+
+        class StatView:
+            def __init__(self, st, ino=None, mtime_ns=None, ctime_ns=None):
+                self.st_dev = st.st_dev
+                self.st_ino = st.st_ino if ino is None else ino
+                self.st_size = st.st_size
+                self.st_mtime_ns = st.st_mtime_ns if mtime_ns is None else mtime_ns
+                self.st_ctime_ns = st.st_ctime_ns if ctime_ns is None else ctime_ns
+
+        def is_target(p):
+            try:
+                return os.path.abspath(os.fspath(p)) == target
+            except TypeError:
+                return False
+
+        def divergent_stat(p, *a, **k):
+            st = real_stat(p, *a, **k)
+            if is_target(p):
+                return StatView(st, ctime_ns=st.st_ctime_ns + 81_000_000)
+            return st
+
+        with mock.patch.object(lspec.os, "stat", side_effect=divergent_stat):
+            self.assertEqual(lspec._write_tree_git_identity(path), expected)
+
+        for label, field in (("replaced", "ino"), ("modified", "mtime_ns")):
+            with self.subTest(label):
+
+                def changed_stat(p, *a, field=field, **k):
+                    st = real_stat(p, *a, **k)
+                    if not is_target(p):
+                        return st
+                    if field == "ino":
+                        return StatView(st, ino=st.st_ino + 1)
+                    return StatView(st, mtime_ns=st.st_mtime_ns + 1)
+
+                with mock.patch.object(lspec.os, "stat", side_effect=changed_stat):
+                    changed = lspec._write_tree_git_identity(path)
+                self.assertEqual(changed[0], "path")
+                self.assertNotEqual(changed, expected)
+
     def test_write_tree_identity_invalidates_on_repo_objects_config_git_and_index_changes(
         self,
     ):

@@ -856,7 +856,10 @@ def _write_tree_git_identity(path):
         return ("path", path, _stat_fp(path))
 
     def stat_key(st):
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        # Windows fstat and os.stat can report different ctime values for the
+        # same unchanged file; dev/ino/size/mtime still identify the file and
+        # change on replacement or modification.
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     if (
         stat_key(before) != stat_key(after)

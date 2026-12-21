@@ -11,20 +11,13 @@ and launcher are verified against the selected Git index or HEAD tree identity
 before the launcher is imported; the hooks verify this helper the same way.
 """
 
-import atexit
 import functools
 import hashlib
 import importlib.util
 import json
 import os
-import py_compile
-import runpy
-import shutil
 import stat
-import subprocess
 import sys
-import tempfile
-import types
 
 CACHE_PREFIX = "lspec-pkg-v2-"
 LEGACY_PREFIX = "lspec-"
@@ -80,7 +73,8 @@ def _blob_oid(data, oid_len):
     return _hash_object(b"blob", data, oid_len)
 
 
-def _file_blob_oid(path, oid_len):
+def _read_file_blob(path, oid_len):
+    """Return (Git blob oid, file bytes), reading PATH once."""
     if oid_len == 20:
         digest = hashlib.sha1()
     elif oid_len == 32:
@@ -91,7 +85,7 @@ def _file_blob_oid(path, oid_len):
         size = os.path.getsize(path)
     except OSError as exc:
         raise CacheError("cannot stat %s: %s" % (path, exc))
-    digest.update(b"blob " + str(size).encode("ascii") + b"\0")
+    chunks = []
     total = 0
     try:
         with open(path, "rb") as fh:
@@ -100,12 +94,19 @@ def _file_blob_oid(path, oid_len):
                 if not chunk:
                     break
                 total += len(chunk)
-                digest.update(chunk)
+                chunks.append(chunk)
     except OSError as exc:
         raise CacheError("cannot read %s: %s" % (path, exc))
     if total != size:
         raise CacheError("file changed while hashing: %s" % (path,))
-    return digest.digest()
+    data = b"".join(chunks)
+    digest.update(b"blob " + str(size).encode("ascii") + b"\0")
+    digest.update(data)
+    return digest.digest(), data
+
+
+def _file_blob_oid(path, oid_len):
+    return _read_file_blob(path, oid_len)[0]
 
 
 def _tree_entry_cmp(left, right):
@@ -345,6 +346,8 @@ def _git_env(root, gitdir, index):
 
 
 def _ls_files_entries(root, gitdir, index, oid_len):
+    import subprocess
+
     env = _git_env(root, gitdir, index)
     try:
         result = subprocess.run(
@@ -688,21 +691,26 @@ def _verify_package(
         raise CacheError("unexpected cached entry %s" % (entry,))
     tree_entries = []
     sources = {}
+    source_bytes = {}
     for rel, (mode, manifest_oid) in expected.items():
-        computed = _file_blob_oid(actual[rel], oid_len)
+        source_path = actual[rel]
+        computed, data = _read_file_blob(source_path, oid_len)
         if computed != manifest_oid:
             raise CacheError("cached package content does not match the manifest")
-        _check_cached_mode(actual[rel], mode)
-        sources[b"lspec_core/" + rel] = actual[rel]
+        _check_cached_mode(source_path, mode)
+        source_bytes[source_path] = data
+        sources[b"lspec_core/" + rel] = source_path
         tree_entries.append((rel, mode, computed))
     if _build_tree(tree_entries, oid_len) != tree_oid:
         raise CacheError("cached package tree does not match Git")
     launcher_path = os.path.join(cache_dir, "lspec.py")
     if not os.path.isfile(launcher_path) or os.path.islink(launcher_path):
         raise CacheError("cached launcher is missing")
-    if _file_blob_oid(launcher_path, oid_len) != launcher_oid:
+    launcher_blob, launcher_data = _read_file_blob(launcher_path, oid_len)
+    if launcher_blob != launcher_oid:
         raise CacheError("cached launcher does not match Git")
     _check_cached_mode(launcher_path, launcher_mode)
+    source_bytes[launcher_path] = launcher_data
     sources[b"lspec.py"] = launcher_path
     bytecode = manifest.get("bytecode")
     pycs = manifest.get("pycs")
@@ -744,11 +752,9 @@ def _verify_package(
             raise CacheError("cannot read cached bytecode: %s" % (exc,))
         if hashlib.sha256(pyc_data).hexdigest() != manifest_pycs[rel_pyc]:
             raise CacheError("cached bytecode content does not match the manifest")
-        try:
-            with open(source_path, "rb") as fh:
-                source_data = fh.read()
-        except OSError as exc:
-            raise CacheError("cannot read cached source: %s" % (exc,))
+        source_data = source_bytes.get(source_path)
+        if source_data is None:
+            raise CacheError("cannot read cached source: %s" % (source_path,))
         _verify_pyc_header(pyc_data, source_data)
     return manifest
 
@@ -762,6 +768,8 @@ def _verify_legacy(path, oid_len, launcher_oid):
 
 class _BatchReader:
     def __init__(self, root, env):
+        import subprocess
+
         self.proc = subprocess.Popen(
             ["git", "cat-file", "--batch"],
             cwd=root,
@@ -969,6 +977,8 @@ def _remove_bytecode(cache_dir):
 
 
 def _compile_package(cache_dir, plan):
+    import py_compile
+
     manifest = _read_manifest(cache_dir)
     if sys.dont_write_bytecode or sys.implementation.cache_tag is None:
         return
@@ -1019,6 +1029,9 @@ def _compile_package(cache_dir, plan):
 
 
 def _cleanup_later(path, directory):
+    import atexit
+    import shutil
+
     def cleanup():
         try:
             if directory:
@@ -1032,6 +1045,8 @@ def _cleanup_later(path, directory):
 
 
 def _publish(temp_path, canonical, oid_len, launcher_oid, tree_oid, directory):
+    import shutil
+
     if os.path.lexists(canonical):
         try:
             _verify_package(canonical, oid_len, launcher_oid, tree_oid)
@@ -1068,6 +1083,9 @@ def _publish(temp_path, canonical, oid_len, launcher_oid, tree_oid, directory):
 
 
 def _materialize_package(plan, root, gitdir, reader_factory, head_entries=False):
+    import shutil
+    import tempfile
+
     canonical = plan["path"]
     oid_len = plan["oid_len"]
     launcher_oid = plan["launcher_oid"]
@@ -1111,6 +1129,8 @@ def _materialize_package(plan, root, gitdir, reader_factory, head_entries=False)
 
 
 def _materialize_legacy(plan, root, gitdir, reader_factory):
+    import tempfile
+
     canonical = plan["path"]
     oid_len = plan["oid_len"]
     launcher_oid = plan["launcher_oid"]
@@ -1212,6 +1232,8 @@ def _read_manifest_safely(cache_dir):
 
 
 def _run_source_tool(tool, argv):
+    import types
+
     try:
         with open(tool, "rb") as fh:
             data = fh.read()
@@ -1252,6 +1274,8 @@ def _run_tool(tool, tool_args):
         sys.argv = argv
         main = getattr(module, "main", None)
         if main is None:
+            import runpy
+
             runpy.run_path(tool, run_name="__main__")
             return 0
         return main(argv)

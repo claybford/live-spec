@@ -30092,6 +30092,91 @@ class HookCacheV2(unittest.TestCase):
                 cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
             )
 
+    def test_verify_package_reads_each_cached_source_once_with_strict_checks(self):
+        d = self.make_repo(
+            self.package_files(), executable=("lspec_core/bin/tool.py",)
+        )
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        result, out = self.run_precommit(d)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        gitdir, index, objfmt = self.git_state(d)
+        m = self.helper()
+        plan = m._staged_plan(d, gitdir, index, objfmt)
+        cache = Path(plan["path"])
+        sources = [cache / "lspec.py"] + [
+            cache / "lspec_core" / os.fsdecode(rel)
+            for rel, _mode, _oid in plan["package_entries"]
+        ]
+        counts = {}
+        real_open = open
+
+        def counting_open(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                key = os.path.normpath(os.fsdecode(path))
+                counts[key] = counts.get(key, 0) + 1
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=counting_open):
+            m._verify_package(
+                cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+            )
+        for source in sources:
+            self.assertEqual(
+                counts.get(os.path.normpath(str(source)), 0), 1, str(source)
+            )
+
+        target = cache / "lspec_core" / "nested" / "extra.py"
+        original = target.read_bytes()
+        target.write_bytes(b"MARKER = 'tampered'\n")
+        with self.assertRaises(m.CacheError):
+            m._verify_package(
+                cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+            )
+        target.write_bytes(original)
+
+        manifest_path = cache / ".lspec-cache.json"
+        manifest_bytes = manifest_path.read_bytes()
+        pyc_path = Path(importlib.util.cache_from_source(str(target)))
+        rel_pyc = pyc_path.relative_to(cache).as_posix()
+        evil_src = Path(self.track(tempfile.mkdtemp()), "evil.py")
+        evil_src.write_text("MARKER = 'evil'\n", encoding="utf-8")
+        py_compile.compile(
+            str(evil_src),
+            cfile=str(pyc_path),
+            dfile=str(target),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+        poisoned = json.loads(manifest_bytes)
+        for item in poisoned["pycs"]:
+            if item["path"] == rel_pyc:
+                item["sha256"] = hashlib.sha256(pyc_path.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(poisoned), encoding="utf-8")
+        with self.assertRaises(m.CacheError):
+            m._verify_package(
+                cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
+            )
+
+    def test_helper_import_defers_cold_path_modules(self):
+        script = (
+            "import importlib.util, sys\n"
+            "cold = ('py_compile', 'runpy', 'shutil', 'tempfile', 'atexit', 'subprocess', 'types')\n"
+            "before = {name for name in cold if name in sys.modules}\n"
+            "spec = importlib.util.spec_from_file_location('helper', %s)\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "added = sorted(name for name in cold if name in sys.modules and name not in before)\n"
+            "print(','.join(added))\n"
+        ) % repr(str(self.HOOKS / "lspec-hook-cache.py"))
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
     def test_optimized_python_uses_separate_bytecode_cache_identity(self):
         d = self.make_repo(self.package_files())
         self.install_hooks(d)
@@ -30200,18 +30285,18 @@ class HookCacheV2(unittest.TestCase):
         gitdir2, index2, objfmt2 = self.git_state(d2)
         m2 = self.helper()
         plan2 = m2._staged_plan(d2, gitdir2, index2, objfmt2)
-        real_mkdtemp = m2.tempfile.mkdtemp
+        real_mkdtemp = tempfile.mkdtemp
 
         def fake_mkdtemp(*args, **kwargs):
             if kwargs.get("dir"):
                 raise OSError("read-only cache parent")
             return real_mkdtemp(*args, **kwargs)
 
-        m2.tempfile.mkdtemp = fake_mkdtemp
+        tempfile.mkdtemp = fake_mkdtemp
         try:
             tool = m2._prepare("staged", d2, gitdir2, index2, objfmt2, "", "", "")
         finally:
-            m2.tempfile.mkdtemp = real_mkdtemp
+            tempfile.mkdtemp = real_mkdtemp
         self.assertTrue(os.path.isfile(tool))
         temp_cache = Path(tool).parent
         self.assertNotEqual(temp_cache, Path(plan2["path"]))

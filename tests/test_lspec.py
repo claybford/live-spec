@@ -1991,6 +1991,27 @@ class Normalization(unittest.TestCase):
 
 
 class C(unittest.TestCase):
+    def tool_files(self):
+        files = {
+            "lspec.py": "# tool\n",
+            "lspec.css": "body{}\n",
+            "serve.sh": "#!/bin/sh\n",
+            "serve.bat": "@echo off\n",
+            ".gitattributes": "lspec.py text eol=lf\n",
+            "lspec_core/.gitignore": "__pycache__/\n",
+            f"models/{lspec.MODEL_NAME}/weights.npz": "",
+            f"models/{lspec.MODEL_NAME}/LICENSE": "",
+        }
+        for name in lspec._expected_package_modules():
+            files[name] = "# package\n"
+        for name in lspec.TOOLSET_FILES:
+            files.setdefault(name, "{}\n")
+        for name in lspec.GATE_HOOKS + ("post-commit",):
+            files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
+        files["hooks/python.sh"] = "#!/bin/sh\n"
+        files["hooks/lspec-hook-cache.py"] = "# helper\n"
+        return files
+
     def test_custom_noun_declared_in_instance(self):
         extra = '</table><p>The six operating modes.</p><ol data-count="modes"><li>a</li><li>b<ul><li>nested</li></ul></li><li>c</li></ol><table>'
         rc, out = run(main_extra=extra)
@@ -2056,27 +2077,13 @@ class C(unittest.TestCase):
         self.assertIn("[toolset] lspec_core/.gitignore is missing beside lspec.py", out)
 
     def test_a_partial_lspec_core_package_fails(self):
-        files = {
-            "lspec.py": "# tool\n",
-            "lspec.css": "body{}\n",
-            "serve.sh": "#!/bin/sh\n",
-            "serve.bat": "@echo off\n",
-            ".gitattributes": "lspec.py text eol=lf\n",
-            "lspec_core/__init__.py": "# package\n",
-            f"models/{lspec.MODEL_NAME}/weights.npz": "",
-            f"models/{lspec.MODEL_NAME}/LICENSE": "",
-        }
-        for name in lspec.TOOLSET_FILES:
-            files.setdefault(name, "{}\n")
-        for name in lspec.GATE_HOOKS + ("post-commit",):
-            files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
-        files["hooks/python.sh"] = "#!/bin/sh\n"
-        files["hooks/lspec-hook-cache.py"] = "# helper\n"
+        files = self.tool_files()
+        del files["lspec_core/.gitignore"]
         rc, out = run(files=files)
         self.assertEqual(rc, 1, out)
         self.assertIn("[toolset] lspec_core/.gitignore is missing beside lspec.py", out)
+        files = self.tool_files()
         del files["lspec_core/__init__.py"]
-        files["lspec_core/.gitignore"] = "__pycache__/\n"
         rc, out = run(files=files)
         self.assertEqual(rc, 1, out)
         self.assertIn(
@@ -2084,53 +2091,73 @@ class C(unittest.TestCase):
         )
 
     def test_a_complete_tool_set_passes(self):
-        files = {
-            "lspec.py": "# tool\n",
-            "lspec.css": "body{}\n",
-            "serve.sh": "#!/bin/sh\n",
-            "serve.bat": "@echo off\n",
-            ".gitattributes": "lspec.py text eol=lf\n",
-            "lspec_core/__init__.py": "# package\n",
-            "lspec_core/.gitignore": "__pycache__/\n",
-            f"models/{lspec.MODEL_NAME}/weights.npz": "",
-            f"models/{lspec.MODEL_NAME}/LICENSE": "",
-        }
-        for name in lspec.TOOLSET_FILES:
-            files.setdefault(name, "{}\n")
-        for name in lspec.GATE_HOOKS + ("post-commit",):
-            files[f"hooks/{name}"] = "#!/bin/sh\nexit 0\n"
-        files["hooks/python.sh"] = "#!/bin/sh\n"
-        files["hooks/lspec-hook-cache.py"] = "# helper\n"
+        files = self.tool_files()
         rc, out = run(files=files)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("[toolset]", out)
 
+    def test_missing_package_modules_fail(self):
+        base = self.tool_files()
+        for missing in (
+            "lspec_core/model.py",
+            "lspec_core/tooling.py",
+            "lspec_core/trace.py",
+            "lspec_core/embedding.py",
+        ):
+            with self.subTest(missing=missing):
+                files = dict(base)
+                files.pop(missing)
+                rc, out = run(files=files)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"[toolset] {missing} is missing beside lspec.py", out)
+
+    def test_expected_package_modules_list_current_sources(self):
+        modules = lspec._expected_package_modules()
+        self.assertEqual(list(modules), sorted(modules))
+        for name in (
+            "lspec_core/__init__.py",
+            "lspec_core/model.py",
+            "lspec_core/tooling.py",
+            "lspec_core/trace.py",
+            "lspec_core/embedding.py",
+        ):
+            self.assertIn(name, modules)
+        self.assertFalse(any("__pycache__" in name for name in modules))
+
+    def test_expected_package_modules_without_a_package_are_empty(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        Path(d, "lspec.py").write_text("# tool\n")
+        with mock.patch.object(lspec, "__file__", os.path.join(d, "lspec.py")):
+            self.assertEqual(lspec._expected_package_modules(), ())
+
+    def test_minimal_package_layout_checks_against_expected_set(self):
+        files = self.tool_files()
+        for name in list(files):
+            if name.startswith("lspec_core/") and name not in (
+                "lspec_core/__init__.py",
+                "lspec_core/.gitignore",
+            ):
+                del files[name]
+        with mock.patch.object(
+            lspec,
+            "_expected_package_modules",
+            lambda: ("lspec_core/__init__.py",),
+        ):
+            rc, out = run(files=files)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("[toolset]", out)
+        rc, out = run(files=files)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("[toolset] lspec_core/model.py is missing beside lspec.py", out)
+
     def test_toolset_checks_nested_package_modules_and_hook_helper(self):
-        tool = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tool, True)
-        Path(tool, "lspec_core", "nested").mkdir(parents=True)
-        Path(tool, "lspec_core", "__init__.py").write_text("# package\n")
-        Path(tool, "lspec_core", "nested", "extra.py").write_text("x = 1\n")
         inst = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, inst, True)
-        for name in lspec.TOOLSET_FILES:
+        for name, content in self.tool_files().items():
             path = Path(inst, *name.split("/"))
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("{}\n")
-        Path(inst, "lspec.py").write_text("# tool\n")
-        Path(inst, "lspec_core").mkdir()
-        Path(inst, "lspec_core", "__init__.py").write_text("# package\n")
-        Path(inst, "lspec_core", ".gitignore").write_text("__pycache__/\n")
-        for name in lspec.GATE_HOOKS + ("post-commit",):
-            path = Path(inst, "hooks", name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("#!/bin/sh\nexit 0\n")
-        Path(inst, "hooks", "python.sh").write_text("#!/bin/sh\n")
-        Path(inst, "hooks", "lspec-hook-cache.py").write_text("# helper\n")
-        for name in lspec.MODEL_PINS:
-            path = Path(inst, lspec.MODEL_DIR, lspec.MODEL_NAME, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("")
+            path.write_text(content)
         fake = type(
             "FakeCol",
             (),
@@ -2140,14 +2167,21 @@ class C(unittest.TestCase):
                 "_exists": staticmethod(os.path.exists),
             },
         )()
-        out = "\n".join(lspec.toolset_failures(fake))
-        self.assertNotIn("lspec_core/nested/extra.py", out)
-        Path(inst, "lspec_core", "nested").mkdir()
-        Path(inst, "lspec_core", "nested", "extra.py").write_text("x = 1\n")
-        Path(inst, "hooks", "lspec-hook-cache.py").unlink()
-        out = "\n".join(lspec.toolset_failures(fake))
-        self.assertIn("[toolset] hooks/lspec-hook-cache.py is missing", out)
-        self.assertNotIn("lspec_core/nested/extra.py", out)
+        expected = ("lspec_core/__init__.py", "lspec_core/nested/extra.py")
+        with mock.patch.object(lspec, "_expected_package_modules", lambda: expected):
+            out = "\n".join(lspec.toolset_failures(fake))
+            self.assertIn(
+                "[toolset] lspec_core/nested/extra.py is missing beside lspec.py",
+                out,
+            )
+            Path(inst, "lspec_core", "nested").mkdir()
+            Path(inst, "lspec_core", "nested", "extra.py").write_text("x = 1\n")
+            out = "\n".join(lspec.toolset_failures(fake))
+            self.assertNotIn("lspec_core/nested/extra.py", out)
+            Path(inst, "hooks", "lspec-hook-cache.py").unlink()
+            out = "\n".join(lspec.toolset_failures(fake))
+            self.assertIn("[toolset] hooks/lspec-hook-cache.py is missing", out)
+            self.assertNotIn("lspec_core/nested/extra.py", out)
 
 
 class Utilities(unittest.TestCase):
@@ -2184,6 +2218,8 @@ class Utilities(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             data = lspec.required_tooling()
             for name in data["files"] + data["directories"]:
+                self.assertTrue((dest / name).exists(), name)
+            for name in lspec._expected_package_modules():
                 self.assertTrue((dest / name).exists(), name)
             self.assertTrue((dest / "lspec_core" / "__init__.py").exists())
             self.assertTrue((dest / "lspec_core" / ".gitignore").exists())
@@ -14076,6 +14112,8 @@ class Graduation(unittest.TestCase):
         self.assertTrue(
             Path(b, "lspec.py").exists() and Path(b, "hooks", "pre-commit").exists()
         )
+        for name in lspec._expected_package_modules():
+            self.assertTrue(Path(b, name).exists(), name)
         self.assertTrue(Path(b, "lspec_core", "__init__.py").exists())
         self.assertTrue(Path(b, "lspec_core", ".gitignore").exists())
         self.assertTrue(Path(b, "hooks", "python.sh").exists())
@@ -14334,6 +14372,8 @@ class CopyMain(unittest.TestCase):
             "serve.bat",
             ".gitattributes",
         ):
+            self.assertTrue(Path(n, name).exists(), name)
+        for name in lspec._expected_package_modules():
             self.assertTrue(Path(n, name).exists(), name)
         self.assertTrue(Path(n, "lspec_core", "__init__.py").exists())
         self.assertTrue(Path(n, "lspec_core", ".gitignore").exists())
@@ -31484,18 +31524,21 @@ class HookCacheV2(unittest.TestCase):
         self.assertIn("phase1:check,--clean", Path(out).read_text(encoding="utf-8"))
         self.assertEqual(result.stderr, "")
 
+    def _complete_package_files(self):
+        files = {
+            "main.html": "<p>x</p>\n",
+            "lspec.py": "# tool\n",
+            "lspec_core/.gitignore": "__pycache__/\n",
+            "hooks/lspec-hook-cache.py": "# helper\n",
+            "hooks/python.sh": "#!/bin/sh\n",
+            "hooks/post-commit": "#!/bin/sh\n",
+        }
+        for name in lspec._expected_package_modules():
+            files[name] = "# package\n"
+        return files
+
     def test_toolset_failures_enumerate_package_modules_from_checked_basis(self):
-        d = self.make_repo(
-            {
-                "main.html": "<p>x</p>\n",
-                "lspec.py": "# tool\n",
-                "lspec_core/__init__.py": "# package\n",
-                "lspec_core/.gitignore": "__pycache__/\n",
-                "hooks/lspec-hook-cache.py": "# helper\n",
-                "hooks/python.sh": "#!/bin/sh\n",
-                "hooks/post-commit": "#!/bin/sh\n",
-            }
-        )
+        d = self.make_repo(self._complete_package_files())
         sh("git", "add", "-A", cwd=d)
         sh(
             "git",
@@ -31559,7 +31602,7 @@ class HookCacheV2(unittest.TestCase):
                 out = "\n".join(lspec.toolset_failures(commit_col))
                 self.assertNotIn("[toolset]", out)
                 mods = lspec._toolset_package_modules(commit_col, d)
-                self.assertEqual(mods, {"lspec_core/__init__.py"})
+                self.assertEqual(mods, set(lspec._expected_package_modules()))
                 lspec.index_listing(top)
                 lspec.tree_listing(top, sha)
                 calls = []
@@ -31572,8 +31615,102 @@ class HookCacheV2(unittest.TestCase):
 
                 with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
                     lspec.toolset_failures(staged_col)
+                    lspec.toolset_failures(worktree_col)
                     lspec.toolset_failures(commit_col)
                 self.assertEqual(calls, [])
+
+    def test_toolset_failures_judge_current_modules_from_selected_basis(self):
+        d = self.make_repo(self._complete_package_files())
+        sh("git", "add", "-A", cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed",
+            cwd=d,
+        )
+        complete = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+
+        def fake_col(basis, read_basis, exists):
+            return type(
+                "FakeCol",
+                (),
+                {
+                    "main": os.path.join(d, "main.html"),
+                    "basis": basis,
+                    "_read_basis": read_basis,
+                    "_exists": staticmethod(exists),
+                },
+            )()
+
+        with contextlib.chdir(d):
+            staged_col = fake_col(
+                "staged", "staged", lambda p: lspec.exists_at(p, "staged")
+            )
+            worktree_col = fake_col("worktree", "worktree", os.path.exists)
+
+            def commit_col(sha):
+                return fake_col(sha, sha, lambda p: lspec.exists_at(p, sha))
+
+            def failures(col):
+                return "\n".join(lspec.toolset_failures(col))
+
+            patches = (
+                mock.patch.object(lspec, "TOOLSET_FILES", ()),
+                mock.patch.object(lspec, "GATE_HOOKS", ()),
+                mock.patch.object(lspec, "MODEL_PINS", ()),
+            )
+            with patches[0], patches[1], patches[2]:
+                for col in (staged_col, worktree_col, commit_col(complete)):
+                    self.assertNotIn("[toolset]", failures(col))
+                # Removed from the index only: worktree and base commit still have it.
+                sh("git", "rm", "--quiet", "--cached", "lspec_core/model.py", cwd=d)
+                self.assertIn(
+                    "[toolset] lspec_core/model.py is missing beside lspec.py",
+                    failures(staged_col),
+                )
+                self.assertNotIn("[toolset]", failures(worktree_col))
+                self.assertNotIn("[toolset]", failures(commit_col(complete)))
+                # Commit a tree without model.py; the worktree file remains.
+                sh(
+                    "git",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "docs: drop model",
+                    cwd=d,
+                )
+                missing = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+                self.assertIn(
+                    "[toolset] lspec_core/model.py is missing beside lspec.py",
+                    failures(commit_col(missing)),
+                )
+                self.assertNotIn("[toolset]", failures(worktree_col))
+                # Staged only: back in the index, gone from the worktree.
+                sh("git", "add", "lspec_core/model.py", cwd=d)
+                Path(d, "lspec_core", "model.py").unlink()
+                self.assertNotIn("[toolset]", failures(staged_col))
+                self.assertIn(
+                    "[toolset] lspec_core/model.py is missing beside lspec.py",
+                    failures(worktree_col),
+                )
+                self.assertIn(
+                    "[toolset] lspec_core/model.py is missing beside lspec.py",
+                    failures(commit_col(missing)),
+                )
 
 
 class ConfigSnapshotPersistence(unittest.TestCase):

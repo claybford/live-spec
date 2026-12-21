@@ -7004,6 +7004,31 @@ def attribution_failure(path, raw):
     )
 
 
+def _expected_package_modules():
+    """The lspec_core Python modules this running tool carries, as sorted
+    POSIX paths relative to its root. A hook runs the cached package beside
+    its cached launcher, so __file__ names the checker being committed; a
+    standalone checker with no package yields none."""
+    f = globals().get("__file__")
+    p = os.path.abspath(f) if f else os.path.abspath("lspec.py")
+    base = os.path.dirname(p)
+    if os.path.basename(base) == "lspec_core":
+        parent = os.path.dirname(base)
+        if os.path.isfile(os.path.join(parent, "lspec.py")):
+            base = parent
+    package = os.path.join(base, "lspec_core")
+    if not os.path.isdir(package):
+        return ()
+    out = set()
+    for dirpath, dirnames, filenames in os.walk(package):
+        dirnames[:] = sorted(name for name in dirnames if name != "__pycache__")
+        for filename in sorted(filenames):
+            if filename.endswith(".py"):
+                full = os.path.join(dirpath, filename)
+                out.add(posix(os.path.relpath(full, base)))
+    return tuple(sorted(out))
+
+
 def _toolset_package_modules(col, root):
     """The lspec_core Python modules the selected basis carries beside main:
     a worktree walk for worktree reads, selected index entries for staged reads
@@ -7042,10 +7067,10 @@ def _toolset_package_modules(col, root):
 def toolset_failures(col):
     """An instance that carries lspec.py carries the rest of the tool set at
     the same revision: the stylesheet, the launchers, the line-ending
-    attributes, the gate hook sources and find's model (the seed's tooling
-    paragraph; dl-rule-locality, dl-substrate). Judged against the selected
-    basis, beside main; a bare template, with no lspec.py, is not an instance
-    yet."""
+    attributes, every package module the running tool carries, the gate hook
+    sources and find's model (the seed's tooling paragraph; dl-rule-locality,
+    dl-substrate). Judged against the selected basis, beside main; a bare
+    template, with no lspec.py, is not an instance yet."""
     root = os.path.dirname(col.main)
     at = col._exists if hasattr(col, "_exists") else os.path.exists
     if not at(os.path.join(root, "lspec.py")):
@@ -7061,7 +7086,8 @@ def toolset_failures(col):
         if not at(os.path.join(root, name)):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")
     package_modules = _toolset_package_modules(col, root)
-    for name in sorted(package_modules) + ["lspec_core/.gitignore"]:
+    expected_modules = set(_expected_package_modules())
+    for name in sorted(package_modules | expected_modules) + ["lspec_core/.gitignore"]:
         if not at(os.path.join(root, *name.split("/"))):
             out.append(f"[toolset] {name} is missing beside lspec.py — {hint}")
     for name in GATE_HOOKS + ("post-commit",):

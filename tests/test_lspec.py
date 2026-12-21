@@ -20627,6 +20627,24 @@ class BlobReadSharing(unittest.TestCase):
             self.assertEqual(again, [])
             self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
 
+    def test_start_prefetches_head_edges_before_size_line_reads_main(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        main_oid = sh("git", "rev-parse", "HEAD:main.html", cwd=d).strip()
+        motor_oid = sh("git", "rev-parse", "HEAD:motor.html", cwd=d).strip()
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+        (rc, out), calls = self.launches(lambda: cli(d, "start"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REVIEW OWED: none", out)
+        self.assertEqual(
+            [c for c in calls if c[0][:3] == ("git", "cat-file", "blob")], [], calls
+        )
+        batches = self.blob_batches(calls, {main_oid, motor_oid})
+        self.assertEqual(len(batches), 1, calls)
+        ids = set(batches[0][1].decode().split())
+        self.assertTrue({main_oid, motor_oid} <= ids, ids)
+
     def test_owed_reviews_old_baseline_does_not_add_blob_processes(self):
         def reset_without_flush():
             with mock.patch.object(lspec, "flush_specs"), mock.patch.object(

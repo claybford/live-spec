@@ -7504,6 +7504,21 @@ def _prefetch_immutable_path_blobs(root, revision, paths):
     return _prefetch_raw_blobs(root, wanted) if wanted else False
 
 
+def _prefetch_owed_edge_blobs(col, root, read_basis, edges, pending_seeds=()):
+    """Warm the edge-file blobs owed_reviews reads from READ_BASIS in one
+    immutable batch, so callers that read the collection earlier in the same
+    process can place both reads in that batch."""
+    mirrored = getattr(col, "mirrored", lambda p: False)
+    edge_paths = []
+    for fp, l, tp, fr in edges:
+        if l["src"] is None or mirrored(fp) or fp in pending_seeds:
+            continue
+        edge_paths.extend((fp, tp))
+    if not edge_paths:
+        return False
+    return _prefetch_immutable_path_blobs(root, read_basis, edge_paths)
+
+
 def target_dirty(path, frag, cache):
     """Compare claim existence/text in HEAD, index and worktree independently.
     A staged edit hidden by a worktree revert still counts; unrelated rows do not.
@@ -7564,13 +7579,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
     mirrored = getattr(col, "mirrored", lambda p: False)
     edges = list(col.depends_on_edges())
     if basis != "staged":
-        edge_paths = []
-        for fp, l, tp, fr in edges:
-            if l["src"] is None or mirrored(fp) or fp in pending_seeds:
-                continue
-            edge_paths.extend((fp, tp))
-        if edge_paths:
-            _prefetch_immutable_path_blobs(root, read_basis, edge_paths)
+        _prefetch_owed_edge_blobs(col, root, read_basis, edges, pending_seeds)
     for fp, l, tp, fr in edges:
         if l["src"] is None or mirrored(fp):
             continue
@@ -13934,6 +13943,15 @@ def cmd_start(args):
         )
     # One entry per file: identity on its own line, then size and provenance,
     # then any advisory, so the role and the warning are each found at a glance.
+    if in_git:
+        root = repo_root()
+        if root is not None and head_status() == "ok":
+            _prefetch_owed_edge_blobs(
+                col,
+                root,
+                _basis_read_ref("HEAD", root),
+                list(col.depends_on_edges()),
+            )
     for p in col.specs:
         lines = len(col.specs[p].raw.splitlines())
         if p == col.main:

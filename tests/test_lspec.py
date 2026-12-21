@@ -873,6 +873,43 @@ class SubprocessTrace(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout, r.stderr), (7, "OUT", "ERR"))
         self.assertEqual(self.records(), [])
 
+    def test_traced_process_without_subprocesses_leaves_marker(self):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        script = (
+            "import sys; sys.path.insert(0, %r); import lspec; "
+            "lspec._trace_install()"
+        ) % root
+        env = dict(os.environ, **{lspec.TRACE_ENV: self.dest})
+        r = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        names = os.listdir(self.dest)
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].endswith(".jsonl"))
+        with open(os.path.join(self.dest, names[0]), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "")
+
+    def test_untraced_process_leaves_no_trace_file(self):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        script = (
+            "import sys; sys.path.insert(0, %r); import lspec; "
+            "lspec._trace_install()"
+        ) % root
+        env = dict(os.environ)
+        env.pop(lspec.TRACE_ENV, None)
+        r = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertFalse(os.path.exists(self.dest))
+
     def test_direct_call_is_recorded_with_every_field(self):
         self.enable()
         code = "import sys; sys.stdout.write('OUT'); sys.stderr.write('ERR')"

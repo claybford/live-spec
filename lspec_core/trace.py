@@ -235,7 +235,17 @@ def _trace_install():
     """Wrap subprocess.run and subprocess.call once, so every direct use and
     every helper (git(), _pgit(), the Parallel* classes) is covered. Installed
     only when tracing is enabled; each wrapper still checks the flag per call
-    and reproduces the original result, exception and streams exactly."""
+    and reproduces the original result, exception and streams exactly. When
+    tracing is enabled, create this process's (empty) trace file at install so
+    a process that launches no subprocess still leaves its marker."""
+    if _trace_enabled():
+        try:
+            path = _trace_path()
+            if path:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                os.close(fd)
+        except Exception:
+            pass
     if _TRACE_STATE["installed"]:
         return
 

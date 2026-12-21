@@ -20492,9 +20492,14 @@ class ArchivedRecordsMemo(unittest.TestCase):
             and cmd[-2:] == ("--", lspec.PAR_ARCHIVE)
         ]
 
+    def cache_path(self):
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=self.d).strip()
+        return Path(gd, "lspec", "merge.json")
+
     def test_same_tree_and_roots_reuse_success_but_different_roots_do_not(self):
         with contextlib.chdir(self.d):
             lspec.forget_history()
+            lspec._repo_facts(self.d)
             first, calls = self.launches(
                 lambda: lspec.par_archived_records(self.c4, [self.c4])
             )
@@ -20515,11 +20520,12 @@ class ArchivedRecordsMemo(unittest.TestCase):
 
             message, calls = self.launches(rejected_roots)
             self.assertIn("outside the target history", message)
-            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
-            # An error is not cached: the same rejected roots re-run the lookup.
+            self.assertEqual(len(self.archive_trees(calls)), 0, calls)
+            # An error is not cached: the same rejected roots re-run validation,
+            # while the archive listing itself is reused.
             message, calls = self.launches(rejected_roots)
             self.assertIn("outside the target history", message)
-            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            self.assertEqual(len(self.archive_trees(calls)), 0, calls)
 
             empty, calls = self.launches(
                 lambda: lspec.par_archived_records(self.c2, [self.c2])
@@ -20527,11 +20533,12 @@ class ArchivedRecordsMemo(unittest.TestCase):
             self.assertEqual(empty, [])
             self.assertEqual(len(self.archive_trees(calls)), 1, calls)
             lspec.forget_history()
+            lspec._repo_facts(self.d)
             again, calls = self.launches(
                 lambda: lspec.par_archived_records(self.c4, [self.c4])
             )
             self.assertEqual(again, first)
-            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            self.assertEqual(len(self.archive_trees(calls)), 0, calls)
 
     def warm_tree_files(self, *commits):
         specs = [commit + "^{tree}" for commit in commits]
@@ -20695,6 +20702,286 @@ class ArchivedRecordsMemo(unittest.TestCase):
             got, calls = self.launches(lambda: error_message(c6))
             self.assertEqual(got, expected)
             self.assertEqual([c for c in calls if "ls-tree" in c], [], calls)
+
+    def test_fresh_process_empty_archive_lookup_uses_no_git(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            empty, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(empty, [])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()  # flush merge.json and clear every process memo
+            self.assertTrue(self.cache_path().exists())
+            lspec._repo_facts(self.d)
+            again, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(again, [])
+            self.assertEqual(calls, [], calls)
+
+    def test_committed_commit_and_tree_inputs_share_archive_lookup(self):
+        tree = sh("git", "rev-parse", self.c4 + "^{tree}", cwd=self.d).strip()
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            peels = lspec._batch_resolve_objects([self.c4 + "^{tree}"], cwd=self.d)
+            self.assertEqual(peels, {self.c4 + "^{tree}": tree})
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            expected, calls = self.launches(
+                lambda: lspec.par_archived_records(tree, [self.c4])
+            )
+            self.assertEqual(len(expected), 1)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            got, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(got, expected)
+            self.assertEqual(self.archive_trees(calls), [], calls)
+
+    def test_staged_tree_and_committed_tree_inputs_use_immutable_cache(self):
+        d = self.d
+        archive = Path(d, ".lspec", "landings")
+        tree = sh("git", "rev-parse", self.c3 + "^{tree}", cwd=d).strip()
+        source = "0" * 40
+        message = (
+            "review: landing task-zero\n\n"
+            f"Reconciled: candidate {self.c3} {tree}\n"
+            f"Reconciled: landing-v1 {source} {self.c2} {self.c1} squash\n"
+            'Reconciled: landing-source-v1 {"target":"origin/main"}\n'
+        )
+        raw = (
+            f"tree {tree}\n"
+            f"parent {self.c3}\n"
+            "author t <t@t> 0 +0000\n"
+            "committer t <t@t> 0 +0000\n\n" + message
+        ).encode()
+        archive.joinpath(f"{source}-{self.c2}.commit").write_bytes(raw)
+        sh("git", "add", "-A", cwd=d)
+        staged = sh("git", "write-tree", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            expected, calls = self.launches(
+                lambda: lspec.par_archived_records(staged, [self.c4])
+            )
+            self.assertEqual(len(expected), 2)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            fresh, calls = self.launches(
+                lambda: lspec.par_archived_records(staged, [self.c4])
+            )
+            self.assertEqual(fresh, expected)
+            self.assertEqual(self.archive_trees(calls), [], calls)
+            commit(d, "docs: staged archive")
+            c5 = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            self.assertEqual(
+                sh("git", "rev-parse", c5 + "^{tree}", cwd=d).strip(), staged
+            )
+            lspec._batch_resolve_objects([c5 + "^{tree}"], cwd=d)
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            shared, calls = self.launches(lambda: lspec.par_archived_records(c5, [c5]))
+            self.assertEqual(shared, expected)
+            self.assertEqual(self.archive_trees(calls), [], calls)
+            edit(d, "motor.html", "110 kW", "105 kW")
+            sh("git", "add", "motor.html", cwd=d)
+            other = sh("git", "write-tree", cwd=d).strip()
+            self.assertNotEqual(other, staged)
+            got, calls = self.launches(
+                lambda: lspec.par_archived_records(other, [self.c4])
+            )
+            self.assertEqual(got, expected)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+
+    def test_distinct_tree_and_object_env_do_not_reuse_archive_cache(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            first, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(len(first), 1)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            warm, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c4, [self.c4])
+            )
+            self.assertEqual(warm, first)
+            self.assertEqual(self.archive_trees(calls), [], calls)
+
+            other, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(other, [])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            again, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(again, [])
+            self.assertEqual(self.archive_trees(calls), [], calls)
+
+            with mock.patch.dict(os.environ, {"GIT_NO_REPLACE_OBJECTS": "1"}):
+                lspec.forget_history()
+                lspec._repo_facts(self.d)
+                env_again, calls = self.launches(
+                    lambda: lspec.par_archived_records(self.c2, [self.c2])
+                )
+                self.assertEqual(env_again, [])
+                self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+
+    def test_corrupt_malformed_and_oversized_archive_cache_falls_back(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            empty, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(empty, [])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            lspec.forget_history()  # flush merge.json
+        path = self.cache_path()
+        valid = path.read_text(encoding="utf-8")
+        valid_data = json.loads(valid)
+        self.assertTrue(valid_data.get("archive_landings"), valid_data)
+
+        def wrong_digest(data):
+            for entry in data.get("archive_landings", {}).values():
+                entry["digest"] = "0" * 64
+
+        def malformed(data):
+            for key, entry in data.get("archive_landings", {}).items():
+                payload = {
+                    "entries": [["not-an-archive-path", "100644", "blob", "0" * 40]]
+                }
+                entry["data"] = payload
+                entry["digest"] = lspec._pdigest([key, payload])
+
+        def write_mutated(mutate):
+            data = json.loads(valid)
+            mutate(data)
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        cases = (
+            ("corrupt", lambda: path.write_text("{", encoding="utf-8"), None),
+            ("wrong digest", lambda: write_mutated(wrong_digest), None),
+            ("malformed", lambda: write_mutated(malformed), None),
+            (
+                "foreign tool",
+                lambda: write_mutated(lambda data: data.__setitem__("tool", "other")),
+                None,
+            ),
+            ("oversized", None, 1),
+        )
+        for label, mutate, oversize in cases:
+            with self.subTest(label):
+                with contextlib.chdir(self.d):
+                    lspec.forget_history()
+                if mutate is not None:
+                    mutate()
+                else:
+                    path.write_text(valid, encoding="utf-8")
+                with contextlib.chdir(self.d):
+                    lspec._repo_facts(self.d)
+                    patches = []
+                    if oversize is not None:
+                        patches = [
+                            mock.patch.object(lspec, "_PAR_ARCHIVE_BYTES", oversize)
+                        ]
+                        for patch in patches:
+                            patch.start()
+                    try:
+                        got, calls = self.launches(
+                            lambda: lspec.par_archived_records(self.c2, [self.c2])
+                        )
+                    finally:
+                        for patch in reversed(patches):
+                            patch.stop()
+                self.assertEqual(got, [])
+                self.assertGreaterEqual(len(self.archive_trees(calls)), 1, calls)
+
+    def test_oversized_archive_entries_stay_process_local(self):
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+            with mock.patch.object(lspec, "_PAR_ARCHIVE_BYTES", 1):
+                empty, calls = self.launches(
+                    lambda: lspec.par_archived_records(self.c2, [self.c2])
+                )
+                self.assertEqual(empty, [])
+                self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+                lspec.forget_history()
+            path = self.cache_path()
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data.get("archive_landings", {}), {})
+            lspec._repo_facts(self.d)
+            again, calls = self.launches(
+                lambda: lspec.par_archived_records(self.c2, [self.c2])
+            )
+            self.assertEqual(again, [])
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+
+    def test_missing_tree_error_matches_git_fallback(self):
+        missing = "0" * 40
+        with contextlib.chdir(self.d):
+            lspec.forget_history()
+            lspec._repo_facts(self.d)
+
+            def error_message():
+                try:
+                    lspec.par_archived_records(missing, [missing])
+                except lspec.ParallelError as exc:
+                    return str(exc)
+                return None
+
+            errors, calls = self.launches(error_message)
+            self.assertIsNotNone(errors)
+            self.assertEqual(len(self.archive_trees(calls)), 1, calls)
+            direct = None
+            try:
+                lspec._pgit(
+                    "ls-tree",
+                    "-r",
+                    "--full-tree",
+                    missing,
+                    "--",
+                    lspec.PAR_ARCHIVE,
+                )
+            except lspec.ParallelError as exc:
+                direct = str(exc)
+            self.assertEqual(errors, direct)
+            lspec.flush_merges()
+            path = self.cache_path()
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data.get("archive_landings", {}), {})
+
+    def test_mutable_and_short_names_are_not_persisted_in_archive_cache(self):
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=self.d).strip()
+        with contextlib.chdir(self.d):
+            for rev in ("HEAD", branch, self.c4[:8]):
+                with self.subTest(rev=rev):
+                    lspec.forget_history()
+                    lspec._repo_facts(self.d)
+                    got, calls = self.launches(
+                        lambda: lspec.par_archived_records(rev, [self.c4])
+                    )
+                    self.assertEqual(len(got), 1)
+                    self.assertGreaterEqual(len(self.archive_trees(calls)), 1, calls)
+                    lspec.flush_merges()
+                    path = self.cache_path()
+                    if path.exists():
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        self.assertEqual(data.get("archive_landings", {}), {})
 
 
 def gated(*answers):
@@ -27713,6 +28000,111 @@ print(json.dumps({"calls": calls, "result": result, "env": lspec._persistent_obj
                 (key, calls),
             )
 
+    def test_concurrent_archive_landing_writers_keep_shared_store_valid(self):
+        d, oids = self.make_repo(2)
+        base, head = oids
+        wt1 = self.linked_worktree(d, "arch1")
+        wt2 = self.linked_worktree(d, "arch2")
+        self.reset_caches(d, wt1, wt2)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            object_env = lspec._persistent_object_environment(d)
+        self.assertIsNotNone(object_env)
+        keys = [lspec._par_archive_cache_key(object_env, oid) for oid in oids]
+        payloads = []
+        for source, oid in zip(("a" * 40, "b" * 40), oids):
+            entries = [
+                [f"{lspec.PAR_ARCHIVE}/{source}-{base}.commit", "100644", "blob", oid]
+            ]
+            payloads.append({"entries": entries})
+            self.assertIsNotNone(lspec._valid_par_archive_entries(payloads[-1]))
+        shared = self.shared_cache_path(d)
+        sentinel_scan = {"sentinel-scan": {"preserved": True}}
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        lspec.write_json(
+            str(shared), {"tool": lspec.parser_tag(), "scans": sentinel_scan}
+        )
+        barrier = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, barrier, ignore_errors=True)
+        ready = [Path(barrier, f"ready-{i}") for i in range(2)]
+        go = Path(barrier, "go")
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        timeout = 30.0
+        env = dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+        procs = []
+        try:
+            for i, (cwd, key, data) in enumerate(zip((wt1, wt2), keys, payloads)):
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            self.CHILD,
+                            root,
+                            json.dumps(
+                                {
+                                    "ready": str(ready[i]),
+                                    "go": str(go),
+                                    "section": "archive_landings",
+                                    "key": key,
+                                    "data": data,
+                                    "limit": lspec._PAR_ARCHIVE_LIMIT,
+                                    "timeout": timeout,
+                                }
+                            ),
+                        ],
+                        cwd=cwd,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                )
+            deadline = time.monotonic() + timeout
+            while not all(r.exists() for r in ready):
+                for proc in procs:
+                    if proc.poll() is not None:
+                        out, _ = proc.communicate(timeout=1)
+                        self.fail(f"child exited before the barrier: {out}")
+                if time.monotonic() >= deadline:
+                    self.fail("timed out waiting for children to load merge.json")
+                time.sleep(0.01)
+            go.write_text("go", encoding="utf-8")
+            for proc in procs:
+                out, _ = proc.communicate(timeout=timeout)
+                self.assertEqual(proc.returncode, 0, out)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        stored = json.loads(shared.read_text(encoding="utf-8"))
+        self.assertEqual(stored.get("tool"), lspec.parser_tag())
+        self.assertEqual(stored.get("scans"), sentinel_scan)
+        archive = stored.get("archive_landings")
+        self.assertIsInstance(archive, dict)
+        self.assertTrue(set(archive) <= set(keys), archive)
+        self.assertTrue(any(key in archive for key in keys), archive)
+        for key, entry in archive.items():
+            self.assertEqual(set(entry), {"data", "digest"}, key)
+            self.assertEqual(entry["digest"], lspec._pdigest([key, entry["data"]]))
+            self.assertIsNotNone(lspec._valid_par_archive_entries(entry["data"]))
+        self.assertEqual(
+            [
+                p.name
+                for p in shared.parent.iterdir()
+                if p.name.startswith(".merge.json")
+            ],
+            [],
+        )
+
     def test_fresh_process_linked_worktree_reuse_and_zero_git_identity(self):
         d, oids = self.make_repo(3)
         base, mid, head = oids
@@ -29185,6 +29577,7 @@ class MemoRegistries(unittest.TestCase):
             "_PAR_TREE_FILES",
             "_PAR_BLOBS",
             "_PAR_ARCHIVE_MEMO",
+            "_PAR_ARCHIVE_FILES",
             "_PAR_ACTIVE_CACHE",
             "_SHALLOW",
             "_HEADS",

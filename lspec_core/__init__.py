@@ -5151,6 +5151,7 @@ _SHARED_MERGE_SECTIONS = frozenset(
         "tree_listings",
         "tree_pairs",
         "object_peels",
+        "archive_landings",
         "ancestry",
         "par_active",
         "history_answers",
@@ -20044,6 +20045,26 @@ def _par_block_changes(base, parent):
     ]
 
 
+def _par_cached_tree_oid(cwd, tree):
+    """TREE's immutable tree id when cached raw/pair data or an immutable peel
+    establishes it, without launching Git; None on a cache miss."""
+    if not isinstance(tree, str) or not _FULL_OID_RE.fullmatch(tree):
+        return None
+    base, env = _tree_cache_base(cwd), _repo_env_tag()
+    target = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target)
+    if (base, env, tree) in _TREE_LISTINGS or (base, env, tree) in _TREE_OBJECTS:
+        return tree
+    if object_env is not None and _cached_tree_pair(object_env, tree) is not None:
+        return tree
+    expr = tree + "^{tree}"
+    for lookup in dict.fromkeys((target, base)):
+        oid = _OBJECT_RESOLUTIONS.get((lookup, env, expr))
+        if isinstance(oid, str) and _FULL_OID_RE.fullmatch(oid):
+            return oid
+    return _cached_object_peel(object_env, env, target, expr)
+
+
 def _par_tree_files_from_raw(cwd, tree):
     if not isinstance(tree, str):
         return None
@@ -20052,7 +20073,7 @@ def _par_tree_files_from_raw(cwd, tree):
     object_env = _persistent_object_environment(target)
     tree_oid = None
     if _FULL_OID_RE.fullmatch(tree):
-        tree_oid = tree
+        tree_oid = _par_cached_tree_oid(cwd, tree) or tree
     elif tree.endswith("^{tree}") and _FULL_OID_RE.fullmatch(tree[:-7]):
         for lookup in dict.fromkeys((target, base)):
             tree_oid = _OBJECT_RESOLUTIONS.get((lookup, env, tree))
@@ -23610,9 +23631,20 @@ def par_gated(sha):
 
 
 PAR_ARCHIVE = ".lspec/landings"
+_PAR_ARCHIVE_PATH_RE = re.compile(
+    re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit"
+)
+_PAR_ARCHIVE_SECTION = "archive_landings"
+_PAR_ARCHIVE_SCHEMA = "archive-landings-v1"
+_PAR_ARCHIVE_LIMIT = 256
+_PAR_ARCHIVE_BYTES = 128 * 1024
+_PAR_ARCHIVE_MAX_ENTRIES = 256
 _PAR_ARCHIVE_MEMO = (
     {}
 )  # (tree, roots, cwd/env/object identity) -> successful (record, parent) pairs
+_PAR_ARCHIVE_FILES = (
+    {}
+)  # (cwd, immutable tree/commit oid) -> archive (path, mode, kind, oid) entries
 
 
 def _par_cached_archive_files(cwd, tree):
@@ -23635,6 +23667,143 @@ def _par_cached_archive_files(cwd, tree):
     return None
 
 
+def _par_archive_entries_from_files(files):
+    out = []
+    for path in sorted(files):
+        if not _PAR_ARCHIVE_PATH_RE.fullmatch(path):
+            continue
+        mode, oid = files[path]
+        kind = "commit" if mode == "160000" else "blob"
+        out.append((path, mode, kind, oid))
+    return out
+
+
+def _par_archive_entries_from_lines(lines):
+    out = []
+    for line in lines.splitlines():
+        meta, _, path = line.partition("\t")
+        if not _PAR_ARCHIVE_PATH_RE.fullmatch(path):
+            continue
+        mode, kind, oid = meta.split()
+        out.append((path, mode, kind, oid))
+    out.sort(key=lambda entry: entry[0])
+    return out
+
+
+def _valid_par_archive_entries(data):
+    if not isinstance(data, dict) or set(data) != {"entries"}:
+        return None
+    entries = data["entries"]
+    if not isinstance(entries, list) or len(entries) > _PAR_ARCHIVE_MAX_ENTRIES:
+        return None
+    try:
+        if _merge_payload_size(data) > _PAR_ARCHIVE_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    out, seen, oid_len = [], set(), None
+    for item in entries:
+        if not isinstance(item, list) or len(item) != 4:
+            return None
+        path, mode, kind, oid = item
+        if (
+            not isinstance(path, str)
+            or not _PAR_ARCHIVE_PATH_RE.fullmatch(path)
+            or path in seen
+        ):
+            return None
+        if not isinstance(mode, str) or not _TREE_MODE_TEXT_RE.fullmatch(mode):
+            return None
+        if not isinstance(kind, str) or kind not in ("blob", "commit"):
+            return None
+        if (mode == "160000") != (kind == "commit"):
+            return None
+        if not isinstance(oid, str) or not _FULL_OID_RE.fullmatch(oid):
+            return None
+        if oid_len is None:
+            oid_len = len(oid)
+        elif len(oid) != oid_len:
+            return None
+        seen.add(path)
+        out.append((path, mode, kind, oid))
+    return out
+
+
+def _par_archive_persist_identity(cwd, tree):
+    if not isinstance(tree, str) or not _FULL_OID_RE.fullmatch(tree):
+        return None, []
+    target = os.path.abspath(cwd) if cwd else os.path.abspath(os.getcwd())
+    object_env = _persistent_object_environment(target)
+    if object_env is None:
+        return None, []
+    keys = []
+    tree_oid = _par_cached_tree_oid(cwd, tree)
+    if tree_oid is not None:
+        keys.append(tree_oid)
+    if tree not in keys:
+        keys.append(tree)
+    return object_env, keys
+
+
+def _par_archive_cache_key(object_env, oid):
+    return _persistent_merge_key(_PAR_ARCHIVE_SCHEMA, object_env, oid)
+
+
+def _par_remember_archive_entries(cwd, tree, entries, persist=True):
+    if not isinstance(tree, str) or not _FULL_OID_RE.fullmatch(tree):
+        return
+    values = list(entries)
+    _PAR_ARCHIVE_FILES[(cwd, tree)] = values
+    object_env, keys = _par_archive_persist_identity(cwd, tree)
+    for oid in keys:
+        _PAR_ARCHIVE_FILES[(cwd, oid)] = values
+    if not persist or object_env is None or not keys:
+        return
+    data = {"entries": [list(entry) for entry in values]}
+    _persistent_store(
+        _PAR_ARCHIVE_SECTION,
+        _par_archive_cache_key(object_env, keys[0]),
+        data,
+        _PAR_ARCHIVE_LIMIT,
+        _valid_par_archive_entries,
+    )
+
+
+def _par_archive_entries(cwd, tree):
+    if not isinstance(tree, str):
+        return None
+    full = bool(_FULL_OID_RE.fullmatch(tree))
+    if full and (cwd, tree) in _PAR_ARCHIVE_FILES:
+        return list(_PAR_ARCHIVE_FILES[(cwd, tree)])
+    files = _par_cached_archive_files(cwd, tree)
+    if files is not None:
+        entries = _par_archive_entries_from_files(files)
+        if full:
+            _par_remember_archive_entries(cwd, tree, entries)
+        return entries
+    if not full:
+        return None
+    object_env, keys = _par_archive_persist_identity(cwd, tree)
+    if object_env is not None:
+        for oid in keys:
+            cached = _persistent_get(
+                _PAR_ARCHIVE_SECTION,
+                _par_archive_cache_key(object_env, oid),
+                _valid_par_archive_entries,
+            )
+            if cached is not None:
+                _par_remember_archive_entries(cwd, tree, cached, persist=False)
+                return list(cached)
+            listing = _cached_tree_listing(object_env, oid)
+            if listing is not None and not any(
+                kind != "tree" and _PAR_ARCHIVE_PATH_RE.fullmatch(path)
+                for path, (kind, _) in listing.items()
+            ):
+                _par_remember_archive_entries(cwd, tree, [])
+                return []
+    return None
+
+
 def par_archived_records(tree, roots):
     """Read immutable review commits carried as files through host history rewrites."""
     roots = tuple(roots)
@@ -23642,30 +23811,17 @@ def par_archived_records(tree, roots):
     cached = _PAR_ARCHIVE_MEMO.get(key)
     if cached is not None:
         return list(cached)
+    cwd = os.getcwd()
+    entries = _par_archive_entries(cwd, tree)
+    if entries is None:
+        entries = _par_archive_entries_from_lines(
+            _pgit("ls-tree", "-r", "--full-tree", tree, "--", PAR_ARCHIVE)
+        )
+        _par_remember_archive_entries(cwd, tree, entries)
     candidates = []
-    files = _par_cached_archive_files(os.getcwd(), tree)
-    if files is not None:
-        for path in sorted(files):
-            name = re.fullmatch(
-                re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit",
-                path,
-            )
-            if not name:
-                continue
-            mode, oid = files[path]
-            kind = "commit" if mode == "160000" else "blob"
-            candidates.append((path, name, mode, kind, oid))
-    else:
-        entries = _pgit("ls-tree", "-r", "--full-tree", tree, "--", PAR_ARCHIVE)
-        for line in entries.splitlines():
-            meta, _, path = line.partition("\t")
-            name = re.fullmatch(
-                re.escape(PAR_ARCHIVE) + r"/([0-9a-f]{40})-([0-9a-f]{40})[.]commit",
-                path,
-            )
-            if not name:
-                continue
-            mode, kind, oid = meta.split()
+    for path, mode, kind, oid in entries:
+        name = _PAR_ARCHIVE_PATH_RE.fullmatch(path)
+        if name:
             candidates.append((path, name, mode, kind, oid))
     records = []
     for path, name, mode, kind, oid in candidates:
@@ -24203,6 +24359,7 @@ _HISTORY_MEMOS = [
     _PAR_TREE_FILES,
     _PAR_BLOBS,
     _PAR_ARCHIVE_MEMO,
+    _PAR_ARCHIVE_FILES,
     _PAR_ACTIVE_CACHE,
     _SHALLOW,
     _HEADS,

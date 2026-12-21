@@ -28457,6 +28457,14 @@ print(json.dumps({"calls": calls, "memo": before, "hunks": hunks}, sort_keys=Tru
             ),
             good,
         )
+        self.assertEqual(
+            lspec._parse_git_attr_paths(
+                "GIT_ATTR_SYSTEM=/etc/gitattributes\n"
+                "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n",
+                True,
+            ),
+            good,
+        )
         self.assertIsNone(
             lspec._parse_git_attr_paths("GIT_ATTR_SYSTEM=/etc/gitattributes\n", False)
         )
@@ -28545,6 +28553,57 @@ print(json.dumps({"calls": calls, "memo": before, "hunks": hunks}, sort_keys=Tru
         )
         self.assertEqual(second_paths, first_paths)
         self.assertEqual(len(var_calls), 1)
+
+    def test_git_attr_nosystem_env_values(self):
+        d = self.make_repo({"a.txt": "one\n"})
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            lspec._config_snapshot()
+            object_env = lspec._persistent_object_environment(d)
+            self.assertIsNotNone(object_env)
+            real = lspec.subprocess.run
+            both = (
+                "GIT_ATTR_SYSTEM=/etc/gitattributes\n"
+                "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n"
+            )
+            global_only = "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n"
+            cases = (
+                (
+                    "0",
+                    both,
+                    ("/etc/gitattributes", "/home/u/.config/git/attributes"),
+                ),
+                ("1", global_only, (None, "/home/u/.config/git/attributes")),
+                ("1", both, ("/etc/gitattributes", "/home/u/.config/git/attributes")),
+                (None, global_only, None),
+            )
+            for index, (env_value, out, expected) in enumerate(cases):
+                calls = []
+
+                def fake(cmd, *a, output=out, **k):
+                    if isinstance(cmd, (list, tuple)) and cmd[:2] == ["git", "var"]:
+                        calls.append([str(x) for x in cmd[1:]])
+                        return subprocess.CompletedProcess(cmd, 0, output, "")
+                    return real(cmd, *a, **k)
+
+                patch = (
+                    mock.patch.dict(os.environ, {}, clear=False)
+                    if env_value is None
+                    else mock.patch.dict(
+                        os.environ, {"GIT_ATTR_NOSYSTEM": env_value}, clear=False
+                    )
+                )
+                with patch:
+                    if env_value is None:
+                        os.environ.pop("GIT_ATTR_NOSYSTEM", None)
+                    with mock.patch.object(lspec.subprocess, "run", side_effect=fake):
+                        result = lspec._staged_git_attr_paths(
+                            d, object_env, f"test-config-digest-{index}"
+                        )
+                self.assertEqual(result, expected, (env_value, out))
+                self.assertEqual(len(calls), 1, calls)
+        lspec.flush_merges()
 
     def test_corrupt_malformed_oversized_payloads_and_write_failures_fall_back(self):
         d = self.make_repo({"a.txt": "one\n"})

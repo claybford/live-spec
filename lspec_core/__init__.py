@@ -3791,7 +3791,7 @@ def _staged_diff_config_risky(values):
                 return True
             if variable == "orderfile":
                 return True
-            if variable == "submodule" and value.strip() != "short":
+            if variable == "submodule" and value.strip().lower() != "short":
                 return True
         elif variable in ("command", "textconv") and value.strip():
             return True
@@ -3886,12 +3886,14 @@ def _parse_git_attr_paths(out, system_disabled):
     global_path = values.get("GIT_ATTR_GLOBAL")
     if global_path is None or not _valid_git_attr_path(global_path):
         return None
-    if system_disabled:
+    if "GIT_ATTR_SYSTEM" in values:
+        system = values["GIT_ATTR_SYSTEM"]
+        if not _valid_git_attr_path(system):
+            return None
+    elif system_disabled:
         system = None
     else:
-        system = values.get("GIT_ATTR_SYSTEM")
-        if system is None or not _valid_git_attr_path(system):
-            return None
+        return None
     return {"system": system, "global": global_path}
 
 
@@ -3912,13 +3914,28 @@ def _staged_attr_paths_key(object_env, config_digest):
     )
 
 
+def _git_attr_nosystem_disabled():
+    value = os.environ.get("GIT_ATTR_NOSYSTEM")
+    if value is None:
+        return False
+    text = value.strip().lower()
+    if text in ("", "0", "false", "no", "off"):
+        return False
+    if text in ("1", "true", "yes", "on"):
+        return True
+    try:
+        return int(text, 10) != 0
+    except ValueError:
+        return False
+
+
 def _staged_git_attr_paths(root, object_env, config_digest):
     """(system, global) attribute paths, from the shared git_attr_paths cache
     or one `git var -l`; None when unavailable or malformed."""
     if object_env is None or not isinstance(config_digest, str):
         return None
     try:
-        system_disabled = bool(os.environ.get("GIT_ATTR_NOSYSTEM"))
+        system_disabled = _git_attr_nosystem_disabled()
         key = _staged_attr_paths_key(object_env, config_digest)
         validate = lambda data: _valid_git_attr_paths_payload(data, system_disabled)
         cached = _persistent_get(_GIT_ATTR_PATHS_SECTION, key, validate)

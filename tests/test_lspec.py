@@ -7612,7 +7612,7 @@ class WriteTreeMemo(unittest.TestCase):
     def count(self, calls, *prefix):
         return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
 
-    def test_write_tree_env_tag_drops_only_resolved_discovery_spellings(self):
+    def test_write_tree_env_tag_drops_only_non_tree_spellings(self):
         names = {
             "GIT_DIR": "/x/.git",
             "GIT_WORK_TREE": "/x",
@@ -7628,10 +7628,48 @@ class WriteTreeMemo(unittest.TestCase):
                 "GIT_NAMESPACE",
                 "GIT_CONFIG_GLOBAL",
                 "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
             ]:
                 os.environ.pop(name, None)
             base = lspec._write_tree_env_tag()
             self.assertEqual(base, lspec._repo_env_tag())
+            with self.subTest(normalized="commit-identity-config-params"):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_PARAMETERS": (
+                            "'user.email'='bench@local' 'user.name'='bench'"
+                        )
+                    },
+                ):
+                    self.assertEqual(lspec._write_tree_env_tag(), base)
+                    self.assertNotEqual(lspec._repo_env_tag(), base)
+            with self.subTest(preserved="other-config-param"):
+                benign = mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_PARAMETERS": (
+                            "'user.name'='bench' 'core.abbrev'='12'"
+                        )
+                    },
+                )
+                with benign:
+                    other = lspec._write_tree_env_tag()
+                self.assertNotEqual(other, base)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_PARAMETERS": (
+                            "'user.name'='bench' 'core.abbrev'='13'"
+                        )
+                    },
+                ):
+                    self.assertNotEqual(lspec._write_tree_env_tag(), other)
+            with self.subTest(preserved="malformed-config-param"):
+                with mock.patch.dict(
+                    os.environ, {"GIT_CONFIG_PARAMETERS": "'unterminated"}
+                ):
+                    self.assertNotEqual(lspec._write_tree_env_tag(), base)
             for name, value in names.items():
                 with self.subTest(normalized=name):
                     with mock.patch.dict(os.environ, {name: value}):
@@ -7891,7 +7929,8 @@ sys.path.insert(0, root)
 import lspec
 os.chdir(repo)
 lspec.forget_history()
-lspec._repo_facts(repo)
+if mode == "write":
+    lspec._repo_facts(repo)
 calls = []
 real = lspec.subprocess.run
 def spy(cmd, *a, **k):
@@ -7900,12 +7939,6 @@ def spy(cmd, *a, **k):
     return real(cmd, *a, **k)
 lspec.subprocess.run = spy
 try:
-    before = len(calls)
-    object_env = lspec._persistent_object_environment(
-        repo, shared=False, write_tree=True
-    )
-    key, fp = lspec._write_tree_key(repo)
-    key_calls = calls[before:]
     if mode == "write":
         tree = lspec.write_tree_cached(
             repo, lambda: lspec.git("write-tree", cwd=repo)
@@ -7915,6 +7948,13 @@ try:
             repo,
             lambda: (_ for _ in ()).throw(AssertionError("write-tree ran")),
         )
+    write_calls = list(calls)
+    before = len(calls)
+    object_env = lspec._persistent_object_environment(
+        repo, shared=False, write_tree=True
+    )
+    key, fp = lspec._write_tree_key(repo)
+    key_calls = calls[before:]
 finally:
     lspec.subprocess.run = real
 lspec.flush_merges()
@@ -7924,6 +7964,7 @@ print(json.dumps({
     "identity": key[3],
     "fp": fp,
     "env": object_env,
+    "write_calls": write_calls,
     "key_calls": key_calls,
     "calls": calls,
     "write_tree": sum(1 for c in calls if c[:1] == ["write-tree"]),
@@ -7959,6 +8000,11 @@ print(json.dumps({
         index = sh(
             "git", "rev-parse", "--path-format=absolute", "--git-path", "index", cwd=d
         ).strip()
+        # Git launches hooks with GIT_EXEC_PATH prepended to PATH and forwards
+        # commit `-c user.*` options as GIT_CONFIG_PARAMETERS; include both so
+        # the regression matches a real hook process rather than only GIT_DIR.
+        exec_path = sh("git", "--exec-path", cwd=d).strip()
+        path = os.environ.get("PATH", "")
         return {
             "LSPEC_HOOK_FACTS": "1",
             "LSPEC_HOOK_ROOT": facts["root"],
@@ -7973,6 +8019,10 @@ print(json.dumps({
             "LSPEC_HOOK_INDEX": index,
             "GIT_DIR": facts["gitdir"],
             "GIT_INDEX_FILE": index,
+            "GIT_EXEC_PATH": exec_path,
+            "PATH": exec_path + os.pathsep + path,
+            "GIT_CONFIG_PARAMETERS": ("'user.email'='bench@local' 'user.name'='bench'"),
+            "GIT_OPTIONAL_LOCKS": "0",
         }
 
     def assert_index_falls_back(self, d, expected):
@@ -8707,10 +8757,12 @@ print(json.dumps({
 
         cli = run_child(base_env, "write")
         self.assertEqual(cli["write_tree"], 1, cli)
+        self.assertEqual(cli["write_calls"], [["write-tree"]], cli)
         self.assertEqual(cli["key_calls"], [], cli)
         self.assertTrue(lspec._FULL_OID_RE.fullmatch(cli["tree"]))
         hook = run_child(dict(base_env, **self.hook_env(d)), "reuse")
         self.assertEqual(hook["write_tree"], 0, hook)
+        self.assertEqual(hook["write_calls"], [], hook)
         self.assertEqual(hook["key_calls"], [], hook)
         self.assertEqual(hook["calls"], [], hook)
         self.assertEqual(hook["tree"], cli["tree"])
@@ -8789,6 +8841,16 @@ print(json.dumps({
                 "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": "core.abbrev",
                 "GIT_CONFIG_VALUE_0": "12",
+            },
+        )
+        assert_recomputes(
+            d,
+            "command-config-affecting",
+            {
+                "GIT_CONFIG_PARAMETERS": (
+                    "'user.email'='bench@local' 'user.name'='bench' "
+                    "'core.abbrev'='12'"
+                )
             },
         )
         cfg = tempfile.NamedTemporaryFile("w", delete=False)

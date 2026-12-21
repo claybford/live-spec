@@ -341,16 +341,53 @@ _WRITE_TREE_DISCOVERY_ENV = frozenset(
     )
 )
 
+# Git forwards `-c user.name=... -c user.email=...` to hooks through
+# GIT_CONFIG_PARAMETERS. Neither key is read by builtin write-tree, so a commit
+# wrapper's identity options must not split the cached tree identity. Every
+# other key, and any unparsed or malformed parameter string, stays in the key.
+_WRITE_TREE_IGNORED_CONFIG = frozenset(("user.name", "user.email"))
+
+
+def _write_tree_config_parameters(value):
+    """GIT_CONFIG_PARAMETERS with only author identity keys normalized out;
+    any unfamiliar shape is returned unchanged so the cache only ever misses."""
+    if not value:
+        return value
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        return value
+    if not tokens:
+        return value
+    kept = []
+    dropped = False
+    for token in tokens:
+        key, sep, val = token.partition("=")
+        if not sep or not key:
+            return value
+        if key.lower() in _WRITE_TREE_IGNORED_CONFIG:
+            dropped = True
+        else:
+            kept.append((key, val))
+    if not dropped:
+        return value
+    if not kept:
+        return None
+    return ("write-tree-config-params", tuple(kept))
+
 
 def _write_tree_env_tag():
     """The environment identity for persistent write-tree results: config and
     object-override environment stays, while raw discovery spellings already
-    resolved into paths are dropped."""
+    resolved into paths, and commit -c identity options that builtin write-tree
+    never reads, are dropped."""
     tag = _repo_env_tag()
     values = list(tag[: len(_DISCOVERY_ENV)])
     for i, name in enumerate(_DISCOVERY_ENV):
         if name in _WRITE_TREE_DISCOVERY_ENV:
             values[i] = None
+        elif name == "GIT_CONFIG_PARAMETERS":
+            values[i] = _write_tree_config_parameters(values[i])
     return tuple(values) + tuple(tag[len(_DISCOVERY_ENV) :])
 
 
@@ -619,7 +656,7 @@ _INDEX_RAW_LIMIT = 16
 _INDEX_RAW_BYTES = 768 * 1024
 _INDEX_RAW_RAW_BYTES = 512 * 1024
 _WRITE_TREE_SECTION = "write_trees"
-_WRITE_TREE_SCHEMA = "write-tree-v3"
+_WRITE_TREE_SCHEMA = "write-tree-v4"
 _WRITE_TREE_LIMIT = 64
 _WRITE_TREE_BYTES = 1024
 
@@ -797,15 +834,17 @@ def _ancestry_object_identity(common, cwd):
     return dict(primary=primary, alternates=alternates)
 
 
-def _ancestry_object_environment(target, shared=True, env_tag=None):
+def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=False):
     """The identity a persistent immutable object-store answer is valid under,
     or None when it cannot be established safely. In shared scope (the default)
     the identity names only the common repository and object store, so linked
     worktrees of one repository agree while dirty worktree paths are excluded.
     A call-specific ENV_TAG, when given, replaces the repository environment
-    identity for that cache key. Uses only bundled repo facts, direct file reads,
-    stat and shutil.which: the ordinary cacheable path never adds a Git
-    process."""
+    identity for that cache key. WRITE_TREE canonicalizes the resolved Git
+    binary's symlink spelling and ignores GIT_EXEC_PATH: Git prepends the exec
+    path to PATH in hooks, while builtin write-tree is governed by the resolved
+    binary. Uses only bundled repo facts, direct file reads, stat and
+    shutil.which: the ordinary cacheable path never adds a Git process."""
     lookup_env = _repo_env_tag()
     env = lookup_env if env_tag is None else env_tag
     facts = _REPO_FACTS.get((target, lookup_env))
@@ -840,6 +879,11 @@ def _ancestry_object_environment(target, shared=True, env_tag=None):
             _ancestry_file_fp(os.path.join(common, "info", "grafts")),
             env_graft_fp,
         )
+        git = (
+            (git_real, _stat_fp(git_real))
+            if write_tree
+            else (git_bin, _stat_fp(git_bin), git_real, _stat_fp(git_real))
+        )
         identity = dict(
             schema=_ANCESTRY_SCHEMA,
             platform=sys.platform,
@@ -855,10 +899,10 @@ def _ancestry_object_environment(target, shared=True, env_tag=None):
                 _ancestry_file_fp(shallow_path),
             ),
             objects=_ancestry_object_identity(common, target),
-            git=(git_bin, _stat_fp(git_bin), git_real, _stat_fp(git_real)),
+            git=git,
             env=env,
             extra=(
-                os.environ.get("GIT_EXEC_PATH"),
+                None if write_tree else os.environ.get("GIT_EXEC_PATH"),
                 os.environ.get("GIT_CONFIG"),
                 os.environ.get("GIT_GRAFT_FILE"),
                 os.environ.get("GIT_REPLACE_REF_BASE"),
@@ -894,9 +938,11 @@ def _persistent_object_environment(target, shared=True, write_tree=False):
     safely. Shared scope (the default) is identical across linked worktrees of
     one repository; shared=False keeps the checkout's own git/root paths for
     worktree-local sections such as ref reads. WRITE_TREE selects the
-    write-tree identity: it keeps resolved paths and config/object identity
-    while normalizing raw discovery spellings exported by hooks. Reuses slice
-    1's identity and its memo; no new Git process."""
+    write-tree identity: it keeps resolved paths, canonical Git binary and
+    object/config identity while normalizing raw discovery spellings and
+    Git-hook-only spellings, including GIT_EXEC_PATH and commit-identity
+    command config, that do not affect builtin write-tree. Reuses slice 1's
+    identity and its memo; no new Git process."""
     target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
     if target != os.path.abspath(os.getcwd()):
         return None
@@ -907,7 +953,10 @@ def _persistent_object_environment(target, shared=True, write_tree=False):
         try:
             if write_tree:
                 object_env = _ancestry_object_environment(
-                    target, shared=shared, env_tag=_write_tree_env_tag()
+                    target,
+                    shared=shared,
+                    env_tag=_write_tree_env_tag(),
+                    write_tree=True,
                 )
             else:
                 object_env = _ancestry_object_environment(target, shared=shared)
@@ -3482,6 +3531,20 @@ def _index_identity(target):
     return _index_identity_for(target, _known_index_path(target))[1]
 
 
+def _prime_write_tree_facts(target):
+    """Populate bundled repo facts from hook launcher facts when available, so
+    a hook query with GIT_INDEX_FILE still gets content identity and an object
+    environment without adding a Git process. Never discovers otherwise."""
+    if os.environ.get("LSPEC_HOOK_FACTS") != "1":
+        return
+    if os.path.abspath(target) != os.path.abspath(os.getcwd()):
+        return
+    try:
+        _repo_facts(target)
+    except Exception:
+        pass
+
+
 def _write_tree_key(target):
     """Memo key and stat fingerprint for a `git write-tree` run at TARGET,
     naming the actual index path (GIT_INDEX_FILE and linked worktrees included)
@@ -3506,6 +3569,7 @@ def write_tree_cached(target, run):
     write-tree` may perform; stat-keyed fallback stores the observed post-call
     fingerprint as before."""
     target = os.path.abspath(target) if target else os.getcwd()
+    _prime_write_tree_facts(target)
     key, fingerprint = _write_tree_key(target)
     identity = key[3]
     content_identity = isinstance(identity, str) and identity.startswith("content:")

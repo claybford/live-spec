@@ -8772,6 +8772,69 @@ print(json.dumps({
             (cli["index"], cli["identity"]),
         )
 
+    def test_write_tree_identity_unifies_hardlinked_git_paths_but_not_other_binaries(
+        self,
+    ):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        bindir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bindir, ignore_errors=True)
+        first = os.path.join(bindir, "bin-git")
+        second = os.path.join(bindir, "libexec-git")
+        unrelated = os.path.join(bindir, "other-git")
+        Path(first).write_bytes(b"fake git binary\n")
+        try:
+            os.link(first, second)
+        except OSError as exc:
+            self.skipTest("hardlinks unavailable: %s" % exc)
+        shutil.copy2(first, unrelated)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with mock.patch.object(lspec.shutil, "which", return_value=first):
+                with self.git_calls() as calls:
+                    tree = lspec.write_tree_cached(
+                        d, lambda: lspec.git("write-tree", cwd=d)
+                    )
+                self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+                env_first = lspec._persistent_object_environment(
+                    d, shared=False, write_tree=True
+                )
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with mock.patch.object(lspec.shutil, "which", return_value=second):
+                with self.git_calls() as calls:
+                    self.assertEqual(
+                        lspec.write_tree_cached(
+                            d,
+                            lambda: self.fail("write-tree ran for hardlinked git"),
+                        ),
+                        tree,
+                    )
+                self.assertEqual(self.count(calls, "write-tree"), 0, calls)
+                env_second = lspec._persistent_object_environment(
+                    d, shared=False, write_tree=True
+                )
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with mock.patch.object(lspec.shutil, "which", return_value=unrelated):
+                with self.git_calls() as calls:
+                    self.assertEqual(
+                        lspec.write_tree_cached(
+                            d, lambda: lspec.git("write-tree", cwd=d)
+                        ),
+                        tree,
+                    )
+                self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+                env_unrelated = lspec._persistent_object_environment(
+                    d, shared=False, write_tree=True
+                )
+        self.assertIsNotNone(env_first)
+        self.assertEqual(env_first, env_second)
+        self.assertNotEqual(env_first, env_unrelated)
+
     def test_write_tree_identity_invalidates_on_repo_objects_config_git_and_index_changes(
         self,
     ):

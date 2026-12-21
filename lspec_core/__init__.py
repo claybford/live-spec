@@ -834,17 +834,40 @@ def _ancestry_object_identity(common, cwd):
     return dict(primary=primary, alternates=alternates)
 
 
+def _write_tree_git_identity(path):
+    """File identity for the resolved Git binary, unifying symlinks and
+    hardlinks to the same executable while still changing when it is replaced
+    or modified. When the filesystem does not expose a stable inode, fall back
+    to the path spelling so unrelated binaries can never share an identity."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ("path", path, _stat_fp(path))
+    ino = getattr(st, "st_ino", 0)
+    if isinstance(ino, int) and ino:
+        return (
+            "file",
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+        )
+    return ("path", path, _stat_fp(path))
+
+
 def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=False):
     """The identity a persistent immutable object-store answer is valid under,
     or None when it cannot be established safely. In shared scope (the default)
     the identity names only the common repository and object store, so linked
     worktrees of one repository agree while dirty worktree paths are excluded.
     A call-specific ENV_TAG, when given, replaces the repository environment
-    identity for that cache key. WRITE_TREE canonicalizes the resolved Git
-    binary's symlink spelling and ignores GIT_EXEC_PATH: Git prepends the exec
-    path to PATH in hooks, while builtin write-tree is governed by the resolved
-    binary. Uses only bundled repo facts, direct file reads, stat and
-    shutil.which: the ordinary cacheable path never adds a Git process."""
+    identity for that cache key. WRITE_TREE normalizes the resolved Git binary
+    to filesystem identity (unifying symlink and hardlink spellings) and ignores
+    GIT_EXEC_PATH: Git prepends the exec path to PATH in hooks, while builtin
+    write-tree is governed by the resolved binary. Uses only bundled repo facts,
+    direct file reads, stat and shutil.which: the ordinary cacheable path never
+    adds a Git process."""
     lookup_env = _repo_env_tag()
     env = lookup_env if env_tag is None else env_tag
     facts = _REPO_FACTS.get((target, lookup_env))
@@ -880,7 +903,7 @@ def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=F
             env_graft_fp,
         )
         git = (
-            (git_real, _stat_fp(git_real))
+            _write_tree_git_identity(git_real)
             if write_tree
             else (git_bin, _stat_fp(git_bin), git_real, _stat_fp(git_real))
         )

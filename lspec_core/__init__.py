@@ -656,7 +656,7 @@ _INDEX_RAW_LIMIT = 16
 _INDEX_RAW_BYTES = 768 * 1024
 _INDEX_RAW_RAW_BYTES = 512 * 1024
 _WRITE_TREE_SECTION = "write_trees"
-_WRITE_TREE_SCHEMA = "write-tree-v4"
+_WRITE_TREE_SCHEMA = "write-tree-v5"
 _WRITE_TREE_LIMIT = 64
 _WRITE_TREE_BYTES = 1024
 
@@ -835,25 +835,36 @@ def _ancestry_object_identity(common, cwd):
 
 
 def _write_tree_git_identity(path):
-    """File identity for the resolved Git binary, unifying symlinks and
-    hardlinks to the same executable while still changing when it is replaced
-    or modified. When the filesystem does not expose a stable inode, fall back
-    to the path spelling so unrelated binaries can never share an identity."""
+    """Content identity for the resolved Git binary, unifying symlinks,
+    hardlinks and byte-identical copies from one install while changing when
+    the binary content changes. A read race or unreadable file falls back to
+    path plus stat, so unrelated binaries cannot share an identity."""
     try:
-        st = os.stat(path)
+        with open(path, "rb") as f:
+            before = os.fstat(f.fileno())
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            after = os.fstat(f.fileno())
+        current = os.stat(path)
     except OSError:
         return ("path", path, _stat_fp(path))
-    ino = getattr(st, "st_ino", 0)
-    if isinstance(ino, int) and ino:
-        return (
-            "file",
-            st.st_dev,
-            st.st_ino,
-            st.st_size,
-            st.st_mtime_ns,
-            st.st_ctime_ns,
-        )
-    return ("path", path, _stat_fp(path))
+
+    def stat_key(st):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    if (
+        stat_key(before) != stat_key(after)
+        or stat_key(current) != stat_key(before)
+        or total != before.st_size
+    ):
+        return ("path", path, _stat_fp(path))
+    return ("content", total, digest.hexdigest())
 
 
 def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=False):
@@ -863,11 +874,11 @@ def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=F
     worktrees of one repository agree while dirty worktree paths are excluded.
     A call-specific ENV_TAG, when given, replaces the repository environment
     identity for that cache key. WRITE_TREE normalizes the resolved Git binary
-    to filesystem identity (unifying symlink and hardlink spellings) and ignores
-    GIT_EXEC_PATH: Git prepends the exec path to PATH in hooks, while builtin
-    write-tree is governed by the resolved binary. Uses only bundled repo facts,
-    direct file reads, stat and shutil.which: the ordinary cacheable path never
-    adds a Git process."""
+    to content identity (unifying symlink, hardlink and byte-identical copy
+    spellings) and ignores GIT_EXEC_PATH: Git prepends the exec path to PATH in
+    hooks, while builtin write-tree is governed by the resolved binary. Uses
+    only bundled repo facts, direct file reads, stat and shutil.which: the
+    ordinary cacheable path never adds a Git process."""
     lookup_env = _repo_env_tag()
     env = lookup_env if env_tag is None else env_tag
     facts = _REPO_FACTS.get((target, lookup_env))

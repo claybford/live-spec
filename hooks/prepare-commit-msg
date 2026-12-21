@@ -360,7 +360,34 @@ def run_source(tool):
     finally:
         sys.dont_write_bytecode = previous
 
+def _package_has_extra_modules():
+    if mode == "staged":
+        args = ["git", "ls-files", "-z", "--full-name", "--", "lspec_core"]
+    else:
+        args = ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "lspec_core"]
+    try:
+        result = subprocess.run(args, cwd=root, env=git_env(), capture_output=True)
+    except OSError as exc:
+        raise SystemExit("hook: cannot inspect lspec_core for the helper-missing fallback: %s" % (exc,))
+    if result.returncode:
+        raise SystemExit("hook: cannot inspect lspec_core for the helper-missing fallback")
+    for name in result.stdout.split(b"\0"):
+        if not name.startswith(b"lspec_core/") or not name.endswith(b".py"):
+            continue
+        if name == b"lspec_core/__init__.py":
+            continue
+        if b"__pycache__" in name.split(b"/"):
+            continue
+        return True
+    return False
+
 if coreblob:
+    if _package_has_extra_modules():
+        raise SystemExit(
+            "hook: lspec_core has modules beyond __init__.py but hooks/lspec-hook-cache.py "
+            "is missing from the selected revision; copy the whole tool set from one "
+            "live-spec commit (python3 lspec.py hook --help)"
+        )
     cache_dir = os.path.join(gitdir, "lspec-" + blob + "-" + coreblob)
     launcher = os.path.join(cache_dir, "lspec.py")
     core = os.path.join(cache_dir, "lspec_core", "__init__.py")

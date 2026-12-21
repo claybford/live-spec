@@ -10545,14 +10545,15 @@ class HookMessagePath(unittest.TestCase):
         os.makedirs(os.path.join(d, "lspec_core", "nested"))
         Path(d, "lspec_core", "__init__.py").write_text("# package marker\n")
         Path(d, "lspec_core", "nested", "extra.py").write_text("# extra\n")
-        # The hooks load the staged checker blobs, so the recording stub must
-        # exist in the index, not only on disk.
+        # The hooks load the staged checker blobs, so the recording stub and
+        # helper must exist in the index, not only on disk.
         sh(
             "git",
             "add",
             "lspec.py",
             "lspec_core/__init__.py",
             "lspec_core/nested/extra.py",
+            "hooks/lspec-hook-cache.py",
             cwd=d,
         )
         sh(
@@ -30683,6 +30684,46 @@ class HookCacheV2(unittest.TestCase):
         )
         return result, out
 
+    def run_hook(self, d, name, args=()):
+        out = os.path.join(d, "hook-out-%s.txt" % name)
+        if os.path.exists(out):
+            os.unlink(out)
+        result = subprocess.run(
+            ["sh", os.path.join(d, "hooks", name)] + list(args),
+            cwd=d,
+            env=self.hook_env(d, out),
+            capture_output=True,
+            text=True,
+        )
+        return result, out
+
+    def commit_bypass(self, d, subject, add=None):
+        if add is not None:
+            sh("git", "add", "--", *add, cwd=d)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            subject,
+            cwd=d,
+        )
+
+    def current_package_files(self, marker="current"):
+        files = {
+            "lspec.py": self.stub_launcher(True),
+            "lspec_core/__init__.py": "MARKER = %r\n" % marker,
+        }
+        for name in lspec._expected_package_modules():
+            files.setdefault(name, "# module\n")
+        return files
+
     def test_tree_identity_matches_git_write_tree_and_head_in_both_formats(self):
         m = self.helper()
         for fmt in ("sha1", "sha256"):
@@ -31827,14 +31868,16 @@ class HookCacheV2(unittest.TestCase):
             starts = _git_trace_starts(trace)
             rev_parse = [a for a in starts if _is_git_command(a, "rev-parse")]
             cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
+            ls_files = [a for a in starts if _is_git_command(a, "ls-files")]
             counts.append(
                 (
                     len(rev_parse),
                     len(cat_file),
+                    len(ls_files),
                     any(":hooks/lspec-hook-cache.py" in a for a in rev_parse),
                 )
             )
-        self.assertEqual(counts, [(3, 1, True), (3, 0, True)])
+        self.assertEqual(counts, [(3, 1, 1, True), (3, 0, 1, True)])
         gitdir, _index, _objfmt = self.git_state(d)
         blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
         core = sh("git", "rev-parse", ":lspec_core/__init__.py", cwd=d).strip()
@@ -31863,18 +31906,28 @@ class HookCacheV2(unittest.TestCase):
         starts = _git_trace_starts(trace)
         rev_parse = [a for a in starts if _is_git_command(a, "rev-parse")]
         cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
+        ls_tree = [a for a in starts if _is_git_command(a, "ls-tree")]
         self.assertEqual(len(rev_parse), 4, starts)
         self.assertEqual(len(cat_file), 0, starts)
+        self.assertEqual(len(ls_tree), 1, starts)
 
     def test_phase1_pre_helper_fallback_is_quiet(self):
         d = self.make_repo(
             {
                 "lspec.py": self.stub_launcher(True),
                 "lspec_core/__init__.py": "MARKER = 'phase1'\n",
+                "lspec_core/.gitignore": "__pycache__/\n",
             }
         )
         self.install_hooks(d)
-        sh("git", "add", "lspec.py", "lspec_core/__init__.py", cwd=d)
+        sh(
+            "git",
+            "add",
+            "lspec.py",
+            "lspec_core/__init__.py",
+            "lspec_core/.gitignore",
+            cwd=d,
+        )
         out = os.path.join(d, "quiet-out.txt")
         env = self.hook_env(d, out)
         msg = os.path.join(d, "COMMIT_EDITMSG")
@@ -31916,6 +31969,237 @@ class HookCacheV2(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("phase1:check,--clean", Path(out).read_text(encoding="utf-8"))
         self.assertEqual(result.stderr, "")
+
+    def test_missing_helper_refuses_multi_module_package_all_hooks(self):
+        d = self.make_repo(self.current_package_files("multi"))
+        self.install_hooks(d)
+        sh("git", "add", "--", "lspec.py", "lspec_core", cwd=d)
+        self.commit_bypass(d, "docs: multi-module package without helper")
+        msg = os.path.join(d, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: multi\n", encoding="utf-8")
+        guard = "hooks/lspec-hook-cache.py is missing from the selected revision"
+        for name, args in (
+            ("pre-commit", []),
+            ("prepare-commit-msg", [msg]),
+            ("commit-msg", [msg]),
+        ):
+            with self.subTest(hook=name):
+                result, out = self.run_hook(d, name, args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(guard, result.stdout + result.stderr)
+                self.assertFalse(os.path.exists(out), name)
+        result, out = self.run_hook(d, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(guard, result.stdout + result.stderr)
+        self.assertFalse(os.path.exists(out), "post-commit")
+        gitdir, _index, _objfmt = self.git_state(d)
+        blob = sh("git", "rev-parse", ":lspec.py", cwd=d).strip()
+        core = sh("git", "rev-parse", ":lspec_core/__init__.py", cwd=d).strip()
+        self.assertFalse(Path(gitdir, "lspec-%s-%s" % (blob, core)).exists())
+        self.assertEqual(list(Path(gitdir).glob("lspec-pkg-v2-*")), [])
+
+    def test_current_package_with_helper_runs_all_hooks(self):
+        d = self.make_repo(self.current_package_files("current"))
+        self.install_hooks(d)
+        sh(
+            "git",
+            "add",
+            "--",
+            "lspec.py",
+            "lspec_core",
+            "hooks/lspec-hook-cache.py",
+            cwd=d,
+        )
+        msg = os.path.join(d, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: current\n", encoding="utf-8")
+        for name, args in (
+            ("pre-commit", []),
+            ("prepare-commit-msg", [msg]),
+            ("commit-msg", [msg]),
+        ):
+            with self.subTest(hook=name):
+                result, out = self.run_hook(d, name, args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("modules beyond __init__.py", result.stderr)
+                self.assertIn(
+                    "current:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        self.commit_bypass(d, "docs: current package with helper")
+        result, out = self.run_hook(d, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("modules beyond __init__.py", result.stderr)
+        self.assertIn("current:check,--clean", Path(out).read_text(encoding="utf-8"))
+
+    def test_pre_package_instance_upgrade_path_all_hooks(self):
+        d = self.make_repo({"lspec.py": self.stub_launcher(False)})
+        self.install_hooks(d)
+        sh("git", "add", "--", "lspec.py", cwd=d)
+        self.commit_bypass(d, "seed: pre-package")
+        msg = os.path.join(d, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: upgrade\n", encoding="utf-8")
+        staged = (
+            ("pre-commit", []),
+            ("prepare-commit-msg", [msg]),
+            ("commit-msg", [msg]),
+        )
+        for name, args in staged:
+            with self.subTest(phase="before upgrade", hook=name):
+                result, out = self.run_hook(d, name, args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("modules beyond __init__.py", result.stderr)
+                self.assertIn(
+                    "legacy:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        result, out = self.run_hook(d, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("legacy:check,--clean", Path(out).read_text(encoding="utf-8"))
+        for name, content in self.current_package_files("upgraded").items():
+            path = Path(d, *name.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        sh(
+            "git",
+            "add",
+            "--",
+            "lspec.py",
+            "lspec_core",
+            "hooks/lspec-hook-cache.py",
+            cwd=d,
+        )
+        for name, args in staged:
+            with self.subTest(phase="upgrade staged", hook=name):
+                result, out = self.run_hook(d, name, args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(
+                    "upgraded:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        result, out = self.run_hook(d, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("legacy:check,--clean", Path(out).read_text(encoding="utf-8"))
+        out = os.path.join(d, "upgraded-commit.txt")
+        if os.path.exists(out):
+            os.unlink(out)
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "core.hooksPath=" + os.path.join(d, "hooks"),
+                "commit",
+                "-q",
+                "-m",
+                "docs: upgrade tool",
+            ],
+            cwd=d,
+            env=self.hook_env(d, out),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = Path(out).read_text(encoding="utf-8")
+        for expected in (
+            "upgraded:hook,pre-commit",
+            "upgraded:hook,prepare-commit-msg",
+            "upgraded:hook,commit-msg",
+            "upgraded:check,--clean",
+        ):
+            self.assertIn(expected, text)
+
+    def test_mixed_old_new_worktree_upgrade_uses_each_selected_basis(self):
+        d = self.make_repo(
+            {
+                "lspec.py": self.stub_launcher(True),
+                "lspec_core/__init__.py": "MARKER = 'phase1'\n",
+            }
+        )
+        self.install_hooks(d)
+        sh("git", "add", "--", "lspec.py", "lspec_core/__init__.py", cwd=d)
+        self.commit_bypass(d, "seed: phase1")
+        sh("git", "branch", "old", cwd=d)
+        for name, content in self.current_package_files("current").items():
+            path = Path(d, *name.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        sh(
+            "git",
+            "add",
+            "--",
+            "lspec.py",
+            "lspec_core",
+            "hooks/lspec-hook-cache.py",
+            cwd=d,
+        )
+        self.commit_bypass(d, "docs: upgrade main tool")
+        wbase = self.track(tempfile.mkdtemp())
+        w = os.path.join(wbase, "old-worktree")
+        sh("git", "worktree", "add", "-q", "-b", "old-wt", w, "old", cwd=d)
+        os.makedirs(os.path.join(w, "hooks"), exist_ok=True)
+        for name in (
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "python.sh",
+            "lspec-hook-cache.py",
+        ):
+            shutil.copy2(self.HOOKS / name, Path(w, "hooks", name))
+            if name not in ("python.sh", "lspec-hook-cache.py"):
+                os.chmod(Path(w, "hooks", name), 0o755)
+        msg = os.path.join(w, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: worktree upgrade\n", encoding="utf-8")
+        staged = (
+            ("pre-commit", []),
+            ("prepare-commit-msg", [msg]),
+            ("commit-msg", [msg]),
+        )
+        for name, args in staged:
+            with self.subTest(phase="old worktree", hook=name):
+                result, out = self.run_hook(w, name, args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertIn(
+                    "phase1:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        result, out = self.run_hook(w, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("phase1:check,--clean", Path(out).read_text(encoding="utf-8"))
+        for name, content in self.current_package_files("upgraded").items():
+            path = Path(w, *name.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        sh(
+            "git",
+            "add",
+            "--",
+            "lspec.py",
+            "lspec_core",
+            "hooks/lspec-hook-cache.py",
+            cwd=w,
+        )
+        for name, args in staged:
+            with self.subTest(phase="upgraded worktree", hook=name):
+                result, out = self.run_hook(w, name, args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(
+                    "upgraded:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        self.commit_bypass(w, "docs: upgrade worktree tool")
+        result, out = self.run_hook(w, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "upgraded:check,--clean",
+            Path(out).read_text(encoding="utf-8"),
+        )
+        wt_gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=w).strip()
+        self.assertTrue(list(Path(wt_gitdir).glob("lspec-pkg-v2-*")))
 
     def _complete_package_files(self):
         files = {

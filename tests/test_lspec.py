@@ -2716,7 +2716,11 @@ class N(unittest.TestCase):
                 )
                 lspec.flush_baselines()
             self.assertEqual(
-                [os.path.basename(w) for w in writes if os.path.basename(w) == "history.json"],
+                [
+                    os.path.basename(w)
+                    for w in writes
+                    if os.path.basename(w) == "history.json"
+                ],
                 ["history.json"],
             )
             self.assertEqual(len(lspec.read_state("history.json")["baselines"]), 2)
@@ -5140,7 +5144,6 @@ print(json.dumps({"rc": rc, "out": out.getvalue() + err.getvalue(), "calls": cal
             calls, again = self.git_calls(lambda: lspec._repo_facts(d))
         self.assertEqual(len(self.bundle_calls(calls)), 1, calls)
         self.assertEqual(again, facts)
-
 
 
 class ParallelRefReadMemo(unittest.TestCase):
@@ -7942,7 +7945,9 @@ print(json.dumps(result, sort_keys=True))
             raw_key = lspec._index_raw_key(object_env, index_path, current_fp)
             identity = key[3]
             self.assertTrue(identity.startswith("content:"))
-            tree_key = lspec._write_tree_persistent_key(object_env, index_path, identity)
+            tree_key = lspec._write_tree_persistent_key(
+                object_env, index_path, identity
+            )
         path = state_file(d, "merge.json")
         valid = json.loads(path.read_text(encoding="utf-8"))
         self.assertIn(raw_key, valid[lspec._INDEX_RAW_SECTION])
@@ -8294,9 +8299,7 @@ print(json.dumps(result, sort_keys=True))
             raw, fp2 = lspec.index_bytes(d)
             self.assertEqual(fp, fp2)
             raw_key = lspec._index_raw_key(object_env, index_path, fp)
-            tree_key = lspec._write_tree_persistent_key(
-                object_env, index_path, key[3]
-            )
+            tree_key = lspec._write_tree_persistent_key(object_env, index_path, key[3])
             lspec.forget_history()
         sentinel_key = lspec._persistent_merge_key(
             lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
@@ -8657,13 +8660,17 @@ print(json.dumps({
             Path(d, "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             sh("git", "add", "run.sh", cwd=d)
             sh("git", "update-index", "--chmod=+x", "run.sh", cwd=d)
-            link_oid = subprocess.run(
-                ["git", "hash-object", "-w", "--stdin"],
-                input=b"a.txt",
-                cwd=d,
-                capture_output=True,
-                check=True,
-            ).stdout.decode().strip()
+            link_oid = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=b"a.txt",
+                    cwd=d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
             sh(
                 "git",
                 "update-index",
@@ -8817,9 +8824,7 @@ print(json.dumps({
             extended_v2 = bytearray(data[:-20])
             flags_at = 12 + 40 + 20
             flags = int.from_bytes(extended_v2[flags_at : flags_at + 2], "big")
-            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(
-                2, "big"
-            )
+            extended_v2[flags_at : flags_at + 2] = (flags | 0x4000).to_bytes(2, "big")
             self.assertIsNone(lspec._parse_git_index(resign(bytes(extended_v2)), 20))
             body = data[:-20]
             self.assertIsNone(
@@ -9662,7 +9667,9 @@ class RevisionRegressions(unittest.TestCase):
                     lspec.subprocess, "run", side_effect=fake_run
                 ), mock.patch.object(
                     lspec, "_load_geometry_facts", return_value=None
-                ), mock.patch.object(lspec, "_store_geometry_facts"):
+                ), mock.patch.object(
+                    lspec, "_store_geometry_facts"
+                ):
                     self.assertEqual(lspec.head_status(), expected)
 
     def test_subject_types_from_subject_line_only(self):
@@ -11531,7 +11538,6 @@ class HookIntegration(unittest.TestCase):
         r = self.gcommit(c, "review: main.html#claim")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-
     def _measured_commit(self, d, subject, old, new):
         edit(d, "motor.html", old, new)
         sh("git", "add", "--", "motor.html", cwd=d)
@@ -11574,21 +11580,15 @@ class HookIntegration(unittest.TestCase):
         d = self.hrepo()
         self.install(d, "post-commit")
         self._clear_package_caches(d)
-        cold = self._measured_commit(
-            d, "docs: cold process count", "120 kW", "105 kW"
-        )
-        warm = self._measured_commit(
-            d, "docs: warm process count", "105 kW", "95 kW"
-        )
+        cold = self._measured_commit(d, "docs: cold process count", "120 kW", "105 kW")
+        warm = self._measured_commit(d, "docs: warm process count", "105 kW", "95 kW")
         cold_combined = [a for a in cold if _is_combined_hook_query(a)]
         warm_combined = [a for a in warm if _is_combined_hook_query(a)]
         cold_fetch = [a for a in cold if _is_hook_cache_fetch(a)]
         warm_fetch = [a for a in warm if _is_hook_cache_fetch(a)]
         self.assertEqual(len(cold_combined), 4, cold)
         self.assertEqual(len(warm_combined), 4, warm)
-        self.assertEqual(
-            [_is_hook_cache_fetch(a) for a in cold_fetch], ["cat-file"]
-        )
+        self.assertEqual([_is_hook_cache_fetch(a) for a in cold_fetch], ["cat-file"])
         self.assertEqual(warm_fetch, [])
         self.assertEqual(len(cold_combined) + len(cold_fetch), 5)
         self.assertEqual(len(warm_combined) + len(warm_fetch), 4)
@@ -11663,12 +11663,8 @@ class HookIntegration(unittest.TestCase):
         warm = measured("docs: v4 warm count", "105 kW", "95 kW")
         for starts, cold_run in ((cold, True), (warm, False)):
             combined = [a for a in starts if _is_combined_hook_query(a)]
-            ls_files = [
-                a for a in starts if _is_hook_cache_fetch(a) == "ls-files"
-            ]
-            cat_file = [
-                a for a in starts if _is_hook_cache_fetch(a) == "cat-file"
-            ]
+            ls_files = [a for a in starts if _is_hook_cache_fetch(a) == "ls-files"]
+            cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
             self.assertEqual(len(combined), 4, starts)
             self.assertEqual(len(ls_files), 4, starts)
             self.assertEqual(len(cat_file), 1 if cold_run else 0, starts)
@@ -11689,12 +11685,8 @@ class HookIntegration(unittest.TestCase):
         gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip()
         for path in Path(gitdir).glob("lspec-helper-*.py"):
             path.unlink()
-        cold = self._measured_commit(
-            d, "docs: helper miss cold", "120 kW", "105 kW"
-        )
-        warm = self._measured_commit(
-            d, "docs: helper miss warm", "105 kW", "95 kW"
-        )
+        cold = self._measured_commit(d, "docs: helper miss cold", "120 kW", "105 kW")
+        warm = self._measured_commit(d, "docs: helper miss warm", "105 kW", "95 kW")
         for starts, cold_run in ((cold, True), (warm, False)):
             combined = [a for a in starts if _is_combined_hook_query(a)]
             fetches = [a for a in starts if _is_hook_cache_fetch(a)]
@@ -28153,7 +28145,7 @@ print(json.dumps({"calls": calls, "memo": before, "hunks": hunks}, sort_keys=Tru
             yield calls
 
     def diff_calls(self, calls):
-        return [c for c in calls if "diff" in c]
+        return [c for c in calls if "diff" in c and "check-attr" not in c]
 
     def query(self, d, requested=None, forget=True):
         with contextlib.chdir(d):
@@ -28349,21 +28341,42 @@ print(json.dumps({"calls": calls, "memo": before, "hunks": hunks}, sort_keys=Tru
         self.assertNotEqual(plain["names"], renamed["names"])
         attackers = [
             ("diff-command", ("diff.lspec.command", "true")),
-            ("diff-textconv", ("diff.lspec.textconv", "true")),
+            ("diff-textconv", ("diff.lspec.textconv", "cat")),
+            ("diff-astextplain", ("diff.astextplain.textconv", "cat")),
             ("diff-submodule", ("diff.submodule", "log")),
             ("attr-tree", ("attr.tree", "HEAD")),
         ]
         for label, (key, value) in attackers:
             with self.subTest(config=label):
-                rd = self.make_repo({"a.txt": "one\n"})
+                driver = key.split(".")[1] if key.startswith("diff.") else None
+                files = {"a.txt": "one\n"}
+                if driver in ("lspec", "astextplain"):
+                    files[".gitattributes"] = f"a.txt diff={driver}\n"
+                rd = self.make_repo(files)
                 self.write_file(rd, "a.txt", "one\nTWO\n")
                 sh("git", "add", "a.txt", cwd=rd)
                 sh("git", "config", key, value, cwd=rd)
                 self.prime(rd)
                 result, calls = self.query(rd)
-                self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+                self.assertGreaterEqual(len(self.diff_calls(calls)), 1, calls)
                 self.assert_matches_baseline(result, rd)
                 self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+        with self.subTest(config="diff-driver-unused"):
+            rd = self.make_repo({"a.txt": "one\n"})
+            self.write_file(rd, "a.txt", "one\nTWO\n")
+            sh("git", "add", "a.txt", cwd=rd)
+            sh("git", "config", "diff.astextplain.textconv", "cat", cwd=rd)
+            self.prime(rd)
+            result, calls = self.query(rd)
+            self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+            self.assertEqual(
+                len([c for c in calls if c[:1] == ["check-attr"]]), 1, calls
+            )
+            self.assert_matches_baseline(result, rd)
+            self.assertEqual(len(self.read_merge(rd).get("staged_diffs", {})), 1)
+            warm = self.run_child(rd)
+            self.assertEqual(warm["calls"], [])
+            self.assertEqual(warm["memo"]["names"], result["names"])
         with self.subTest(config="diff-orderfile"):
             rd = self.make_repo({"a.txt": "one\n"})
             self.write_file(rd, "a.txt", "one\nTWO\n")
@@ -30002,7 +30015,6 @@ class HookLauncherFallback(unittest.TestCase):
         self.assertTrue(Path(gitdir, "lspec-%s.py" % blob).is_file())
         self.assertEqual(list(Path(gitdir).glob("lspec-%s-*" % blob)), [])
 
-
     def test_cached_launcher_without_package_does_not_import_working_tree(self):
         """A hook loader runs the cached launcher with cwd removed from
         sys.path, so a missing cached package fails instead of silently
@@ -30286,9 +30298,7 @@ class HookCacheV2(unittest.TestCase):
                     "head", d, gitdir, index, fmt, blob, head_tree, head_root
                 )
                 self.assertTrue(os.path.isfile(tool))
-                self.assertEqual(
-                    Path(tool).parent.name, "lspec-pkg-v2-" + plan["key"]
-                )
+                self.assertEqual(Path(tool).parent.name, "lspec-pkg-v2-" + plan["key"])
 
     def test_unsupported_index_shapes_are_explicitly_rejected(self):
         m = self.helper()
@@ -30313,14 +30323,14 @@ class HookCacheV2(unittest.TestCase):
             )
 
     def test_staged_cache_materializes_verified_package_and_ignores_worktree(self):
-        d = self.make_repo(
-            self.package_files(), executable=("lspec_core/bin/tool.py",)
-        )
+        d = self.make_repo(self.package_files(), executable=("lspec_core/bin/tool.py",))
         self.install_hooks(d)
         sh("git", "add", "-A", cwd=d)
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         gitdir, index, objfmt = self.git_state(d)
         m = self.helper()
         plan = m._staged_plan(d, gitdir, index, objfmt)
@@ -30390,7 +30400,9 @@ class HookCacheV2(unittest.TestCase):
             verify()
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         self.assertEqual(target.read_bytes(), tampered)
         target.write_bytes(original)
         verify()
@@ -30419,8 +30431,25 @@ class HookCacheV2(unittest.TestCase):
         manifest_original = manifest.read_bytes()
         base = json.loads(manifest_original)
         for changes in (
-            {"entries": [dict(base["entries"][0], mode=0o100755 if base["entries"][0]["mode"] != 0o100755 else 0o100644)] + base["entries"][1:]},
-            {"entries": [dict(base["entries"][0], oid="0" * len(base["entries"][0]["oid"]))] + base["entries"][1:]},
+            {
+                "entries": [
+                    dict(
+                        base["entries"][0],
+                        mode=(
+                            0o100755
+                            if base["entries"][0]["mode"] != 0o100755
+                            else 0o100644
+                        ),
+                    )
+                ]
+                + base["entries"][1:]
+            },
+            {
+                "entries": [
+                    dict(base["entries"][0], oid="0" * len(base["entries"][0]["oid"]))
+                ]
+                + base["entries"][1:]
+            },
             {"tree_oid": "0" * len(base["tree_oid"])},
             {"key": "0" * len(base["key"])},
         ):
@@ -30513,27 +30542,23 @@ class HookCacheV2(unittest.TestCase):
                 tools = [f.result(timeout=60) for f in futures]
         finally:
             m._publish = real_publish
-        self.assertEqual(
-            set(tools), {os.path.join(str(canonical), "lspec.py")}
-        )
+        self.assertEqual(set(tools), {os.path.join(str(canonical), "lspec.py")})
         m._verify_package(
             canonical, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
         )
-        self.assertEqual(
-            list(Path(gitdir).glob("lspec-pkg-v2-*.tmp-*")), []
-        )
+        self.assertEqual(list(Path(gitdir).glob("lspec-pkg-v2-*.tmp-*")), [])
         target = canonical / "lspec_core" / "nested" / "extra.py"
         original = target.read_bytes()
         tampered = b"MARKER = 'corrupt'\n"
         target.write_bytes(tampered)
-        tool = m._prepare(
-            "staged", d, gitdir, index, objfmt, "", "", ""
-        )
+        tool = m._prepare("staged", d, gitdir, index, objfmt, "", "", "")
         self.assertNotEqual(os.path.dirname(tool), str(canonical))
         self.assertTrue(os.path.isfile(tool))
         self.assertEqual(target.read_bytes(), tampered)
         self.assertEqual(
-            (Path(os.path.dirname(tool)) / "lspec_core" / "nested" / "extra.py").read_bytes(),
+            (
+                Path(os.path.dirname(tool)) / "lspec_core" / "nested" / "extra.py"
+            ).read_bytes(),
             original,
         )
 
@@ -30569,9 +30594,7 @@ class HookCacheV2(unittest.TestCase):
         sh("git", "add", "-A", cwd=d2)
         gitdir2, index2, objfmt2 = self.git_state(d2)
         blob2 = sh("git", "rev-parse", ":lspec.py", cwd=d2).strip()
-        core2 = sh(
-            "git", "rev-parse", ":lspec_core/__init__.py", cwd=d2
-        ).strip()
+        core2 = sh("git", "rev-parse", ":lspec_core/__init__.py", cwd=d2).strip()
         old_phase = Path(gitdir2, "lspec-%s-%s" % (blob2, core2))
         old_phase.mkdir()
         (old_phase / "keep").write_text("keep", encoding="utf-8")
@@ -30603,7 +30626,9 @@ class HookCacheV2(unittest.TestCase):
             self.skipTest("git update-index --split-index unavailable")
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
 
     def test_v4_index_stub_commit_process_counts_are_measured(self):
         d = self.make_repo(self.package_files())
@@ -30659,12 +30684,8 @@ class HookCacheV2(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             starts = _git_trace_starts(trace)
             combined = [a for a in starts if _is_combined_hook_query(a)]
-            ls_files = [
-                a for a in starts if _is_hook_cache_fetch(a) == "ls-files"
-            ]
-            cat_file = [
-                a for a in starts if _is_hook_cache_fetch(a) == "cat-file"
-            ]
+            ls_files = [a for a in starts if _is_hook_cache_fetch(a) == "ls-files"]
+            cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
             counts.append((len(combined), len(ls_files), len(cat_file)))
         self.assertEqual(counts, [(4, 3, 1), (4, 3, 0)])
 
@@ -30776,9 +30797,7 @@ class HookCacheV2(unittest.TestCase):
             combined = [a for a in starts if _is_combined_hook_query(a)]
             fetches = [a for a in starts if _is_hook_cache_fetch(a)]
             self.assertEqual(len(combined), 1, starts)
-            self.assertTrue(
-                any("HEAD:lspec_core" in a for a in combined), combined
-            )
+            self.assertTrue(any("HEAD:lspec_core" in a for a in combined), combined)
             self.assertEqual(
                 [f for f in fetches if _is_hook_cache_fetch(f) == "ls-tree"], []
             )
@@ -30829,9 +30848,7 @@ class HookCacheV2(unittest.TestCase):
                 )
 
     def test_cached_bytecode_is_verified_and_poisoned_pyc_rejected(self):
-        d = self.make_repo(
-            self.package_files(), executable=("lspec_core/bin/tool.py",)
-        )
+        d = self.make_repo(self.package_files(), executable=("lspec_core/bin/tool.py",))
         self.install_hooks(d)
         sh("git", "add", "-A", cwd=d)
         result, out = self.run_precommit(d)
@@ -30879,7 +30896,9 @@ class HookCacheV2(unittest.TestCase):
             )
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         self.assertFalse(sentinel.exists())
         self.assertNotEqual(pyc_path.read_bytes(), original_pyc)
 
@@ -30888,9 +30907,7 @@ class HookCacheV2(unittest.TestCase):
         m._verify_package(
             cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
         )
-        stray = cache / "lspec_core" / "__pycache__" / (
-            "stray.%s.pyc" % m._cache_tag()
-        )
+        stray = cache / "lspec_core" / "__pycache__" / ("stray.%s.pyc" % m._cache_tag())
         stray.write_bytes(b"unverified")
         with self.assertRaises(m.CacheError):
             m._verify_package(
@@ -30904,7 +30921,9 @@ class HookCacheV2(unittest.TestCase):
             )
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         pyc_path.write_bytes(original_pyc)
         m._verify_package(
             cache, plan["oid_len"], plan["launcher_oid"], plan["tree_oid"]
@@ -30938,9 +30957,7 @@ class HookCacheV2(unittest.TestCase):
             )
 
     def test_verify_package_reads_each_cached_source_once_with_strict_checks(self):
-        d = self.make_repo(
-            self.package_files(), executable=("lspec_core/bin/tool.py",)
-        )
+        d = self.make_repo(self.package_files(), executable=("lspec_core/bin/tool.py",))
         self.install_hooks(d)
         sh("git", "add", "-A", cwd=d)
         result, out = self.run_precommit(d)
@@ -31063,9 +31080,7 @@ class HookCacheV2(unittest.TestCase):
         self.assertNotEqual(manifests[0]["key"], manifests[1]["key"])
         self.assertTrue(manifests[0]["bytecode"])
         self.assertTrue(manifests[1]["bytecode"])
-        self.assertTrue(
-            all(".opt-1." in item["path"] for item in manifests[1]["pycs"])
-        )
+        self.assertTrue(all(".opt-1." in item["path"] for item in manifests[1]["pycs"]))
         self.assertTrue(
             all(".opt-" not in item["path"] for item in manifests[0]["pycs"])
         )
@@ -31110,7 +31125,9 @@ class HookCacheV2(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         gitdir, index, objfmt = self.git_state(d)
         m = self.helper()
         plan = m._staged_plan(d, gitdir, index, objfmt)
@@ -31121,7 +31138,9 @@ class HookCacheV2(unittest.TestCase):
         self.assertEqual(list(cache.rglob("*.pyc")), [])
         result, out2 = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out2).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out2).read_text(encoding="utf-8")
+        )
         self.assertEqual(list(cache.rglob("*.pyc")), [])
 
         d2 = self.make_repo(self.package_files())
@@ -31265,12 +31284,12 @@ class HookCacheV2(unittest.TestCase):
         )
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         self.assertFalse(sentinel.exists())
         gitdir, _index, _objfmt = self.git_state(d)
-        helper_oid = sh(
-            "git", "rev-parse", ":hooks/lspec-hook-cache.py", cwd=d
-        ).strip()
+        helper_oid = sh("git", "rev-parse", ":hooks/lspec-hook-cache.py", cwd=d).strip()
         helper_cache = Path(gitdir, "lspec-helper-%s.py" % helper_oid)
         self.assertTrue(helper_cache.is_file())
         self.assertEqual(
@@ -31280,12 +31299,16 @@ class HookCacheV2(unittest.TestCase):
         Path(d, "hooks", "lspec-hook-cache.py").unlink()
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         self.assertFalse(sentinel.exists())
         helper_cache.write_text("raise SystemExit(96)\n", encoding="utf-8")
         result, out = self.run_precommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8"))
+        self.assertIn(
+            "v1+nested:hook,pre-commit", Path(out).read_text(encoding="utf-8")
+        )
         self.assertFalse(sentinel.exists())
 
     def test_post_commit_ignores_dirty_worktree_and_uses_head_helper(self):
@@ -31326,9 +31349,7 @@ class HookCacheV2(unittest.TestCase):
         )
         result, out = self.run_postcommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(
-            "v1+nested:check,--clean", Path(out).read_text(encoding="utf-8")
-        )
+        self.assertIn("v1+nested:check,--clean", Path(out).read_text(encoding="utf-8"))
         self.assertFalse(sentinel.exists())
         self.assertFalse(helper_sentinel.exists())
         gitdir, _index, _objfmt = self.git_state(d)
@@ -31342,7 +31363,9 @@ class HookCacheV2(unittest.TestCase):
             (self.HOOKS / "lspec-hook-cache.py").read_bytes(),
         )
 
-    def test_phase1_without_helper_keeps_two_blob_cache_and_explicit_fallback_counts(self):
+    def test_phase1_without_helper_keeps_two_blob_cache_and_explicit_fallback_counts(
+        self,
+    ):
         d = self.make_repo(
             {
                 "lspec.py": self.stub_launcher(True),
@@ -31370,9 +31393,7 @@ class HookCacheV2(unittest.TestCase):
             )
             starts = _git_trace_starts(trace)
             rev_parse = [a for a in starts if _is_git_command(a, "rev-parse")]
-            cat_file = [
-                a for a in starts if _is_hook_cache_fetch(a) == "cat-file"
-            ]
+            cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
             counts.append(
                 (
                     len(rev_parse),
@@ -31405,9 +31426,7 @@ class HookCacheV2(unittest.TestCase):
         trace = os.path.join(self.track(tempfile.mkdtemp()), "trace-post.json")
         result, out = self.run_postcommit(d, trace)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(
-            "phase1:check,--clean", Path(out).read_text(encoding="utf-8")
-        )
+        self.assertIn("phase1:check,--clean", Path(out).read_text(encoding="utf-8"))
         starts = _git_trace_starts(trace)
         rev_parse = [a for a in starts if _is_git_command(a, "rev-parse")]
         cat_file = [a for a in starts if _is_hook_cache_fetch(a) == "cat-file"]
@@ -31462,9 +31481,7 @@ class HookCacheV2(unittest.TestCase):
         )
         result, out = self.run_postcommit(d)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(
-            "phase1:check,--clean", Path(out).read_text(encoding="utf-8")
-        )
+        self.assertIn("phase1:check,--clean", Path(out).read_text(encoding="utf-8"))
         self.assertEqual(result.stderr, "")
 
     def test_toolset_failures_enumerate_package_modules_from_checked_basis(self):
@@ -31521,9 +31538,7 @@ class HookCacheV2(unittest.TestCase):
             staged_col = fake_col(
                 "staged", "staged", lambda p: lspec.exists_at(p, "staged")
             )
-            commit_col = fake_col(
-                sha, sha, lambda p: lspec.exists_at(p, sha)
-            )
+            commit_col = fake_col(sha, sha, lambda p: lspec.exists_at(p, sha))
             worktree_col = fake_col("worktree", "worktree", os.path.exists)
             patches = (
                 mock.patch.object(lspec, "TOOLSET_FILES", ()),

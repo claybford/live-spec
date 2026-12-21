@@ -138,7 +138,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import model as _model
+from . import tooling as _tooling
+from .embedding import (
+    _CONTRACTIONS,
+    _WS,
+    BPETokenizer,
+    Embedder,
+    _char_kind,
+    _strings,
+    pretokenize,
+)
 from .model import (
+    _CANON,
+    _RELS,
+    _REPO_RELS,
     BLOCK_RE,
     BLOCK_TAGS,
     CELL_WORD_CAP,
@@ -146,15 +159,12 @@ from .model import (
     LABEL_RE,
     NUM,
     ROW_ID_TEXT,
-    Spec,
     TENS,
     TENS_WORDS,
     VOID,
     WORD2NUM,
     WORDS_MARK,
-    _CANON,
-    _RELS,
-    _REPO_RELS,
+    Spec,
     addr,
     canon,
     claim_text,
@@ -169,26 +179,6 @@ from .model import (
     sig_views,
     words,
 )
-from .trace import (
-    TRACE_ENV,
-    TRACE_SCHEMA,
-    _TRACE_STATE,
-    _TRACE_FILE,
-    _TRACE_URL,
-    _trace_enabled,
-    _trace_text,
-    _trace_scrub,
-    _trace_command,
-    _trace_argv,
-    _trace_cwd,
-    _trace_classify,
-    _trace_resolve,
-    _trace_path,
-    _trace_append,
-    _trace_record,
-    _trace_install,
-)
-from . import tooling as _tooling
 from .tooling import (
     REQUIRED_TOOLING,
     TOOLSET_FILES,
@@ -199,14 +189,24 @@ from .tooling import (
     tool_root,
     tool_source_sha256,
 )
-from .embedding import (
-    _CONTRACTIONS,
-    _WS,
-    BPETokenizer,
-    Embedder,
-    _char_kind,
-    _strings,
-    pretokenize,
+from .trace import (
+    _TRACE_FILE,
+    _TRACE_STATE,
+    _TRACE_URL,
+    TRACE_ENV,
+    TRACE_SCHEMA,
+    _trace_append,
+    _trace_argv,
+    _trace_classify,
+    _trace_command,
+    _trace_cwd,
+    _trace_enabled,
+    _trace_install,
+    _trace_path,
+    _trace_record,
+    _trace_resolve,
+    _trace_scrub,
+    _trace_text,
 )
 
 
@@ -346,7 +346,9 @@ _BRANCHES = {}  # (root, env, HEAD fingerprint) -> branch name
 _SHALLOW_PROBES = {}  # (shallow path, env, file fingerprint) -> probe result
 _OBJECT_EXISTS = {}  # (cwd, env, object name) -> True (hits only)
 _OBJECT_RESOLUTIONS = {}  # (cwd, env, immutable peel expression) -> oid (hits only)
-_MUTABLE_RESOLUTIONS = {}  # (target, env, ref fingerprint, rev-parse args) -> (rc, out, err): successful full-oid hits only
+_MUTABLE_RESOLUTIONS = (
+    {}
+)  # (target, env, ref fingerprint, rev-parse args) -> (rc, out, err): successful full-oid hits only
 
 
 def _git_path_raw(name, cwd=None):
@@ -1805,9 +1807,7 @@ def _config_watch_fingerprint(gitdir, common):
     """The stat fingerprint of the config files Git could read for GITDIR and
     COMMON, computed without spawning Git. None when the paths cannot be named."""
     try:
-        return tuple(
-            (p, _stat_fp(p)) for p in _config_watch_paths((), gitdir, common)
-        )
+        return tuple((p, _stat_fp(p)) for p in _config_watch_paths((), gitdir, common))
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -1853,8 +1853,10 @@ def _config_env_from_payload(raw):
     for item in raw:
         if item is None or isinstance(item, str):
             out.append(item)
-        elif isinstance(item, list) and len(item) == 2 and all(
-            x is None or isinstance(x, str) for x in item
+        elif (
+            isinstance(item, list)
+            and len(item) == 2
+            and all(x is None or isinstance(x, str) for x in item)
         ):
             out.append(tuple(item))
         else:
@@ -1913,8 +1915,10 @@ def _valid_config_snapshot_payload(data, cwd, env, required_paths=None):
         seen_paths.add(path)
         if fp is None:
             norm_fp = None
-        elif isinstance(fp, (list, tuple)) and len(fp) == 3 and all(
-            type(x) is int for x in fp
+        elif (
+            isinstance(fp, (list, tuple))
+            and len(fp) == 3
+            and all(type(x) is int for x in fp)
         ):
             norm_fp = tuple(fp)
         else:
@@ -1945,9 +1949,7 @@ def _valid_config_snapshot_payload(data, cwd, env, required_paths=None):
     remotes = data.get("remotes")
     if remotes is None:
         parsed_remotes = None
-    elif isinstance(remotes, list) and all(
-        isinstance(r, str) and r for r in remotes
-    ):
+    elif isinstance(remotes, list) and all(isinstance(r, str) and r for r in remotes):
         if remotes != sorted(set(remotes)):
             return None
         parsed_remotes = list(remotes)
@@ -1992,18 +1994,13 @@ def _store_persisted_config_snapshot(snap):
         if not _config_cache_ready(cwd, env):
             return
         values = []
-        for (section, subsection, variable), value in sorted(
-            snap["values"].items()
-        ):
+        for (section, subsection, variable), value in sorted(snap["values"].items()):
             if section in ("include", "includeif"):
                 return
             if not isinstance(value, str):
                 return
             values.append([section, subsection, variable, value])
-        files = [
-            [path, None if fp is None else list(fp)]
-            for path, fp in snap["files"]
-        ]
+        files = [[path, None if fp is None else list(fp)] for path, fp in snap["files"]]
         data = {
             "cwd": cwd,
             "env": _config_env_payload(env),
@@ -2017,9 +2014,7 @@ def _store_persisted_config_snapshot(snap):
             _config_snapshot_key(cwd, env),
             data,
             _CONFIG_SNAPSHOT_LIMIT,
-            lambda payload: _valid_config_snapshot_payload(
-                payload, cwd, env, required
-            ),
+            lambda payload: _valid_config_snapshot_payload(payload, cwd, env, required),
         )
     except (OSError, RuntimeError, TypeError, ValueError, KeyError):
         pass
@@ -2645,9 +2640,7 @@ def _resolution_fingerprint(target):
                     files.sort()
                     for name in files:
                         path = os.path.join(here, name)
-                        entries.append(
-                            (os.path.relpath(path, root), _stat_fp(path))
-                        )
+                        entries.append((os.path.relpath(path, root), _stat_fp(path)))
             refs_parts.append((base, tuple(entries)))
         return (
             head_fp,
@@ -2665,11 +2658,7 @@ def _verify_expression(args):
         return None
     if len(args) == 2 and args[1] and not args[1].startswith("-"):
         return args[1]
-    if (
-        len(args) == 3
-        and args[1] in ("--quiet", "-q", "--end-of-options")
-        and args[2]
-    ):
+    if len(args) == 3 and args[1] in ("--quiet", "-q", "--end-of-options") and args[2]:
         return args[2]
     return None
 
@@ -2715,10 +2704,7 @@ def _rev_parse_verify_result(args, cwd=None):
     r = subprocess.run(["git", "rev-parse", *args], **kwargs)
     if key is not None and r.returncode == 0:
         out = r.stdout.strip()
-        if (
-            _FULL_OID_RE.fullmatch(out)
-            and len(r.stdout.splitlines()) == 1
-        ):
+        if _FULL_OID_RE.fullmatch(out) and len(r.stdout.splitlines()) == 1:
             cached = (r.returncode, r.stdout, r.stderr)
             _MUTABLE_RESOLUTIONS[key] = cached
             if expr.endswith("^{commit}"):
@@ -2808,9 +2794,7 @@ def _merge_base_is_ancestor(a, b, cwd=None, check=False):
             kwargs["cwd"] = cwd
         result = subprocess.run(["git", *args], **kwargs)
     if check and result.returncode:
-        raise ParallelError(
-            result.stderr.strip() or f"git {' '.join(args)} failed"
-        )
+        raise ParallelError(result.stderr.strip() or f"git {' '.join(args)} failed")
     return result.stdout.strip() if check else result
 
 
@@ -3328,9 +3312,7 @@ def _parse_git_index(data, oid_len):
         if any(data[name_end:entry_end]):
             return None
         pos = entry_end
-        raw.extend(
-            f"{mode:06o} {oid.hex()} {stage}\t".encode("ascii") + name + b"\0"
-        )
+        raw.extend(f"{mode:06o} {oid.hex()} {stage}\t".encode("ascii") + name + b"\0")
         content.update(
             f"{mode:06o}\0{oid.hex()}\0{stage}\0{flags}\0{ext_flags}\0".encode("ascii")
         )
@@ -3635,9 +3617,7 @@ def prefetch_blobs(root, wanted):
         store_spec(root, oid, spec)
 
 
-_DIFFS = (
-    {}
-)  # (root, index identity, head) -> {"names": [...], "hunks": {path: text}}
+_DIFFS = {}  # (root, index identity, head) -> {"names": [...], "hunks": {path: text}}
 
 
 def _candidate_key(root):
@@ -3683,6 +3663,11 @@ _STAGED_DIFF_LIMIT = 16
 _STAGED_DIFF_BYTES = 1024 * 1024
 _STAGED_ATTR_MAX_DIRS = 256
 _STAGED_ATTR_MAX_FILE_BYTES = 1024 * 1024
+_STAGED_ATTR_MAX_PATHS = 4096
+_STAGED_ATTR_USAGE_SECTION = "staged_attr_usage"
+_STAGED_ATTR_USAGE_SCHEMA = "staged-attr-usage-v1"
+_STAGED_ATTR_USAGE_LIMIT = 32
+_STAGED_ATTR_USAGE_BYTES = 256
 _GIT_ATTR_PATHS_SECTION = "git_attr_paths"
 _GIT_ATTR_PATHS_SCHEMA = "git-attr-paths-v1"
 _GIT_ATTR_PATHS_LIMIT = 8
@@ -3690,6 +3675,19 @@ _GIT_ATTR_PATHS_BYTES = 8 * 1024
 _STAGED_INDEX_MODE_RE = re.compile(r"[0-7]{6}")
 _STAGED_INDEX_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ATTR_SKIP = object()
+
+
+def _valid_staged_attr_usage_payload(data):
+    if not isinstance(data, dict) or set(data) != {"in_use"}:
+        return None
+    if not isinstance(data["in_use"], bool):
+        return None
+    try:
+        if _merge_payload_size(data) > _STAGED_ATTR_USAGE_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {"in_use": data["in_use"]}
 
 
 def _valid_staged_diff_payload(data):
@@ -3770,9 +3768,12 @@ def _staged_config_snapshot():
     return _load_persisted_config_snapshot(cwd, env)
 
 
-def _staged_diff_config_risky(values):
-    """True when any configured diff/attr setting can depend on state outside
-    the staged-diff key or cannot be proven covered by it."""
+def _staged_diff_config_risk(values):
+    """(always_risky, drivers). ALWAYS_RISKY is True when config can depend on
+    state outside the staged-diff key regardless of attribute assignment.
+    DRIVERS names diff drivers with a configured command or textconv; those
+    are risky only for paths whose `diff` attribute selects that driver."""
+    drivers = set()
     for key, value in values.items():
         if (
             not isinstance(key, tuple)
@@ -3780,22 +3781,110 @@ def _staged_diff_config_risky(values):
             or not all(isinstance(part, str) for part in key)
             or not isinstance(value, str)
         ):
-            return True
+            return True, ()
         section, subsection, variable = key
         if section == "attr":
-            return True
+            return True, ()
         if section != "diff":
             continue
         if subsection == "":
             if variable == "external" and value.strip():
-                return True
+                return True, ()
             if variable == "orderfile":
-                return True
+                return True, ()
             if variable == "submodule" and value.strip().lower() != "short":
-                return True
+                return True, ()
         elif variable in ("command", "textconv") and value.strip():
-            return True
-    return False
+            drivers.add(subsection)
+    return False, tuple(sorted(drivers))
+
+
+def _staged_diff_driver_paths(index_entries, head_listing):
+    """Sorted candidate and HEAD paths whose attributes could matter to a diff,
+    or None when the set is malformed or too large to check."""
+    paths = set()
+    for name in index_entries:
+        if not isinstance(name, str) or not name or "\0" in name:
+            return None
+        paths.add(name)
+    for name, entry in head_listing.items():
+        if not isinstance(name, str) or not name or "\0" in name:
+            return None
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == "tree":
+            continue
+        paths.add(name)
+    if len(paths) > _STAGED_ATTR_MAX_PATHS:
+        return None
+    return sorted(paths)
+
+
+def _staged_driver_in_use(
+    root,
+    index_entries,
+    head_listing,
+    drivers,
+    object_env,
+    root_digest,
+    config_digest,
+    diff_env_digest,
+    attr_digest,
+):
+    """True when any candidate or HEAD path selects a configured risky diff
+    driver, False when none does, or None when that cannot be established.
+    The answer is persisted under the complete attribute/config/environment
+    and path identity so warm processes launch no Git process."""
+    paths = _staged_diff_driver_paths(index_entries, head_listing)
+    if paths is None:
+        return None
+    key = _persistent_merge_key(
+        _STAGED_ATTR_USAGE_SCHEMA,
+        object_env,
+        root_digest,
+        _pdigest(list(drivers)),
+        _pdigest(paths),
+        config_digest,
+        diff_env_digest,
+        attr_digest,
+    )
+    cached = _persistent_get(
+        _STAGED_ATTR_USAGE_SECTION, key, _valid_staged_attr_usage_payload
+    )
+    if cached is not None:
+        return cached["in_use"]
+    try:
+        r = subprocess.run(
+            ["git", "check-attr", "-z", "--stdin", "diff"],
+            cwd=root,
+            input=("\0".join(paths) + "\0").encode("utf-8", "surrogateescape"),
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if r.returncode:
+        return None
+    out = r.stdout
+    if not out.endswith(b"\0"):
+        return None
+    fields = out.split(b"\0")[:-1]
+    if len(fields) != len(paths) * 3:
+        return None
+    in_use = False
+    for index in range(0, len(fields), 3):
+        path_b, attr_b, value_b = fields[index : index + 3]
+        if not path_b or attr_b != b"diff":
+            return None
+        value = value_b.decode("utf-8", "surrogateescape")
+        if value in drivers:
+            in_use = True
+    data = {"in_use": in_use}
+    _persistent_store(
+        _STAGED_ATTR_USAGE_SECTION,
+        key,
+        data,
+        _STAGED_ATTR_USAGE_LIMIT,
+        _valid_staged_attr_usage_payload,
+    )
+    return in_use
 
 
 def _staged_env_unsafe():
@@ -4141,7 +4230,8 @@ def _staged_diff_persistent_key(root):
             return None
         if any(key[0] in ("include", "includeif") for key in values):
             return None
-        if _staged_diff_config_risky(values):
+        always_risky, risky_drivers = _staged_diff_config_risk(values)
+        if always_risky:
             return None
         config_digest = _pdigest(
             [
@@ -4177,9 +4267,24 @@ def _staged_diff_persistent_key(root):
         )
         if attr_digest is None:
             return None
+        root_digest = _pdigest([root_abs, os.path.realpath(root_abs)])
+        if risky_drivers:
+            in_use = _staged_driver_in_use(
+                root_abs,
+                index_entries,
+                listing,
+                risky_drivers,
+                object_env,
+                root_digest,
+                config_digest,
+                diff_env_digest,
+                attr_digest,
+            )
+            if in_use is None or in_use:
+                return None
         return _persistent_merge_key(
             _STAGED_DIFF_SCHEMA,
-            _pdigest([root_abs, os.path.realpath(root_abs)]),
+            root_digest,
             object_env,
             index_path,
             identity,
@@ -4246,7 +4351,6 @@ def _staged_query(root):
             _valid_staged_diff_payload,
         )
     return memo
-
 
 
 def _staged_hunks(root, memo):
@@ -4561,9 +4665,7 @@ def _status_untracked_hidden():
         if (
             snap.get("cwd") != os.getcwd()
             or snap.get("env") != _repo_env_tag()
-            or not all(
-                _stat_fp(path) == fp for path, fp in snap.get("files", ())
-            )
+            or not all(_stat_fp(path) == fp for path, fp in snap.get("files", ()))
         ):
             return None
         value = snap["values"].get(_config_key("status.showUntrackedFiles"), "")
@@ -4616,9 +4718,7 @@ def _status_snapshot(root):
     cached = _STATUS_MEMO.get(key)
     if cached is not None and cached.get("fp") == fp:
         return cached
-    out = _status_run(
-        ("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root
-    )
+    out = _status_run(("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root)
     raw = _parse_status_z(out)
     post = _status_fingerprint(target)
     if post == fp:
@@ -4717,9 +4817,7 @@ def stamp(staged=False):
 def require_commit(base):
     """BASE must name a real commit, or diffs silently become all-ADDED noise."""
     try:
-        r = _rev_parse_verify_result(
-            ("--verify", "--quiet", f"{base}^{{commit}}")
-        )
+        r = _rev_parse_verify_result(("--verify", "--quiet", f"{base}^{{commit}}"))
         return r.returncode == 0
     except OSError:
         return False
@@ -4737,18 +4835,16 @@ def uncommitted(rels):
         root = repo_root() or os.getcwd()
         snap = _status_snapshot(root)
         derived = (
-            _scoped_status_paths(snap["raw"], root, rels)
-            if snap is not None
-            else None
+            _scoped_status_paths(snap["raw"], root, rels) if snap is not None else None
         )
         if derived is not None:
             for path in derived:
                 paths.add(canon(os.path.join(root, path)))
         else:
             entries = iter(
-                _status_run(
-                    ("--porcelain=v1", "-z", "--", *rels), check=False
-                ).split("\0")
+                _status_run(("--porcelain=v1", "-z", "--", *rels), check=False).split(
+                    "\0"
+                )
             )
             for entry in entries:
                 if not entry:
@@ -4825,9 +4921,7 @@ def lineage_floor(root, a_path, revision="HEAD"):
     rev = head if head_full else revision
     floor = None
     definitive = head_full
-    for line in git(
-        "log", "--format=%H%x00%s", rev, "--", rel, cwd=root
-    ).splitlines():
+    for line in git("log", "--format=%H%x00%s", rev, "--", rel, cwd=root).splitlines():
         sha, sep, subject = line.partition("\x00")
         if sep != "\x00" or not _FULL_OID_RE.fullmatch(sha):
             definitive = False
@@ -6917,16 +7011,12 @@ def _toolset_package_modules(col, root):
     package_modules = {"lspec_core/__init__.py"}
     basis = getattr(col, "basis", "worktree")
     if basis == "worktree":
-        for dirpath, dirnames, filenames in os.walk(
-            os.path.join(root, "lspec_core")
-        ):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, "lspec_core")):
             dirnames[:] = [name for name in dirnames if name != "__pycache__"]
             for filename in filenames:
                 if filename.endswith(".py"):
                     full = os.path.join(dirpath, filename)
-                    package_modules.add(
-                        posix(os.path.relpath(full, root))
-                    )
+                    package_modules.add(posix(os.path.relpath(full, root)))
         return package_modules
     top = repo_root()
     if top is None:
@@ -6945,9 +7035,7 @@ def _toolset_package_modules(col, root):
         ]
     for name in names:
         if name.startswith(package_prefix) and name.endswith(".py"):
-            package_modules.add(
-                "lspec_core/" + name[len(package_prefix) :]
-            )
+            package_modules.add("lspec_core/" + name[len(package_prefix) :])
     return package_modules
 
 
@@ -12398,9 +12486,7 @@ def working_changes(root):
     snap = _status_snapshot(root)
     if snap is not None:
         return _status_changes(snap["raw"])
-    out = _status_run(
-        ("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root
-    )
+    out = _status_run(("--porcelain=v1", "--untracked-files=all", "-z"), cwd=root)
     return _status_changes(_parse_status_z(out))
 
 
@@ -15256,7 +15342,8 @@ def select_unit(tmp, sha, entry):
     tool = {
         q
         for q in specs + sorted(linked)
-        if q in TOOL_FILES or q.startswith(("lspec_core/", "hooks/", "models/", "util/"))
+        if q in TOOL_FILES
+        or q.startswith(("lspec_core/", "hooks/", "models/", "util/"))
     }
     if tool:
         notes.append("left behind, upstream's tool copy: " + ", ".join(sorted(tool)))
@@ -20003,7 +20090,9 @@ def _par_blob(oid):
 
 
 _PAR_TREE_FILES = {}  # (cwd, tree argument) -> {path: (mode, oid)}
-_PAR_BLOBS = {}  # (cwd/repo/object-env identity, blob oid) -> raw bytes, shared with prefetch_blobs
+_PAR_BLOBS = (
+    {}
+)  # (cwd/repo/object-env identity, blob oid) -> raw bytes, shared with prefetch_blobs
 
 
 def _par_blob_batch(oids):
@@ -22955,9 +23044,7 @@ def par_finish_tasks(col, pending_ids, view=None):
             basis = (r.get("basis") or "").strip()
             known = (
                 bool(basis)
-                and not _merge_base_is_ancestor(
-                    basis, "HEAD", check=False
-                ).returncode
+                and not _merge_base_is_ancestor(basis, "HEAD", check=False).returncode
             )
             if not known:
                 lines.append(
@@ -23304,9 +23391,7 @@ def par_change_state(
                     raise ParallelError("finish work at a clean, reconciled commit")
                 if (
                     r["basis"] != "none"
-                    and _merge_base_is_ancestor(
-                        r["basis"], sha, check=False
-                    ).returncode
+                    and _merge_base_is_ancestor(r["basis"], sha, check=False).returncode
                 ):
                     raise ParallelError(
                         "the finished revision does not descend from the announcement"
@@ -23324,9 +23409,7 @@ def par_change_state(
                 and r["state"] == "finished"
                 and (
                     not recorded
-                    or _merge_base_is_ancestor(
-                        recorded[1], sha, check=False
-                    ).returncode
+                    or _merge_base_is_ancestor(recorded[1], sha, check=False).returncode
                 )
             ):
                 raise ParallelError(
@@ -23501,7 +23584,9 @@ def par_gated(sha):
 
 
 PAR_ARCHIVE = ".lspec/landings"
-_PAR_ARCHIVE_MEMO = {}  # (tree, roots, cwd/env/object identity) -> successful (record, parent) pairs
+_PAR_ARCHIVE_MEMO = (
+    {}
+)  # (tree, roots, cwd/env/object identity) -> successful (record, parent) pairs
 
 
 def _par_cached_archive_files(cwd, tree):
@@ -23681,9 +23766,7 @@ def par_detect_landing(sha, target):
             review = "reviewed at the merge (its receipt names its parents and tree)"
         elif (
             _par_trees_equal(m, sha)
-            and not _merge_base_is_ancestor(
-                pre, sha, check=False
-            ).returncode
+            and not _merge_base_is_ancestor(pre, sha, check=False).returncode
         ):
             review = "reviewed: the merge result is the submission's own reviewed tree"
         else:
@@ -23713,9 +23796,7 @@ def par_detect_landing(sha, target):
             if (
                 source == sha
                 and par_gated(record)
-                and not _merge_base_is_ancestor(
-                    at, record, check=False
-                ).returncode
+                and not _merge_base_is_ancestor(at, record, check=False).returncode
             ):
                 return dict(
                     landed=True,

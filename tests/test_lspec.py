@@ -20359,6 +20359,303 @@ class BlobReadSharing(unittest.TestCase):
                 f"cannot read blob {self.new_main}: bad header",
             )
 
+    def test_raw_prefetch_coalesces_immutable_blobs_and_is_reused(self):
+        with contextlib.chdir(self.d):
+            root = lspec.repo_root()
+            lspec.forget_history()
+            wanted = [
+                (self.old_main, os.path.join(self.d, "main.html")),
+                (self.new_motor, os.path.join(self.d, "motor.html")),
+            ]
+            ok, calls = self.launches(lambda: lspec._prefetch_raw_blobs(root, wanted))
+            self.assertTrue(ok)
+            self.assertEqual(
+                len(self.blob_batches(calls, {self.old_main, self.new_motor})),
+                1,
+                calls,
+            )
+            self.assertEqual(
+                [c for c in calls if c[0][:3] == ("git", "cat-file", "blob")], []
+            )
+            base = lspec._blob_cache_base(root)
+            for oid in (self.old_main, self.new_motor):
+                self.assertEqual(
+                    lspec._PAR_BLOBS[lspec._blob_cache_key(base, oid)], self.raw[oid]
+                )
+            parsed, calls = self.launches(
+                lambda: [lspec.parsed_blob(root, oid, path) for oid, path in wanted]
+            )
+            self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
+            for spec, (oid, _) in zip(parsed, wanted):
+                self.assertEqual(spec.raw, self.text[oid])
+            again, calls = self.launches(
+                lambda: lspec._prefetch_raw_blobs(root, wanted)
+            )
+            self.assertFalse(again)
+            self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
+
+    def test_raw_prefetch_rejects_non_immutable_names(self):
+        with contextlib.chdir(self.d):
+            root = lspec.repo_root()
+            lspec.forget_history()
+            main = os.path.join(self.d, "main.html")
+            ok, calls = self.launches(
+                lambda: lspec._prefetch_raw_blobs(
+                    root,
+                    [
+                        ("HEAD", main),
+                        ("HEAD:main.html", main),
+                        (self.old_main[:10], main),
+                    ],
+                )
+            )
+            self.assertFalse(ok)
+            self.assertEqual(calls, [])
+            # A ref may resolve a tree, but only full blob OIDs enter the batch.
+            ok, calls = self.launches(
+                lambda: lspec._prefetch_immutable_path_blobs(
+                    root, "HEAD", [main, os.path.join(self.d, "motor.html")]
+                )
+            )
+            self.assertTrue(ok)
+            batches = self.blob_batches(calls, {self.new_main, self.new_motor})
+            self.assertEqual(len(batches), 1, calls)
+            ids = [line for line in batches[0][1].decode().splitlines() if line]
+            self.assertTrue(all(lspec._FULL_OID_RE.fullmatch(i) for i in ids))
+            self.assertTrue(set(ids) <= {self.new_main, self.new_motor})
+
+    def test_raw_prefetch_batch_failure_falls_back_with_exact_errors(self):
+        main = os.path.join(self.d, "main.html")
+        motor = os.path.join(self.d, "motor.html")
+        wanted = [(self.old_main, main), (self.new_motor, motor)]
+        cases = (
+            (1, b"", b"batch failed"),
+            (0, b"bad header\n", b""),
+            (
+                0,
+                f"{self.old_main} missing\n{self.new_motor} missing\n".encode(),
+                b"",
+            ),
+            (0, f"{self.old_main} commit 5\nhello\n".encode(), b""),
+            (0, f"{self.old_main} blob 999999999\nshort".encode(), b""),
+            (
+                0,
+                (
+                    f"{self.old_main} blob 5\nhello\n"
+                    f"{self.new_motor} blob 5\nhello\nEXTRA\n"
+                ).encode(),
+                b"",
+            ),
+        )
+        with contextlib.chdir(self.d):
+            root = lspec.repo_root()
+            real = subprocess.run
+            for code, out, err in cases:
+                lspec.forget_history()
+
+                def fake(cmd, *a, **kw):
+                    if list(cmd)[:3] == ["git", "cat-file", "--batch"]:
+                        return subprocess.CompletedProcess(cmd, code, out, err)
+                    return real(cmd, *a, **kw)
+
+                with mock.patch.object(lspec.subprocess, "run", side_effect=fake):
+                    self.assertFalse(lspec._prefetch_raw_blobs(root, wanted))
+                base = lspec._blob_cache_base(root)
+                self.assertNotIn(
+                    lspec._blob_cache_key(base, self.old_main), lspec._PAR_BLOBS
+                )
+                self.assertNotIn(
+                    lspec._blob_cache_key(base, self.new_motor), lspec._PAR_BLOBS
+                )
+            lspec.forget_history()
+            missing = "0" * 40
+            calls = []
+
+            def spy(cmd, *a, **kw):
+                if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                    calls.append(tuple(str(x) for x in cmd))
+                return real(cmd, *a, **kw)
+
+            with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+                self.assertFalse(
+                    lspec._prefetch_raw_blobs(
+                        root,
+                        [
+                            (missing, os.path.join(self.d, "absent.html")),
+                            (self.old_main, main),
+                        ],
+                    )
+                )
+                self.assertNotIn(
+                    lspec._blob_cache_key(lspec._blob_cache_base(root), self.old_main),
+                    lspec._PAR_BLOBS,
+                )
+                with self.assertRaises(RuntimeError) as got:
+                    lspec.parsed_blob(
+                        root, missing, os.path.join(self.d, "absent.html")
+                    )
+            self.assertIn(("git", "cat-file", "blob", missing), calls)
+            lspec.forget_history()
+            with self.assertRaises(RuntimeError) as direct:
+                lspec.git("cat-file", "blob", missing, cwd=root)
+            self.assertEqual(str(got.exception), str(direct.exception))
+            commit_oid = sh("git", "rev-parse", "HEAD", cwd=self.d).strip()
+            lspec.forget_history()
+            self.assertFalse(
+                lspec._prefetch_raw_blobs(
+                    root, [(commit_oid, main), (self.old_main, motor)]
+                )
+            )
+            self.assertNotIn(
+                lspec._blob_cache_key(lspec._blob_cache_base(root), commit_oid),
+                lspec._PAR_BLOBS,
+            )
+            with self.assertRaises(RuntimeError) as got:
+                lspec.parsed_blob(root, commit_oid, main)
+            lspec.forget_history()
+            with self.assertRaises(RuntimeError) as direct:
+                lspec.git("cat-file", "blob", commit_oid, cwd=root)
+            self.assertEqual(str(got.exception), str(direct.exception))
+
+    def test_raw_prefetch_keep_semantics_and_binary_large_payload(self):
+        main = os.path.join(self.d, "main.html")
+        with contextlib.chdir(self.d):
+            root = lspec.repo_root()
+            lspec.forget_history()
+            ok, calls = self.launches(
+                lambda: lspec._prefetch_raw_blobs(
+                    root, [(self.old_main, main), (self.new_main, main)]
+                )
+            )
+            self.assertTrue(ok)
+            self.assertEqual(
+                len(self.blob_batches(calls, {self.old_main, self.new_main})), 1
+            )
+            spec, calls = self.launches(
+                lambda: lspec.parsed_blob(root, self.old_main, main, keep=False)
+            )
+            self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
+            self.assertEqual(spec.raw, self.text[self.old_main])
+            self.assertNotIn(self.old_main, lspec.spec_store()["entries"])
+            spec2, calls = self.launches(
+                lambda: lspec.parsed_blob(root, self.new_main, main, keep=True)
+            )
+            self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
+            self.assertEqual(spec2.raw, self.text[self.new_main])
+            self.assertIn(self.new_main, lspec.spec_store()["entries"])
+            large = b"\x00\xff\r\n" + (b"a" * (512 * 1024)) + b"\n"
+            oid = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=large,
+                    cwd=self.d,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
+            lspec.forget_history()
+            ok, calls = self.launches(
+                lambda: lspec._prefetch_raw_blobs(
+                    root,
+                    [
+                        (oid, os.path.join(self.d, "blob.bin")),
+                        (self.new_motor, os.path.join(self.d, "motor.html")),
+                    ],
+                )
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(self.blob_batches(calls, {oid, self.new_motor})), 1)
+            got = lspec._PAR_BLOBS[
+                lspec._blob_cache_key(lspec._blob_cache_base(root), oid)
+            ]
+            self.assertEqual(got, large)
+
+    def test_load_staged_coalesces_main_into_one_collection_batch(self):
+        d = self.d
+        edit(d, "main.html", "This design requires", "This design needs")
+        edit(d, "motor.html", "110 kW", "115 kW")
+        sh("git", "add", "main.html", "motor.html", cwd=d)
+        staged_main = sh("git", "rev-parse", ":main.html", cwd=d).strip()
+        staged_motor = sh("git", "rev-parse", ":motor.html", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            args = argparse.Namespace(main="main.html")
+            col, calls = self.launches(lambda: lspec.load(args, basis="staged"))
+            self.assertEqual(col.basis, "staged")
+            self.assertEqual(
+                [c for c in calls if c[0][:3] == ("git", "cat-file", "blob")],
+                [],
+                calls,
+            )
+            batches = self.blob_batches(calls, {staged_main, staged_motor})
+            self.assertEqual(len(batches), 1, calls)
+            ids = set(batches[0][1].decode().split())
+            self.assertTrue({staged_main, staged_motor} <= ids, ids)
+            self.assertEqual(
+                col.specs[lspec.canon(os.path.join(d, "main.html"))].raw,
+                Path(d, "main.html").read_text(),
+            )
+            self.assertEqual(
+                col.specs[lspec.canon(os.path.join(d, "motor.html"))].raw,
+                Path(d, "motor.html").read_text(),
+            )
+
+    def test_owed_reviews_batches_clean_start_reads_with_no_single_blob(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        main_oid = sh("git", "rev-parse", "HEAD:main.html", cwd=d).strip()
+        motor_oid = sh("git", "rev-parse", "HEAD:motor.html", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            col = lspec.Collection("main.html")
+            owed, calls = self.launches(lambda: lspec.owed_reviews(col))
+            self.assertEqual(owed, [])
+            self.assertEqual(
+                [c for c in calls if c[0][:3] == ("git", "cat-file", "blob")],
+                [],
+                calls,
+            )
+            batches = self.blob_batches(calls, {main_oid, motor_oid})
+            self.assertEqual(len(batches), 1, calls)
+            ids = set(batches[0][1].decode().split())
+            self.assertTrue({main_oid, motor_oid} <= ids, ids)
+            again, calls = self.launches(
+                lambda: lspec.owed_reviews(lspec.Collection("main.html"))
+            )
+            self.assertEqual(again, [])
+            self.assertEqual([c for c in calls if c[0][:2] == ("git", "cat-file")], [])
+
+    def test_owed_reviews_old_baseline_does_not_add_blob_processes(self):
+        def reset_without_flush():
+            with mock.patch.object(lspec, "flush_specs"), mock.patch.object(
+                lspec, "flush_baselines"
+            ), mock.patch.object(lspec, "flush_merges"):
+                lspec.forget_history()
+
+        with contextlib.chdir(self.d):
+            reset_without_flush()
+            owed, calls = self.launches(
+                lambda: lspec.owed_reviews(lspec.Collection("main.html"))
+            )
+            self.assertEqual([r["kind"] for r in owed], ["content"])
+            reset_without_flush()
+            with mock.patch.object(
+                lspec, "_prefetch_immutable_path_blobs", return_value=False
+            ):
+                base_owed, base_calls = self.launches(
+                    lambda: lspec.owed_reviews(lspec.Collection("main.html"))
+                )
+            self.assertEqual(owed, base_owed)
+            cats = lambda cs: [c for c in cs if c[0][:2] == ("git", "cat-file")]
+            self.assertLess(
+                len(cats(calls)), len(cats(base_calls)), (calls, base_calls)
+            )
+            self.assertTrue(
+                any(c[0][:3] == ("git", "cat-file", "--batch") for c in calls)
+            )
+
     def test_multi_merge_scan_shares_snapshot_and_disposition_batches(self):
         d, G = self.d, self.G
         branch = sh(*G, "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()

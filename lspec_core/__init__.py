@@ -2514,7 +2514,13 @@ def parsed_blob(root, oid, path, keep=False):
     if spec is None:
         spec = cached_spec(root, oid, path)
         if spec is None:
-            spec = Spec(path, git("cat-file", "blob", oid, cwd=root))
+            raw = None
+            if _PAR_BLOBS and isinstance(oid, str) and _FULL_OID_RE.fullmatch(oid):
+                raw = _PAR_BLOBS.get(_blob_cache_key(_blob_cache_base(root), oid))
+            if raw is not None:
+                spec = Spec(path, io.TextIOWrapper(io.BytesIO(raw)).read())
+            else:
+                spec = Spec(path, git("cat-file", "blob", oid, cwd=root))
             if keep:
                 store_spec(root, oid, spec)
         _BLOBS[key] = spec
@@ -3615,6 +3621,70 @@ def prefetch_blobs(root, wanted):
             _PAR_BLOBS[_blob_cache_key(base, oid)] = data
         spec = _BLOBS[(root, oid, repo_rel(path))] = Spec(path, text)
         store_spec(root, oid, spec)
+
+
+def _prefetch_raw_blobs(root, wanted):
+    """Warm raw bytes for immutable full-OID blobs in WANTED through one
+    `git cat-file --batch`. Already parsed or cached blobs, non-full names and
+    lone uncached reads stay on the ordinary individual path. Responses are
+    parsed strictly and the raw cache is changed only after the whole batch
+    validates, so fallback reads keep their exact single-blob errors and
+    spec-cache `keep` semantics."""
+    base = _blob_cache_base(root)
+    todo = []
+    for oid, path in wanted:
+        if not isinstance(oid, str) or not _FULL_OID_RE.fullmatch(oid):
+            continue
+        if (root, oid, repo_rel(path)) in _BLOBS:
+            continue
+        if cached_spec(root, oid, path) is not None:
+            continue
+        if _blob_cache_key(base, oid) in _PAR_BLOBS:
+            continue
+        todo.append(oid)
+    order = list(dict.fromkeys(todo))
+    if len(order) < 2:
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=root,
+            input="".join(oid + "\n" for oid in order).encode("ascii"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    if r.returncode:
+        return False
+    out, pos, got = r.stdout, 0, {}
+    for oid in order:
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            return False
+        header = out[pos:nl].split()
+        pos = nl + 1
+        if len(header) != 3 or header[1] != b"blob":
+            return False
+        try:
+            returned, size = header[0].decode("ascii"), int(header[2])
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if returned != oid or size < 0:
+            return False
+        data = out[pos : pos + size]
+        if len(data) != size:
+            return False
+        pos += size
+        if pos >= len(out) or out[pos : pos + 1] != b"\n":
+            return False
+        pos += 1
+        got[oid] = data
+    if out[pos:].strip():
+        return False
+    for oid, data in got.items():
+        _PAR_BLOBS[_blob_cache_key(base, oid)] = data
+    return True
 
 
 _DIFFS = {}  # (root, index identity, head) -> {"names": [...], "hunks": {path: text}}
@@ -6092,6 +6162,28 @@ def import_decl(row):
     }
 
 
+def _collection_blob_wanted(root, main, read_basis):
+    """(oid, path) pairs for the collection's HTML files at READ_BASIS, in
+    listing order, for one batched blob read."""
+    if read_basis == "worktree":
+        return []
+    if read_basis == "staged":
+        listing = {n: oid for n, oid in index_listing(root).items()}
+    else:
+        listing = {
+            n: oid
+            for n, (kind, oid) in tree_listing(root, read_basis).items()
+            if kind == "blob"
+        }
+    under = repo_rel(os.path.dirname(canon(main)))
+    prefix = "" if under in ("", ".") else under.rstrip("/") + "/"
+    return [
+        (oid, canon(os.path.join(root, n)))
+        for n, oid in listing.items()
+        if n.endswith(".html") and n.startswith(prefix)
+    ]
+
+
 class Collection:
     def __init__(self, main, basis="worktree"):
         self.main = canon(main)
@@ -6199,23 +6291,8 @@ class Collection:
         if root is None:
             return
         try:
-            if self._read_basis == "staged":
-                listing = {n: oid for n, oid in index_listing(root).items()}
-            else:
-                listing = {
-                    n: oid
-                    for n, (kind, oid) in tree_listing(root, self._read_basis).items()
-                    if kind == "blob"
-                }
-            under = repo_rel(os.path.dirname(self.main))
-            prefix = "" if under in ("", ".") else under.rstrip("/") + "/"
             prefetch_blobs(
-                root,
-                [
-                    (oid, canon(os.path.join(root, n)))
-                    for n, oid in listing.items()
-                    if n.endswith(".html") and n.startswith(prefix)
-                ],
+                root, _collection_blob_wanted(root, self.main, self._read_basis)
             )
         except (RuntimeError, OSError):
             pass  # per-file reads report their own failures
@@ -7408,6 +7485,25 @@ def shorten(s, n=70):
 # and what retires it. Nothing here writes state.
 
 
+def _prefetch_immutable_path_blobs(root, revision, paths):
+    """Warm raw blobs for PATHS at REVISION via cached tree listings and one
+    immutable batch; failures leave the ordinary per-file reads in charge."""
+    try:
+        listing = tree_listing(root, revision)
+    except (RuntimeError, OSError, TypeError, ValueError):
+        return False
+    wanted, seen = [], set()
+    for path in paths:
+        rp = repo_rel(path)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        entry = listing.get(rp)
+        if entry is not None and entry[0] == "blob":
+            wanted.append((entry[1], path))
+    return _prefetch_raw_blobs(root, wanted) if wanted else False
+
+
 def target_dirty(path, frag, cache):
     """Compare claim existence/text in HEAD, index and worktree independently.
     A staged edit hidden by a worktree revert still counts; unrelated rows do not.
@@ -7466,7 +7562,16 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
     read_basis = _basis_read_ref(basis, root)
     cache, seen, dirty_cache = {}, {}, {}
     mirrored = getattr(col, "mirrored", lambda p: False)
-    for fp, l, tp, fr in col.depends_on_edges():
+    edges = list(col.depends_on_edges())
+    if basis != "staged":
+        edge_paths = []
+        for fp, l, tp, fr in edges:
+            if l["src"] is None or mirrored(fp) or fp in pending_seeds:
+                continue
+            edge_paths.extend((fp, tp))
+        if edge_paths:
+            _prefetch_immutable_path_blobs(root, read_basis, edge_paths)
+    for fp, l, tp, fr in edges:
         if l["src"] is None or mirrored(fp):
             continue
         if fp in pending_seeds:
@@ -7491,6 +7596,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                 owed.append(rec)
                 seen[pair] = rec
             else:
+                _prefetch_immutable_path_blobs(root, base, (fp, tp))
                 key = (base, tp)
                 if key not in cache:
                     cache[key] = file_at(base, tp)
@@ -8151,6 +8257,21 @@ def load(args, basis="worktree"):
         if main is None or repo_root() is None:
             print("lspec: --staged requires a git checkout and MAIN", file=sys.stderr)
             sys.exit(2)
+        root = repo_root()
+        try:
+            has_main = exists_at(main, "staged")
+        except (RuntimeError, OSError) as e:
+            raise HistoryUnavailable(f"cannot read staged {repo_rel(main)}: {e}") from e
+        if not has_main:
+            print(
+                f"lspec: {main} is not in the index (nothing staged to check)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        try:
+            _prefetch_raw_blobs(root, _collection_blob_wanted(root, main, "staged"))
+        except (RuntimeError, OSError):
+            pass
         if spec_at_basis(main, "staged") is None:
             print(
                 f"lspec: {main} is not in the index (nothing staged to check)",

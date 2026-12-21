@@ -124,6 +124,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3676,31 +3677,559 @@ def _parse_staged_fused(out):
     return names, patch, renames
 
 
+_STAGED_DIFF_SECTION = "staged_diffs"
+_STAGED_DIFF_SCHEMA = "staged-diff-v1"
+_STAGED_DIFF_LIMIT = 16
+_STAGED_DIFF_BYTES = 1024 * 1024
+_STAGED_ATTR_MAX_DIRS = 256
+_STAGED_ATTR_MAX_FILE_BYTES = 1024 * 1024
+_GIT_ATTR_PATHS_SECTION = "git_attr_paths"
+_GIT_ATTR_PATHS_SCHEMA = "git-attr-paths-v1"
+_GIT_ATTR_PATHS_LIMIT = 8
+_GIT_ATTR_PATHS_BYTES = 8 * 1024
+_STAGED_INDEX_MODE_RE = re.compile(r"[0-7]{6}")
+_STAGED_INDEX_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ATTR_SKIP = object()
+
+
+def _valid_staged_diff_payload(data):
+    """The validated fused staged-diff payload, or None; never guesses at a
+    malformed, corrupt or oversized entry."""
+    if not isinstance(data, dict) or set(data) != {"names", "patch", "renames"}:
+        return None
+    try:
+        if _merge_payload_size(data) > _STAGED_DIFF_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    names = data["names"]
+    patch = data["patch"]
+    renames = data["renames"]
+    if (
+        not isinstance(names, list)
+        or not isinstance(patch, str)
+        or not isinstance(renames, dict)
+    ):
+        return None
+    out_names = []
+    for name in names:
+        if not isinstance(name, str) or "\0" in name:
+            return None
+        out_names.append(name)
+    name_set = set(out_names)
+    out_renames = {}
+    for new, old in renames.items():
+        if (
+            not isinstance(new, str)
+            or not isinstance(old, str)
+            or "\0" in new
+            or "\0" in old
+            or new not in name_set
+        ):
+            return None
+        out_renames[new] = old
+    return {"names": out_names, "patch": patch, "renames": out_renames}
+
+
+def _staged_repo_facts(target):
+    """Repository facts from existing discovery memos only; never starts Git."""
+    env = _repo_env_tag()
+    facts = _REPO_FACTS.get((target, env))
+    if facts is None:
+        root = _ROOTS.get((target, env))
+        if root is not None:
+            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+    return facts if isinstance(facts, dict) else None
+
+
+def _staged_index_path(target, facts):
+    """The exact index path from GIT_INDEX_FILE or known repository facts."""
+    value = os.environ.get("GIT_INDEX_FILE")
+    if value is not None:
+        if not value:
+            return None
+        return os.path.abspath(os.path.join(target, value))
+    gitdir = facts.get("gitdir")
+    if not gitdir:
+        return None
+    return os.path.abspath(os.path.join(gitdir, "index"))
+
+
+def _staged_config_snapshot():
+    """A still-valid in-memory or persisted complete config snapshot, or None;
+    never runs `git config` from the staged-diff cache path."""
+    cwd, env = os.getcwd(), _repo_env_tag()
+    snap = _CONFIG_SNAP
+    if (
+        isinstance(snap, dict)
+        and snap.get("cwd") == cwd
+        and snap.get("env") == env
+        and all(_stat_fp(p) == fp for p, fp in snap.get("files", ()))
+    ):
+        return snap
+    return _load_persisted_config_snapshot(cwd, env)
+
+
+def _staged_diff_config_risky(values):
+    """True when any configured diff/attr setting can depend on state outside
+    the staged-diff key or cannot be proven covered by it."""
+    for key, value in values.items():
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 3
+            or not all(isinstance(part, str) for part in key)
+            or not isinstance(value, str)
+        ):
+            return True
+        section, subsection, variable = key
+        if section == "attr":
+            return True
+        if section != "diff":
+            continue
+        if subsection == "":
+            if variable == "external" and value.strip():
+                return True
+            if variable == "orderfile":
+                return True
+            if variable == "submodule" and value.strip() != "short":
+                return True
+        elif variable in ("command", "textconv") and value.strip():
+            return True
+    return False
+
+
+def _staged_env_unsafe():
+    for name in ("GIT_EXTERNAL_DIFF", "GIT_ATTR_SOURCE", "GIT_CONFIG"):
+        if os.environ.get(name) is not None:
+            return True
+    return False
+
+
+def _staged_attr_read(path):
+    """The sha256 of a regular readable attribute file within bounds, None
+    when absent, or _ATTR_SKIP when it cannot be fingerprinted safely."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _ATTR_SKIP
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return _ATTR_SKIP
+    if st.st_size > _STAGED_ATTR_MAX_FILE_BYTES:
+        return _ATTR_SKIP
+    try:
+        with open(path, "rb") as f:
+            before = os.fstat(f.fileno())
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_size > _STAGED_ATTR_MAX_FILE_BYTES
+            ):
+                return _ATTR_SKIP
+            data = f.read(_STAGED_ATTR_MAX_FILE_BYTES + 1)
+            after = os.fstat(f.fileno())
+    except OSError:
+        return _ATTR_SKIP
+    if len(data) > _STAGED_ATTR_MAX_FILE_BYTES:
+        return _ATTR_SKIP
+    if (
+        before.st_ino != after.st_ino
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        return _ATTR_SKIP
+    return hashlib.sha256(data).hexdigest()
+
+
+def _valid_git_attr_path(value):
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and os.path.isabs(value)
+        and "\0" not in value
+        and "\n" not in value
+        and "\r" not in value
+        and not value.startswith('"')
+    )
+
+
+def _valid_git_attr_paths_payload(data, system_disabled=False):
+    if not isinstance(data, dict) or set(data) != {"system", "global"}:
+        return None
+    try:
+        if _merge_payload_size(data) > _GIT_ATTR_PATHS_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    system = data["system"]
+    global_path = data["global"]
+    if system is not None and not _valid_git_attr_path(system):
+        return None
+    if global_path is not None and not _valid_git_attr_path(global_path):
+        return None
+    if system is None and not system_disabled:
+        return None
+    return {"system": system, "global": global_path}
+
+
+def _parse_git_attr_paths(out, system_disabled):
+    if not isinstance(out, str):
+        return None
+    values = {}
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if key not in ("GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"):
+            continue
+        if not sep or key in values:
+            return None
+        values[key] = value
+    global_path = values.get("GIT_ATTR_GLOBAL")
+    if global_path is None or not _valid_git_attr_path(global_path):
+        return None
+    if system_disabled:
+        system = None
+    else:
+        system = values.get("GIT_ATTR_SYSTEM")
+        if system is None or not _valid_git_attr_path(system):
+            return None
+    return {"system": system, "global": global_path}
+
+
+def _staged_attr_paths_key(object_env, config_digest):
+    env_digest = _pdigest(
+        [
+            os.environ.get(name)
+            for name in (
+                "GIT_ATTR_NOSYSTEM",
+                "GIT_CONFIG",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+            )
+        ]
+    )
+    return _persistent_merge_key(
+        _GIT_ATTR_PATHS_SCHEMA, object_env, config_digest, env_digest
+    )
+
+
+def _staged_git_attr_paths(root, object_env, config_digest):
+    """(system, global) attribute paths, from the shared git_attr_paths cache
+    or one `git var -l`; None when unavailable or malformed."""
+    if object_env is None or not isinstance(config_digest, str):
+        return None
+    try:
+        system_disabled = bool(os.environ.get("GIT_ATTR_NOSYSTEM"))
+        key = _staged_attr_paths_key(object_env, config_digest)
+        validate = lambda data: _valid_git_attr_paths_payload(data, system_disabled)
+        cached = _persistent_get(_GIT_ATTR_PATHS_SECTION, key, validate)
+        if cached is not None:
+            return cached["system"], cached["global"]
+        try:
+            r = subprocess.run(
+                ["git", "var", "-l"], cwd=root, capture_output=True, text=True
+            )
+        except OSError:
+            return None
+        if r.returncode:
+            return None
+        data = _parse_git_attr_paths(r.stdout, system_disabled)
+        if data is None:
+            return None
+        data = validate(data)
+        if data is None:
+            return None
+        _persistent_store(
+            _GIT_ATTR_PATHS_SECTION,
+            key,
+            data,
+            _GIT_ATTR_PATHS_LIMIT,
+            validate,
+        )
+        return data["system"], data["global"]
+    except Exception:
+        return None
+
+
+def _staged_add_ancestors(path, dirs):
+    if not isinstance(path, str) or not path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    for part in parts:
+        if part in ("", ".", "..") or "\0" in part:
+            return False
+    for i in range(1, len(parts)):
+        dirs.add("/".join(parts[:i]))
+        if len(dirs) > _STAGED_ATTR_MAX_DIRS:
+            return False
+    return True
+
+
+def _staged_index_entries(raw):
+    """Stage-0 index entries {path: (mode, oid)} from the parsed raw listing,
+    or None when malformed or any unmerged entry is present."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    if not raw:
+        return {}
+    if not raw.endswith(b"\0"):
+        return None
+    text = io.TextIOWrapper(io.BytesIO(bytes(raw))).read()
+    items = text.split("\0")
+    if not items or items[-1] != "":
+        return None
+    entries = {}
+    for entry in items[:-1]:
+        if not entry:
+            return None
+        meta, sep, name = entry.partition("\t")
+        if not sep or not name:
+            return None
+        parts = meta.split(" ")
+        if len(parts) != 3:
+            return None
+        mode, oid, stage = parts
+        if stage != "0":
+            return None
+        if not _STAGED_INDEX_MODE_RE.fullmatch(mode):
+            return None
+        if not _STAGED_INDEX_OID_RE.fullmatch(oid):
+            return None
+        mode_int = int(mode, 8)
+        if (mode_int & 0o170000) not in (0o100000, 0o120000, 0o160000):
+            return None
+        if name in entries:
+            return None
+        entries[name] = (mode, oid)
+    return entries
+
+
+def _staged_attr_digest(
+    root, facts, index_entries, head_listing, object_env, config_digest
+):
+    dirs = {""}
+    for name in index_entries:
+        if not _staged_add_ancestors(name, dirs):
+            return None
+    for name in head_listing:
+        if not _staged_add_ancestors(name, dirs):
+            return None
+    if len(dirs) > _STAGED_ATTR_MAX_DIRS:
+        return None
+    entries = []
+    for rel_dir in sorted(dirs):
+        dir_path = root if not rel_dir else os.path.join(root, *rel_dir.split("/"))
+        try:
+            st = os.lstat(dir_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+        rel = ".gitattributes" if not rel_dir else rel_dir + "/.gitattributes"
+        digest_ = _staged_attr_read(os.path.join(dir_path, ".gitattributes"))
+        if digest_ is _ATTR_SKIP:
+            return None
+        if digest_ is None:
+            index_entry = index_entries.get(rel)
+            if index_entry is None:
+                marker = ["missing"]
+            else:
+                mode, oid = index_entry
+                mode_int = int(mode, 8)
+                if (mode_int & 0o170000) != 0o100000:
+                    return None
+                marker = ["index", mode, oid]
+        else:
+            marker = ["worktree", digest_]
+        entries.append([rel, marker])
+    gitdir = facts.get("gitdir")
+    common = facts.get("common")
+    if not gitdir or not common:
+        return None
+    seen_info = set()
+    info_entries = []
+    for label, base in (("gitdir", gitdir), ("common", common)):
+        path = os.path.abspath(os.path.join(base, "info", "attributes"))
+        norm = os.path.normcase(os.path.realpath(path))
+        if norm in seen_info:
+            continue
+        seen_info.add(norm)
+        digest_ = _staged_attr_read(path)
+        if digest_ is _ATTR_SKIP:
+            return None
+        marker = ["missing"] if digest_ is None else ["file", digest_]
+        info_entries.append([label, path, marker])
+    attr_paths = _staged_git_attr_paths(root, object_env, config_digest)
+    if attr_paths is None:
+        return None
+    system_path, global_path = attr_paths
+    if global_path is None:
+        return None
+    if system_path is None:
+        system_marker = ["disabled"]
+    else:
+        digest_ = _staged_attr_read(system_path)
+        if digest_ is _ATTR_SKIP:
+            return None
+        system_marker = ["missing"] if digest_ is None else ["file", digest_]
+    global_digest = _staged_attr_read(global_path)
+    if global_digest is _ATTR_SKIP:
+        return None
+    global_marker = ["missing"] if global_digest is None else ["file", global_digest]
+    info_entries.append(["system", system_path, system_marker])
+    info_entries.append(["global", global_path, global_marker])
+    return _pdigest({"worktree": entries, "info": info_entries})
+
+
+def _staged_diff_persistent_key(root):
+    """The complete key for a persisted fused staged diff, or None when any
+    input cannot be established without a new Git process or is not provably
+    covered (worktree/cwd mismatch, unmerged or unparsed index, unavailable
+    config snapshot or HEAD tree listing, risky config/env, attribute skip)."""
+    try:
+        root_abs = os.path.abspath(root) if root else os.path.abspath(os.getcwd())
+        if root_abs != os.path.abspath(os.getcwd()):
+            return None
+        object_env = _persistent_object_environment(root_abs, shared=True)
+        if object_env is None:
+            return None
+        facts = _staged_repo_facts(root_abs)
+        if facts is None:
+            return None
+        head = head_commit(root_abs)
+        if not isinstance(head, str) or not _FULL_OID_RE.fullmatch(head):
+            return None
+        index_path = _staged_index_path(root_abs, facts)
+        if index_path is None:
+            return None
+        fingerprint = _stat_fp(index_path)
+        if fingerprint is None:
+            return None
+        parsed = _index_parsed(root_abs, index_path, fingerprint)
+        if parsed is None:
+            return None
+        raw, identity = parsed
+        if not isinstance(identity, str) or not identity.startswith("content:"):
+            return None
+        index_entries = _staged_index_entries(raw)
+        if index_entries is None:
+            return None
+        snap = _staged_config_snapshot()
+        if snap is None:
+            return None
+        values = snap.get("values")
+        if not isinstance(values, dict):
+            return None
+        if any(key[0] in ("include", "includeif") for key in values):
+            return None
+        if _staged_diff_config_risky(values):
+            return None
+        config_digest = _pdigest(
+            [
+                [section, subsection, variable, value]
+                for (section, subsection, variable), value in sorted(values.items())
+            ]
+        )
+        if _staged_env_unsafe():
+            return None
+        diff_env_digest = _pdigest(
+            [
+                os.environ.get(name)
+                for name in ("GIT_DIFF_OPTS", "GIT_ATTR_NOSYSTEM", "GIT_PREFIX")
+            ]
+        )
+        listing = None
+        for key_root in (root, root_abs):
+            candidate = _TREES.get((key_root, head))
+            if isinstance(candidate, dict):
+                listing = candidate
+                break
+        if listing is None:
+            listing = _cached_tree_listing(object_env, head)
+        if not isinstance(listing, dict):
+            return None
+        attr_digest = _staged_attr_digest(
+            root_abs,
+            facts,
+            index_entries,
+            listing,
+            object_env,
+            config_digest,
+        )
+        if attr_digest is None:
+            return None
+        return _persistent_merge_key(
+            _STAGED_DIFF_SCHEMA,
+            _pdigest([root_abs, os.path.realpath(root_abs)]),
+            object_env,
+            index_path,
+            identity,
+            head,
+            config_digest,
+            diff_env_digest,
+            attr_digest,
+        )
+    except Exception:
+        return None
+
+
 def _staged_query(root):
     """One combined raw+U0 patch git diff per candidate (index, HEAD) in a
     process. The patch is parsed lazily so a names-only caller launches no
-    fallback, while a later hunks caller reuses this output."""
+    fallback, while a later hunks caller reuses this output. After a process
+    memo miss, a persisted staged_diffs entry under the complete candidate key
+    is reused with no diff process; otherwise the fused git command runs and a
+    best-effort store is written."""
     key = _candidate_key(root)
+    memo = _DIFFS.get(key)
+    if memo is not None and "names" in memo:
+        return memo
     memo = _DIFFS.setdefault(key, {})
-    if "names" not in memo:
-        out = git(
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--cached",
-            "--raw",
-            "-z",
-            "--patch",
-            "-U0",
-            "--no-color",
-            "HEAD",
-            cwd=root,
+    persistent_key = _staged_diff_persistent_key(root)
+    if persistent_key is not None:
+        cached = _persistent_get(
+            _STAGED_DIFF_SECTION,
+            persistent_key,
+            _valid_staged_diff_payload,
         )
-        names, patch, renames = _parse_staged_fused(out)
-        memo["names"] = names
-        memo["patch"] = patch
-        memo["renames"] = renames
+        if cached is not None:
+            memo["names"] = list(cached["names"])
+            memo["patch"] = cached["patch"]
+            memo["renames"] = dict(cached["renames"])
+            return memo
+    out = git(
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--cached",
+        "--raw",
+        "-z",
+        "--patch",
+        "-U0",
+        "--no-color",
+        "HEAD",
+        cwd=root,
+    )
+    names, patch, renames = _parse_staged_fused(out)
+    memo["names"] = names
+    memo["patch"] = patch
+    memo["renames"] = renames
+    if persistent_key is not None:
+        _persistent_store(
+            _STAGED_DIFF_SECTION,
+            persistent_key,
+            {
+                "names": list(names),
+                "patch": patch,
+                "renames": dict(renames),
+            },
+            _STAGED_DIFF_LIMIT,
+            _valid_staged_diff_payload,
+        )
     return memo
+
 
 
 def _staged_hunks(root, memo):
@@ -4501,9 +5030,11 @@ atexit.register(flush_baselines)
 _MERGE_SCANS = {}  # normalized path -> {"tool":..., "scans": {key: result}}
 _MERGE_DIRTY = set()
 
-# Only object-store-derived, immutable sections may be shared across linked
-# worktrees of one repository. Index, write-tree, config, ref, disposition and
-# merge-scan state stays in the per-worktree local store.
+# Only immutable sections may be shared across linked worktrees of one
+# repository: object-store-derived sections and immutable environment-derived
+# sections keyed by the complete object environment (such as resolved Git
+# attribute paths). Index, write-tree, config, ref, disposition, staged-diff
+# and merge-scan state stays in the per-worktree local store.
 _SHARED_MERGE_SECTIONS = frozenset(
     (
         "tree_listings",
@@ -4512,6 +5043,7 @@ _SHARED_MERGE_SECTIONS = frozenset(
         "ancestry",
         "par_active",
         "history_answers",
+        "git_attr_paths",
     )
 )
 

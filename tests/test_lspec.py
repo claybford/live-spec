@@ -8268,6 +8268,20 @@ print(json.dumps(result, sort_keys=True))
         sentinel_disp = {
             "sentinel-disposition": {"schema": lspec._PAR_DISPOSITION_SCHEMA}
         }
+        sentinel_diff_key = lspec._persistent_merge_key(
+            lspec._STAGED_DIFF_SCHEMA, "sentinel-staged-diff"
+        )
+        sentinel_diff = {"names": ["a.txt"], "patch": "", "renames": {}}
+        sentinel_attr_key = lspec._persistent_merge_key(
+            lspec._GIT_ATTR_PATHS_SCHEMA,
+            "sentinel-env",
+            "sentinel-config",
+            "sentinel-attr-env",
+        )
+        sentinel_attr = {
+            "system": "/etc/gitattributes",
+            "global": "/home/u/.config/git/attributes",
+        }
         seed = {
             "tool": lspec.parser_tag(),
             "scans": {"sentinel-scan": {"preserved": True}},
@@ -8276,6 +8290,18 @@ print(json.dumps(result, sort_keys=True))
                 sentinel_key: {
                     "data": sentinel_listing,
                     "digest": lspec._pdigest([sentinel_key, sentinel_listing]),
+                }
+            },
+            "staged_diffs": {
+                sentinel_diff_key: {
+                    "data": sentinel_diff,
+                    "digest": lspec._pdigest([sentinel_diff_key, sentinel_diff]),
+                }
+            },
+            "git_attr_paths": {
+                sentinel_attr_key: {
+                    "data": sentinel_attr,
+                    "digest": lspec._pdigest([sentinel_attr_key, sentinel_attr]),
                 }
             },
         }
@@ -8363,6 +8389,8 @@ print(json.dumps(result, sort_keys=True))
         self.assertEqual(stored.get("scans"), seed["scans"])
         self.assertEqual(stored.get("dispositions"), sentinel_disp)
         self.assertEqual(stored.get("tree_listings"), seed["tree_listings"])
+        self.assertEqual(stored.get("staged_diffs"), seed["staged_diffs"])
+        self.assertEqual(stored.get("git_attr_paths"), seed["git_attr_paths"])
         for section in (lspec._INDEX_RAW_SECTION, lspec._WRITE_TREE_SECTION):
             entries = stored.get(section)
             if entries is None:
@@ -27990,6 +28018,727 @@ class StagedDiffFusion(unittest.TestCase):
         self.assertEqual(len(self.diff_calls(calls)), 1, calls)
         self.assertEqual(names4, ["b.txt"])
         self.assertIn("+changed b", hunks4["b.txt"])
+
+
+class StagedDiffPersistence(unittest.TestCase):
+    """The fused staged diff persists locally under a complete candidate,
+    config, environment and attribute key; warm process hits launch no Git."""
+
+    CHILD = r"""
+import json, os, sys
+root, d = sys.argv[1:3]
+mode = sys.argv[3] if len(sys.argv) > 3 else "full"
+sys.path.insert(0, root)
+import lspec
+os.chdir(d)
+lspec.forget_history()
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    memo = lspec._staged_query(d)
+    before = {
+        "names": list(memo["names"]),
+        "patch": memo["patch"],
+        "renames": dict(memo.get("renames", {})),
+    }
+    hunks = (
+        lspec.staged_hunks(d, before["names"])
+        if mode == "full"
+        else None
+    )
+finally:
+    lspec.subprocess.run = real
+print(json.dumps({"calls": calls, "memo": before, "hunks": hunks}, sort_keys=True))
+"""
+
+    def setUp(self):
+        needs_git()
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def make_repo(self, files=None):
+        d = tempfile.mkdtemp(prefix="lspec-staged-l2-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        sh("git", "init", "-q", cwd=d)
+        sh("git", "config", "user.email", "t@t", cwd=d)
+        sh("git", "config", "user.name", "t", cwd=d)
+        for name, data in (files or {}).items():
+            self.write_file(d, name, data)
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-qm", "seed", cwd=d)
+        return d
+
+    def write_file(self, d, name, data):
+        p = Path(d, name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            p.write_bytes(data)
+        else:
+            p.write_text(data, encoding="utf-8")
+
+    def merge_path(self, d):
+        return state_file(d, "merge.json")
+
+    def read_merge(self, d):
+        p = self.merge_path(d)
+        if not p.exists():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def prime(self, d):
+        """Simulate the discovery, config and HEAD-tree state earlier CLI work
+        establishes before staged queries; outside the measured warm path."""
+        head = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            lspec._config_snapshot()
+            lspec.tree_listing(d, head)
+        lspec.flush_merges()
+        return head
+
+    @contextlib.contextmanager
+    def git_spy(self):
+        calls = []
+        real = lspec.subprocess.run
+
+        def spy(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(x) for x in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(lspec.subprocess, "run", side_effect=spy):
+            yield calls
+
+    def diff_calls(self, calls):
+        return [c for c in calls if "diff" in c]
+
+    def query(self, d, requested=None, forget=True):
+        with contextlib.chdir(d):
+            if forget:
+                lspec.forget_history()
+            with self.git_spy() as calls:
+                memo = lspec._staged_query(d)
+                names = list(memo["names"])
+                patch = memo["patch"]
+                renames = dict(memo.get("renames", {}))
+                paths = names if requested is None else list(requested)
+                hunks = lspec.staged_hunks(d, paths)
+            lspec.flush_merges()
+        return {
+            "names": names,
+            "patch": patch,
+            "renames": renames,
+            "hunks": hunks,
+        }, calls
+
+    def baseline(self, d):
+        names = [
+            n
+            for n in lspec.git(
+                "diff", "--cached", "--name-only", "-z", "HEAD", cwd=d
+            ).split("\0")
+            if n
+        ]
+        out = (
+            lspec.git(
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-color",
+                "HEAD",
+                "--",
+                *names,
+                cwd=d,
+            )
+            if names
+            else ""
+        )
+        headers = {f"diff --git a/{n} b/{n}": n for n in names}
+        hunks, current = {}, None
+        for line in out.splitlines(keepends=True):
+            if line.startswith("diff --git "):
+                current = headers.get(line.rstrip("\n"))
+                if current is not None:
+                    hunks[current] = ""
+                continue
+            if current is not None:
+                hunks[current] += line
+        for n in names:
+            if n not in hunks:
+                hunks[n] = lspec.git(
+                    "diff",
+                    "--cached",
+                    "-U0",
+                    "--no-color",
+                    "HEAD",
+                    "--",
+                    n,
+                    cwd=d,
+                )
+        return names, hunks
+
+    def assert_matches_baseline(self, result, d, requested=None):
+        names, hunks = self.baseline(d)
+        paths = names if requested is None else list(requested)
+        self.assertEqual(result["names"], names)
+        self.assertEqual(result["hunks"], {p: hunks.get(p, "") for p in paths})
+
+    def run_child(self, d, mode="full"):
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        r = subprocess.run(
+            [sys.executable, "-c", self.CHILD, root, d, mode],
+            cwd=d,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1"),
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def inject_payload(self, d, section, key, data, digest=None):
+        path = self.merge_path(d)
+        store = self.read_merge(d)
+        if digest is None:
+            digest = lspec._pdigest([key, data])
+        store.setdefault(section, {})[key] = {"data": data, "digest": digest}
+        lspec.write_json(str(path), store)
+
+    def test_cold_populates_and_warm_fresh_process_uses_no_git(self):
+        d = self.make_repo({"a.txt": "one\n", "b.txt": "two\n"})
+        self.write_file(d, "a.txt", "one\nTWO\n")
+        self.write_file(d, "added.txt", "new\n")
+        sh("git", "add", "-A", cwd=d)
+        self.prime(d)
+        cold, cold_calls = self.query(d)
+        self.assertEqual(len(self.diff_calls(cold_calls)), 1, cold_calls)
+        self.assertIn("var", [c[0] for c in cold_calls if c])
+        self.assert_matches_baseline(cold, d)
+        self.assertEqual(cold["renames"], {})
+        stored = self.read_merge(d)
+        self.assertEqual(len(stored.get("staged_diffs", {})), 1)
+        self.assertEqual(len(stored.get("git_attr_paths", {})), 1)
+        warm = self.run_child(d)
+        self.assertEqual(warm["calls"], [])
+        self.assertEqual(warm["memo"]["names"], cold["names"])
+        self.assertEqual(warm["memo"]["patch"], cold["patch"])
+        self.assertEqual(warm["memo"]["renames"], {})
+        self.assertEqual(
+            warm["hunks"], {p: cold["hunks"].get(p, "") for p in cold["names"]}
+        )
+        rd = self.make_repo({"old.txt": "alpha\nbeta\n"})
+        os.rename(Path(rd, "old.txt"), Path(rd, "new.txt"))
+        sh("git", "add", "-A", cwd=rd)
+        self.prime(rd)
+        renamed, _ = self.query(rd)
+        self.assertTrue(renamed["renames"])
+        warm_rename = self.run_child(rd, mode="memo")
+        self.assertEqual(warm_rename["calls"], [])
+        self.assertEqual(warm_rename["memo"]["names"], renamed["names"])
+        self.assertEqual(warm_rename["memo"]["patch"], renamed["patch"])
+        self.assertEqual(warm_rename["memo"]["renames"], renamed["renames"])
+
+    def test_index_restage_and_head_change_use_distinct_resolved_keys(self):
+        d = self.make_repo({"a.txt": "one\n", "b.txt": "two\n"})
+        self.write_file(d, "a.txt", "two-a\n")
+        sh("git", "add", "a.txt", cwd=d)
+        head1 = self.prime(d)
+        first, calls1 = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls1)), 1, calls1)
+        stored = self.read_merge(d)
+        keys1 = list(stored.get("staged_diffs", {}))
+        self.assertEqual(len(keys1), 1, keys1)
+        parts = keys1[0].split("\0")
+        self.assertIn(head1, parts)
+        self.assertNotIn("HEAD", parts)
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        self.assertNotIn(branch, parts)
+        self.assertTrue(any(p.startswith("content:") for p in parts))
+        self.assertFalse(any(p.startswith("stat:") for p in parts))
+        self.write_file(d, "a.txt", "changed content longer\n")
+        sh("git", "add", "a.txt", cwd=d)
+        second, calls2 = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls2)), 1, calls2)
+        self.assert_matches_baseline(second, d)
+        self.assertNotEqual(first["hunks"]["a.txt"], second["hunks"]["a.txt"])
+        keys2 = list(self.read_merge(d).get("staged_diffs", {}))
+        self.assertEqual(len(keys2), 2, keys2)
+        self.assertEqual(len(set(keys2)), 2)
+        sh("git", "commit", "-qm", "second", cwd=d)
+        head2 = self.prime(d)
+        self.assertNotEqual(head1, head2)
+        third, calls3 = self.query(d, requested=["a.txt"])
+        self.assertEqual(len(self.diff_calls(calls3)), 1, calls3)
+        self.assertEqual(third["names"], [])
+        self.assertEqual(third["hunks"], {"a.txt": ""})
+        keys3 = list(self.read_merge(d).get("staged_diffs", {}))
+        self.assertEqual(len(keys3), 3, keys3)
+        head2_keys = [k for k in keys3 if head2 in k.split("\0")]
+        self.assertEqual(len(head2_keys), 1)
+        self.assertNotIn(head1, head2_keys[0].split("\0"))
+        self.assertTrue(
+            any(k.split("\0")[0] == lspec._STAGED_DIFF_SCHEMA for k in keys3)
+        )
+        self.assertTrue(
+            any(k.split("\0")[0] == lspec._STAGED_DIFF_SCHEMA for k in keys3)
+        )
+
+    def test_config_change_invalidates_and_risky_config_skips_storage(self):
+        d = self.make_repo({"old.txt": "one\ntwo\n"})
+        os.rename(Path(d, "old.txt"), Path(d, "new.txt"))
+        self.write_file(d, "new.txt", "one\nTWO\n")
+        sh("git", "add", "-A", cwd=d)
+        self.prime(d)
+        renamed, calls1 = self.query(d)
+        self.assertEqual(
+            len([c for c in self.diff_calls(calls1) if "--raw" in c]), 1, calls1
+        )
+        self.assert_matches_baseline(renamed, d)
+        sh("git", "config", "diff.renames", "false", cwd=d)
+        self.prime(d)
+        plain, calls2 = self.query(d)
+        self.assertEqual(
+            len([c for c in self.diff_calls(calls2) if "--raw" in c]), 1, calls2
+        )
+        self.assert_matches_baseline(plain, d)
+        self.assertNotEqual(plain["names"], renamed["names"])
+        attackers = [
+            ("diff-command", ("diff.lspec.command", "true")),
+            ("diff-textconv", ("diff.lspec.textconv", "true")),
+            ("diff-submodule", ("diff.submodule", "log")),
+            ("attr-tree", ("attr.tree", "HEAD")),
+        ]
+        for label, (key, value) in attackers:
+            with self.subTest(config=label):
+                rd = self.make_repo({"a.txt": "one\n"})
+                self.write_file(rd, "a.txt", "one\nTWO\n")
+                sh("git", "add", "a.txt", cwd=rd)
+                sh("git", "config", key, value, cwd=rd)
+                self.prime(rd)
+                result, calls = self.query(rd)
+                self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+                self.assert_matches_baseline(result, rd)
+                self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+        with self.subTest(config="diff-orderfile"):
+            rd = self.make_repo({"a.txt": "one\n"})
+            self.write_file(rd, "a.txt", "one\nTWO\n")
+            sh("git", "add", "a.txt", cwd=rd)
+            orderfile = Path(rd, "order.txt")
+            orderfile.write_text("a.txt\n", encoding="utf-8")
+            sh("git", "config", "diff.orderfile", str(orderfile), cwd=rd)
+            self.prime(rd)
+            result, calls = self.query(rd)
+            self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+            self.assert_matches_baseline(result, rd)
+            self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+        with self.subTest(config="diff-external"):
+            rd = self.make_repo({"a.txt": "one\n"})
+            self.write_file(rd, "a.txt", "one\nTWO\n")
+            sh("git", "add", "a.txt", cwd=rd)
+            sh("git", "config", "diff.external", "/bin/true", cwd=rd)
+            self.prime(rd)
+            with contextlib.chdir(rd):
+                self.assertIsNone(lspec._staged_diff_persistent_key(rd))
+            if os.name != "nt":
+                result, calls = self.query(rd)
+                self.assertGreaterEqual(len(self.diff_calls(calls)), 1, calls)
+                self.assertEqual(result["names"], ["a.txt"])
+                self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+
+    def test_worktree_attributes_and_index_fallback_invalidate(self):
+        d = self.make_repo({"a.txt": "one\n"})
+        self.write_file(d, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=d)
+        self.prime(d)
+        first, calls1 = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls1)), 1, calls1)
+        self.assertIn("+TWO", first["hunks"]["a.txt"])
+        self.write_file(d, ".gitattributes", "a.txt -diff\n")
+        second, calls2 = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls2)), 1, calls2)
+        self.assert_matches_baseline(second, d)
+        self.assertIn("Binary files", second["hunks"]["a.txt"])
+        self.assertNotEqual(first["hunks"]["a.txt"], second["hunks"]["a.txt"])
+        keys = list(self.read_merge(d).get("staged_diffs", {}))
+        self.assertEqual(len(keys), 2, keys)
+        self.assertEqual(len(set(keys)), 2)
+        rd = self.make_repo({".gitattributes": "a.txt -diff\n", "a.txt": "one\n"})
+        self.write_file(rd, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=rd)
+        os.remove(Path(rd, ".gitattributes"))
+        self.prime(rd)
+        absent, calls_a = self.query(rd)
+        self.assertEqual(len(self.diff_calls(calls_a)), 1, calls_a)
+        self.assert_matches_baseline(absent, rd)
+        self.assertIn("Binary files", absent["hunks"]["a.txt"])
+        self.write_file(rd, ".gitattributes", "")
+        empty, calls_e = self.query(rd)
+        self.assertEqual(len(self.diff_calls(calls_e)), 1, calls_e)
+        self.assert_matches_baseline(empty, rd)
+        self.assertIn("+TWO", empty["hunks"]["a.txt"])
+        self.assertNotEqual(empty["hunks"]["a.txt"], absent["hunks"]["a.txt"])
+        rkeys = list(self.read_merge(rd).get("staged_diffs", {}))
+        self.assertEqual(len(rkeys), 2, rkeys)
+        self.assertEqual(len(set(rkeys)), 2)
+        self.assertTrue(
+            all(k.split("\0")[0] == lspec._STAGED_DIFF_SCHEMA for k in keys + rkeys)
+        )
+
+    def test_global_attributes_change_invalidates(self):
+        d = self.make_repo({"a.txt": "one\n"})
+        self.write_file(d, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=d)
+        home = tempfile.mkdtemp()
+        xdg = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, xdg, ignore_errors=True)
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": home, "XDG_CONFIG_HOME": xdg, "USERPROFILE": home},
+            clear=False,
+        ):
+            for name in (
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_ATTR_NOSYSTEM",
+            ):
+                os.environ.pop(name, None)
+            attr = Path(xdg, "git", "attributes")
+            attr.parent.mkdir(parents=True, exist_ok=True)
+            attr.write_text("*.txt -diff\n", encoding="utf-8")
+            self.prime(d)
+            first, calls1 = self.query(d)
+            self.assertEqual(len(self.diff_calls(calls1)), 1, calls1)
+            self.assert_matches_baseline(first, d)
+            self.assertIn("Binary files", first["hunks"]["a.txt"])
+            attr.write_text("", encoding="utf-8")
+            second, calls2 = self.query(d)
+            self.assertEqual(len(self.diff_calls(calls2)), 1, calls2)
+            self.assert_matches_baseline(second, d)
+            self.assertIn("+TWO", second["hunks"]["a.txt"])
+            keys = list(self.read_merge(d).get("staged_diffs", {}))
+            self.assertEqual(len(keys), 2, keys)
+            self.assertEqual(len(set(keys)), 2)
+
+    def test_git_attr_paths_validator_and_missing_output_skips_persistence(self):
+        good = {
+            "system": "/etc/gitattributes",
+            "global": "/home/u/.config/git/attributes",
+        }
+        self.assertEqual(lspec._valid_git_attr_paths_payload(good, False), good)
+        disabled = {"system": None, "global": good["global"]}
+        self.assertIsNone(lspec._valid_git_attr_paths_payload(disabled, False))
+        self.assertEqual(lspec._valid_git_attr_paths_payload(disabled, True), disabled)
+        bad_payloads = [
+            {"system": "/etc/gitattributes"},
+            {**good, "extra": 1},
+            {"system": "relative", "global": good["global"]},
+            {"system": "/etc/x\n", "global": good["global"]},
+            {"system": "/etc/x\0", "global": good["global"]},
+            {"system": '"/etc/x"', "global": good["global"]},
+            {"system": 1, "global": good["global"]},
+            {"system": "/" + "a" * 9000, "global": good["global"]},
+        ]
+        for bad in bad_payloads:
+            self.assertIsNone(lspec._valid_git_attr_paths_payload(bad, True), bad)
+        self.assertEqual(
+            lspec._parse_git_attr_paths(
+                "GIT_ATTR_SYSTEM=/etc/gitattributes\n"
+                "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n",
+                False,
+            ),
+            good,
+        )
+        self.assertIsNone(
+            lspec._parse_git_attr_paths("GIT_ATTR_SYSTEM=/etc/gitattributes\n", False)
+        )
+        self.assertIsNone(
+            lspec._parse_git_attr_paths(
+                "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n", False
+            )
+        )
+        self.assertEqual(
+            lspec._parse_git_attr_paths(
+                "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n", True
+            ),
+            disabled,
+        )
+        d = self.make_repo({"a.txt": "one\n"})
+        self.write_file(d, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=d)
+        self.prime(d)
+        real = lspec.subprocess.run
+        calls = []
+
+        def fake(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)) and cmd[:2] == ["git", "var"]:
+                calls.append([str(x) for x in cmd[1:]])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "GIT_ATTR_SYSTEM=/etc/gitattributes\n", ""
+                )
+            if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+                calls.append([str(x) for x in cmd[1:]])
+            return real(cmd, *a, **k)
+
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            with mock.patch.object(lspec.subprocess, "run", side_effect=fake):
+                memo = lspec._staged_query(d)
+                names = list(memo["names"])
+                hunks = lspec.staged_hunks(d, names)
+            lspec.flush_merges()
+        self.assertEqual(len(self.diff_calls(calls)), 1, calls)
+        self.assertEqual(names, ["a.txt"])
+        base_names, base_hunks = self.baseline(d)
+        self.assertEqual(hunks, {p: base_hunks.get(p, "") for p in base_names})
+        stored = self.read_merge(d)
+        self.assertFalse(stored.get("staged_diffs"))
+        self.assertFalse(stored.get("git_attr_paths"))
+        rd = self.make_repo({"a.txt": "one\n"})
+        self.write_file(rd, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=rd)
+        self.prime(rd)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIT_ATTR_NOSYSTEM", None)
+            with contextlib.chdir(rd):
+                lspec.forget_history()
+                lspec._repo_facts(rd)
+                lspec._config_snapshot()
+                object_env = lspec._persistent_object_environment(rd)
+                real2 = lspec.subprocess.run
+                var_calls = []
+
+                def fake2(cmd, *a, **k):
+                    if isinstance(cmd, (list, tuple)) and cmd[:2] == [
+                        "git",
+                        "var",
+                    ]:
+                        var_calls.append([str(x) for x in cmd[1:]])
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            "GIT_ATTR_SYSTEM=/etc/gitattributes\n"
+                            "GIT_ATTR_GLOBAL=/home/u/.config/git/attributes\n",
+                            "",
+                        )
+                    return real2(cmd, *a, **k)
+
+                with mock.patch.object(lspec.subprocess, "run", side_effect=fake2):
+                    first_paths = lspec._staged_git_attr_paths(
+                        rd, object_env, "test-config-digest"
+                    )
+                    second_paths = lspec._staged_git_attr_paths(
+                        rd, object_env, "test-config-digest"
+                    )
+                lspec.flush_merges()
+        self.assertEqual(
+            first_paths,
+            ("/etc/gitattributes", "/home/u/.config/git/attributes"),
+        )
+        self.assertEqual(second_paths, first_paths)
+        self.assertEqual(len(var_calls), 1)
+
+    def test_corrupt_malformed_oversized_payloads_and_write_failures_fall_back(self):
+        d = self.make_repo({"a.txt": "one\n"})
+        self.write_file(d, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=d)
+        self.prime(d)
+        cold, _ = self.query(d)
+        self.assert_matches_baseline(cold, d)
+        stored = self.read_merge(d)
+        key, entry = next(iter(stored["staged_diffs"].items()))
+        self.assertEqual(set(entry["data"]), {"names", "patch", "renames"})
+        valid_payload = entry["data"]
+        bad_payloads = [
+            {**valid_payload, "extra": 1},
+            {"names": "a.txt", "patch": "", "renames": {}},
+            {"names": ["a\0b"], "patch": "", "renames": {}},
+            {"names": ["a.txt"], "patch": "", "renames": {"b.txt": "a.txt"}},
+            {"names": ["a.txt"], "patch": 1, "renames": {}},
+        ]
+        for bad in bad_payloads:
+            self.assertIsNone(lspec._valid_staged_diff_payload(bad), bad)
+        self.assertIsNone(
+            lspec._valid_staged_diff_payload(
+                {"names": ["a.txt"], "patch": "x" * (1024 * 1024), "renames": {}}
+            )
+        )
+        self.inject_payload(
+            d,
+            lspec._STAGED_DIFF_SECTION,
+            key,
+            bad_payloads[0],
+            digest=lspec._pdigest([key, bad_payloads[0]]),
+        )
+        malformed, calls_m = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls_m)), 1, calls_m)
+        self.assert_matches_baseline(malformed, d)
+        self.inject_payload(d, lspec._STAGED_DIFF_SECTION, key, valid_payload)
+        saved = self.read_merge(d)
+        saved["staged_diffs"][key]["digest"] = "0" * 64
+        lspec.write_json(str(self.merge_path(d)), saved)
+        digest_bad, calls_d = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls_d)), 1, calls_d)
+        self.assert_matches_baseline(digest_bad, d)
+        oversized = {
+            "names": ["a.txt"],
+            "patch": "x" * (1024 * 1024),
+            "renames": {},
+        }
+        self.inject_payload(
+            d,
+            lspec._STAGED_DIFF_SECTION,
+            key,
+            oversized,
+            digest=lspec._pdigest([key, oversized]),
+        )
+        big, calls_b = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls_b)), 1, calls_b)
+        self.assert_matches_baseline(big, d)
+        self.merge_path(d).write_text("not-json", encoding="utf-8")
+        corrupt, calls_c = self.query(d)
+        self.assertEqual(len(self.diff_calls(calls_c)), 1, calls_c)
+        self.assert_matches_baseline(corrupt, d)
+        fd = self.make_repo({"a.txt": "one\n"})
+        self.write_file(fd, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=fd)
+        self.prime(fd)
+        cache_path = str(self.merge_path(fd))
+        real_write = lspec.write_json
+
+        def fail_merge(path, data):
+            if os.path.abspath(str(path)) == os.path.abspath(cache_path):
+                raise OSError("read-only cache")
+            return real_write(path, data)
+
+        with contextlib.chdir(fd):
+            lspec.forget_history()
+            with mock.patch.object(lspec, "write_json", side_effect=fail_merge):
+                with self.git_spy() as calls_w:
+                    memo = lspec._staged_query(fd)
+                    names_w = list(memo["names"])
+                    hunks_w = lspec.staged_hunks(fd, names_w)
+                lspec.forget_history()
+                lspec.flush_merges()
+            self.assertFalse(self.read_merge(fd).get("staged_diffs"))
+            again, calls_r = self.query(fd, forget=False)
+        self.assertGreaterEqual(len(self.diff_calls(calls_w)), 1, calls_w)
+        wrote = {"names": names_w, "hunks": hunks_w}
+        self.assert_matches_baseline(wrote, fd)
+        self.assertGreaterEqual(len(self.diff_calls(calls_r)), 1, calls_r)
+        self.assertEqual(again["names"], names_w)
+        self.assertEqual(again["hunks"], hunks_w)
+        self.assert_matches_baseline(again, fd)
+
+    def test_env_guards_and_key_affecting_env(self):
+        for name, value_template in (
+            ("GIT_EXTERNAL_DIFF", "/bin/true"),
+            ("GIT_ATTR_SOURCE", "HEAD"),
+            ("GIT_CONFIG", "{repo}/.git/config"),
+        ):
+            if name == "GIT_EXTERNAL_DIFF" and os.name == "nt":
+                continue
+            with self.subTest(env=name):
+                rd = self.make_repo({"a.txt": "one\n"})
+                self.write_file(rd, "a.txt", "one\nTWO\n")
+                sh("git", "add", "a.txt", cwd=rd)
+                value = value_template.format(repo=rd)
+                with mock.patch.dict(os.environ, {name: value}, clear=False):
+                    self.prime(rd)
+                    with contextlib.chdir(rd):
+                        self.assertIsNone(lspec._staged_diff_persistent_key(rd))
+                    result, calls = self.query(rd)
+                    self.assertGreaterEqual(len(self.diff_calls(calls)), 1, calls)
+                    self.assert_matches_baseline(result, rd)
+                    self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+        for name, value in (
+            ("GIT_DIFF_OPTS", "-U3"),
+            ("GIT_ATTR_NOSYSTEM", "1"),
+        ):
+            with self.subTest(key_env=name):
+                rd = self.make_repo({"a.txt": "one\n"})
+                self.write_file(rd, "a.txt", "one\nTWO\n")
+                sh("git", "add", "a.txt", cwd=rd)
+                self.prime(rd)
+                first_r, _ = self.query(rd)
+                self.assert_matches_baseline(first_r, rd)
+                with mock.patch.dict(os.environ, {name: value}, clear=False):
+                    self.prime(rd)
+                    second_r, calls_r = self.query(rd)
+                    self.assertEqual(len(self.diff_calls(calls_r)), 1, calls_r)
+                    self.assert_matches_baseline(second_r, rd)
+                    keys = list(self.read_merge(rd).get("staged_diffs", {}))
+                    self.assertEqual(len(keys), 2, keys)
+                    self.assertEqual(len(set(keys)), 2)
+
+    def test_unmerged_index_parse_fallback_and_missing_head_skip_persistence(self):
+        d = self.make_repo({"c.txt": "base\n", "other.txt": "o\n"})
+        sh("git", "checkout", "-qb", "side", cwd=d)
+        self.write_file(d, "c.txt", "side\n")
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-qm", "side", cwd=d)
+        sh("git", "checkout", "-q", "-", cwd=d)
+        self.write_file(d, "c.txt", "mine\n")
+        sh("git", "add", "-A", cwd=d)
+        sh("git", "commit", "-qm", "mine", cwd=d)
+        self.assertNotEqual(
+            subprocess.run(
+                ["git", "merge", "side"], cwd=d, capture_output=True, text=True
+            ).returncode,
+            0,
+        )
+        self.write_file(d, "other.txt", "changed\n")
+        sh("git", "add", "other.txt", cwd=d)
+        self.prime(d)
+        with contextlib.chdir(d):
+            self.assertIsNone(lspec._staged_diff_persistent_key(d))
+        result, calls = self.query(d)
+        self.assertEqual(
+            len([c for c in self.diff_calls(calls) if "--raw" in c]), 1, calls
+        )
+        self.assert_matches_baseline(result, d)
+        self.assertFalse(self.read_merge(d).get("staged_diffs"))
+        rd = self.make_repo({"a.txt": "one\n"})
+        self.write_file(rd, "a.txt", "one\nTWO\n")
+        sh("git", "add", "a.txt", cwd=rd)
+        upd = subprocess.run(
+            ["git", "update-index", "--index-version", "4"],
+            cwd=rd,
+            capture_output=True,
+            text=True,
+        )
+        if upd.returncode:
+            self.skipTest("index version 4 unsupported")
+        sh("git", "add", "a.txt", cwd=rd)
+        self.prime(rd)
+        with contextlib.chdir(rd):
+            self.assertIsNone(lspec._staged_diff_persistent_key(rd))
+        parsed, calls_p = self.query(rd)
+        self.assertGreaterEqual(len(self.diff_calls(calls_p)), 1, calls_p)
+        self.assert_matches_baseline(parsed, rd)
+        self.assertFalse(self.read_merge(rd).get("staged_diffs"))
+        unborn = tempfile.mkdtemp(prefix="lspec-unborn-")
+        self.addCleanup(shutil.rmtree, unborn, ignore_errors=True)
+        sh("git", "init", "-q", cwd=unborn)
+        self.write_file(unborn, "a.txt", "one\n")
+        sh("git", "add", "a.txt", cwd=unborn)
+        with contextlib.chdir(unborn):
+            lspec.forget_history()
+            lspec._repo_facts(unborn)
+            lspec._config_snapshot()
+            self.assertIsNone(lspec._staged_diff_persistent_key(unborn))
+        other = tempfile.mkdtemp(prefix="lspec-other-")
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        with contextlib.chdir(other):
+            self.assertIsNone(lspec._staged_diff_persistent_key(d))
 
 
 class HtmlFilesStatusDerivation(unittest.TestCase):

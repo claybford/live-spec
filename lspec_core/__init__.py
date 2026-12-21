@@ -326,6 +326,34 @@ def _repo_env_tag():
     )
 
 
+# Raw discovery spellings whose effect is already represented by the resolved
+# root/gitdir/common paths and the exact index path. Hooks export GIT_DIR and
+# GIT_INDEX_FILE while CLI processes usually do not; normalizing only these
+# spellings lets the same tree query share one cached write-tree result.
+_WRITE_TREE_DISCOVERY_ENV = frozenset(
+    (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    )
+)
+
+
+def _write_tree_env_tag():
+    """The environment identity for persistent write-tree results: config and
+    object-override environment stays, while raw discovery spellings already
+    resolved into paths are dropped."""
+    tag = _repo_env_tag()
+    values = list(tag[: len(_DISCOVERY_ENV)])
+    for i, name in enumerate(_DISCOVERY_ENV):
+        if name in _WRITE_TREE_DISCOVERY_ENV:
+            values[i] = None
+    return tuple(values) + tuple(tag[len(_DISCOVERY_ENV) :])
+
+
 def _stat_fp(path):
     try:
         st = os.stat(path)
@@ -564,7 +592,9 @@ _IMMUTABLE_PEEL_RE = re.compile(
     r"(?:[0-9a-f]{40}|[0-9a-f]{64})(?:\^\{commit\}|\^\{tree\})"
 )
 _MERGE_BASE_MEMO = {}  # (cwd, env, args) -> (rc, stdout, stderr): full OIDs only
-_ANCESTRY_OBJECT_ENV = {}  # (cwd, env) -> persistent ancestry identity
+_ANCESTRY_OBJECT_ENV = (
+    {}
+)  # (cwd, env, shared, write_tree) -> persistent object identity
 
 _ANCESTRY_SCHEMA = "ancestry-v1"
 _ANCESTRY_LIMIT = 256
@@ -589,7 +619,7 @@ _INDEX_RAW_LIMIT = 16
 _INDEX_RAW_BYTES = 768 * 1024
 _INDEX_RAW_RAW_BYTES = 512 * 1024
 _WRITE_TREE_SECTION = "write_trees"
-_WRITE_TREE_SCHEMA = "write-tree-v2"
+_WRITE_TREE_SCHEMA = "write-tree-v3"
 _WRITE_TREE_LIMIT = 64
 _WRITE_TREE_BYTES = 1024
 
@@ -767,19 +797,22 @@ def _ancestry_object_identity(common, cwd):
     return dict(primary=primary, alternates=alternates)
 
 
-def _ancestry_object_environment(target, shared=True):
+def _ancestry_object_environment(target, shared=True, env_tag=None):
     """The identity a persistent immutable object-store answer is valid under,
     or None when it cannot be established safely. In shared scope (the default)
     the identity names only the common repository and object store, so linked
     worktrees of one repository agree while dirty worktree paths are excluded.
-    Uses only bundled repo facts, direct file reads, stat and shutil.which: the
-    ordinary cacheable path never adds a Git process."""
-    env = _repo_env_tag()
-    facts = _REPO_FACTS.get((target, env))
+    A call-specific ENV_TAG, when given, replaces the repository environment
+    identity for that cache key. Uses only bundled repo facts, direct file reads,
+    stat and shutil.which: the ordinary cacheable path never adds a Git
+    process."""
+    lookup_env = _repo_env_tag()
+    env = lookup_env if env_tag is None else env_tag
+    facts = _REPO_FACTS.get((target, lookup_env))
     if facts is None:
-        root = _ROOTS.get((target, env))
+        root = _ROOTS.get((target, lookup_env))
         if root is not None:
-            facts = _REPO_FACTS.get((os.path.abspath(root), env))
+            facts = _REPO_FACTS.get((os.path.abspath(root), lookup_env))
     if facts is None or not facts.get("object_format") or not facts.get("common"):
         return None
     if os.environ.get("GIT_NAMESPACE"):
@@ -854,23 +887,30 @@ def _ancestry_cache_key(object_env, args):
     return _persistent_merge_key(_ANCESTRY_SCHEMA, object_env, *args)
 
 
-def _persistent_object_environment(target, shared=True):
+def _persistent_object_environment(target, shared=True, write_tree=False):
     """The object-environment identity for persistently caching answers
     read or written through the current checkout's merge.json, or None when
     TARGET is not this process's cwd or the identity cannot be established
     safely. Shared scope (the default) is identical across linked worktrees of
     one repository; shared=False keeps the checkout's own git/root paths for
-    worktree-local sections such as ref reads. Reuses slice 1's identity and
-    its memo; no new Git process."""
+    worktree-local sections such as ref reads. WRITE_TREE selects the
+    write-tree identity: it keeps resolved paths and config/object identity
+    while normalizing raw discovery spellings exported by hooks. Reuses slice
+    1's identity and its memo; no new Git process."""
     target = os.path.abspath(target) if target else os.path.abspath(os.getcwd())
     if target != os.path.abspath(os.getcwd()):
         return None
     env = _repo_env_tag()
-    key = (target, env, shared)
+    key = (target, env, shared, write_tree)
     object_env = _ANCESTRY_OBJECT_ENV.get(key)
     if object_env is None:
         try:
-            object_env = _ancestry_object_environment(target, shared=shared)
+            if write_tree:
+                object_env = _ancestry_object_environment(
+                    target, shared=shared, env_tag=_write_tree_env_tag()
+                )
+            else:
+                object_env = _ancestry_object_environment(target, shared=shared)
         except Exception:
             # A cache identity must never break the query it describes.
             object_env = None
@@ -3475,7 +3515,9 @@ def write_tree_cached(target, run):
     index_path, env = key[2], key[1]
     object_env = None
     if identity is not None and index_path is not None:
-        object_env = _persistent_object_environment(target)
+        object_env = _persistent_object_environment(
+            target, shared=False, write_tree=True
+        )
         if object_env is not None:
             persisted = _cached_write_tree(object_env, index_path, identity)
             if persisted is not None:

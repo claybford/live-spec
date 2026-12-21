@@ -7612,6 +7612,51 @@ class WriteTreeMemo(unittest.TestCase):
     def count(self, calls, *prefix):
         return sum(1 for c in calls if c[: len(prefix)] == list(prefix))
 
+    def test_write_tree_env_tag_drops_only_resolved_discovery_spellings(self):
+        names = {
+            "GIT_DIR": "/x/.git",
+            "GIT_WORK_TREE": "/x",
+            "GIT_COMMON_DIR": "/x/.git",
+            "GIT_INDEX_FILE": "/x/.git/index",
+            "GIT_CEILING_DIRECTORIES": "/x",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
+        }
+        with mock.patch.dict(os.environ):
+            for name in list(names) + [
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_COUNT",
+            ]:
+                os.environ.pop(name, None)
+            base = lspec._write_tree_env_tag()
+            self.assertEqual(base, lspec._repo_env_tag())
+            for name, value in names.items():
+                with self.subTest(normalized=name):
+                    with mock.patch.dict(os.environ, {name: value}):
+                        self.assertEqual(lspec._write_tree_env_tag(), base)
+                        self.assertNotEqual(lspec._repo_env_tag(), base)
+            for name, value in (
+                ("GIT_OBJECT_DIRECTORY", "/tmp/objects"),
+                ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/tmp/alt"),
+                ("GIT_NAMESPACE", "ns"),
+                ("GIT_CONFIG_GLOBAL", "/tmp/config"),
+            ):
+                with self.subTest(preserved=name):
+                    with mock.patch.dict(os.environ, {name: value}):
+                        self.assertNotEqual(lspec._write_tree_env_tag(), base)
+            with self.subTest(preserved="GIT_CONFIG_COUNT"):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_COUNT": "1",
+                        "GIT_CONFIG_KEY_0": "core.abbrev",
+                        "GIT_CONFIG_VALUE_0": "12",
+                    },
+                ):
+                    self.assertNotEqual(lspec._write_tree_env_tag(), base)
+
     def test_unchanged_index_reuses_cached_tree_and_issues_one_write_tree(self):
         d = repo()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -7839,6 +7884,52 @@ lspec.forget_history()
 print(json.dumps(result, sort_keys=True))
 """
 
+    ENV_CHILD = r"""
+import json, os, sys
+root, repo, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, root)
+import lspec
+os.chdir(repo)
+lspec.forget_history()
+lspec._repo_facts(repo)
+calls = []
+real = lspec.subprocess.run
+def spy(cmd, *a, **k):
+    if isinstance(cmd, (list, tuple)) and cmd[:1] == ["git"]:
+        calls.append([str(x) for x in cmd[1:]])
+    return real(cmd, *a, **k)
+lspec.subprocess.run = spy
+try:
+    before = len(calls)
+    object_env = lspec._persistent_object_environment(
+        repo, shared=False, write_tree=True
+    )
+    key, fp = lspec._write_tree_key(repo)
+    key_calls = calls[before:]
+    if mode == "write":
+        tree = lspec.write_tree_cached(
+            repo, lambda: lspec.git("write-tree", cwd=repo)
+        )
+    else:
+        tree = lspec.write_tree_cached(
+            repo,
+            lambda: (_ for _ in ()).throw(AssertionError("write-tree ran")),
+        )
+finally:
+    lspec.subprocess.run = real
+lspec.flush_merges()
+print(json.dumps({
+    "tree": tree,
+    "index": key[2],
+    "identity": key[3],
+    "fp": fp,
+    "env": object_env,
+    "key_calls": key_calls,
+    "calls": calls,
+    "write_tree": sum(1 for c in calls if c[:1] == ["write-tree"]),
+}, sort_keys=True))
+"""
+
     def setUp(self):
         lspec.forget_history()
         self.addCleanup(lspec.forget_history)
@@ -7862,6 +7953,27 @@ print(json.dumps(result, sort_keys=True))
     def fresh(self, d):
         lspec.forget_history()
         lspec._repo_facts(d)
+
+    def hook_env(self, d):
+        facts = lspec._geometry_facts(lspec._git_geometry(d))
+        index = sh(
+            "git", "rev-parse", "--path-format=absolute", "--git-path", "index", cwd=d
+        ).strip()
+        return {
+            "LSPEC_HOOK_FACTS": "1",
+            "LSPEC_HOOK_ROOT": facts["root"],
+            "LSPEC_HOOK_GITDIR": facts["gitdir"],
+            "LSPEC_HOOK_SHALLOW": facts["shallow"],
+            "LSPEC_HOOK_COMMON": facts["common"],
+            "LSPEC_HOOK_OBJECT_FORMAT": facts["object_format"],
+            "LSPEC_HOOK_HOOKS": facts["hooks"],
+            "LSPEC_HOOK_HEAD": facts["head"],
+            "LSPEC_HOOK_HEAD_TREE": facts["head_tree"],
+            "LSPEC_HOOK_SHORT": facts["short"],
+            "LSPEC_HOOK_INDEX": index,
+            "GIT_DIR": facts["gitdir"],
+            "GIT_INDEX_FILE": index,
+        }
 
     def assert_index_falls_back(self, d, expected):
         with contextlib.chdir(d):
@@ -7975,6 +8087,9 @@ print(json.dumps(result, sort_keys=True))
             lspec.forget_history()
             lspec._repo_facts(d)
             object_env = lspec._persistent_object_environment(d)
+            write_tree_env = lspec._persistent_object_environment(
+                d, shared=False, write_tree=True
+            )
             key, current_fp = lspec._write_tree_key(d)
             index_path = key[2]
             self.assertEqual(current_fp, fp)
@@ -7982,7 +8097,7 @@ print(json.dumps(result, sort_keys=True))
             identity = key[3]
             self.assertTrue(identity.startswith("content:"))
             tree_key = lspec._write_tree_persistent_key(
-                object_env, index_path, identity
+                write_tree_env, index_path, identity
             )
         path = state_file(d, "merge.json")
         valid = json.loads(path.read_text(encoding="utf-8"))
@@ -8332,10 +8447,15 @@ print(json.dumps(result, sort_keys=True))
             key, fp = lspec._write_tree_key(d)
             index_path = key[2]
             object_env = lspec._persistent_object_environment(d)
+            write_tree_env = lspec._persistent_object_environment(
+                d, shared=False, write_tree=True
+            )
             raw, fp2 = lspec.index_bytes(d)
             self.assertEqual(fp, fp2)
             raw_key = lspec._index_raw_key(object_env, index_path, fp)
-            tree_key = lspec._write_tree_persistent_key(object_env, index_path, key[3])
+            tree_key = lspec._write_tree_persistent_key(
+                write_tree_env, index_path, key[3]
+            )
             lspec.forget_history()
         sentinel_key = lspec._persistent_merge_key(
             lspec._TREE_LISTING_SCHEMA, "sentinel-env", "0" * 40
@@ -8543,6 +8663,186 @@ print(json.dumps(result, sort_keys=True))
         self.assertEqual(second["write_tree"], 0)
         for field in ("tree", "raw", "listing", "digest", "empty"):
             self.assertEqual(second[field], first[field], field)
+
+    def test_write_tree_reuses_across_cli_and_hook_environments(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        root = os.path.dirname(os.path.abspath(lspec.__file__))
+        discovery = {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        }
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in discovery
+            and not k.startswith(
+                ("LSPEC_HOOK_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+            )
+        }
+        base_env.update(LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1")
+
+        def run_child(env, mode):
+            r = subprocess.run(
+                [sys.executable, "-c", self.ENV_CHILD, root, d, mode],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return json.loads(r.stdout)
+
+        cli = run_child(base_env, "write")
+        self.assertEqual(cli["write_tree"], 1, cli)
+        self.assertEqual(cli["key_calls"], [], cli)
+        self.assertTrue(lspec._FULL_OID_RE.fullmatch(cli["tree"]))
+        hook = run_child(dict(base_env, **self.hook_env(d)), "reuse")
+        self.assertEqual(hook["write_tree"], 0, hook)
+        self.assertEqual(hook["key_calls"], [], hook)
+        self.assertEqual(hook["calls"], [], hook)
+        self.assertEqual(hook["tree"], cli["tree"])
+        self.assertEqual(hook["env"], cli["env"])
+        self.assertEqual(
+            (hook["index"], hook["identity"]),
+            (cli["index"], cli["identity"]),
+        )
+
+    def test_write_tree_identity_invalidates_on_repo_objects_config_git_and_index_changes(
+        self,
+    ):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        edit(d, "motor.html", "120 kW", "105 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        with contextlib.chdir(d):
+            self.fresh(d)
+            with self.git_calls() as calls:
+                baseline = lspec.write_tree_cached(
+                    d, lambda: lspec.git("write-tree", cwd=d)
+                )
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertIsNotNone(
+                lspec._persistent_object_environment(d, shared=False, write_tree=True)
+            )
+            lspec.flush_merges()
+            lspec.forget_history()
+
+        def assert_recomputes(target, label, env=None):
+            patch = (
+                mock.patch.dict(os.environ, env) if env else contextlib.nullcontext()
+            )
+            with self.subTest(label), contextlib.chdir(target), patch:
+                self.fresh(target)
+                with self.git_calls() as calls:
+                    tree = lspec.write_tree_cached(
+                        target, lambda: lspec.git("write-tree", cwd=target)
+                    )
+                self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+                self.assertTrue(lspec._FULL_OID_RE.fullmatch(tree), tree)
+                lspec.forget_history()
+            return tree
+
+        d2 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        os.rmdir(d2)
+        shutil.copytree(d, d2, symlinks=True)
+        assert_recomputes(d2, "resolved-gitdir-common")
+
+        gitdir = Path(sh("git", "rev-parse", "--absolute-git-dir", cwd=d).strip())
+        alt_objects = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, alt_objects, ignore_errors=True)
+        shutil.rmtree(alt_objects)
+        shutil.copytree(gitdir / "objects", alt_objects, symlinks=True)
+        assert_recomputes(
+            d, "object-directory-env", {"GIT_OBJECT_DIRECTORY": alt_objects}
+        )
+        assert_recomputes(
+            d,
+            "alternate-object-directories-env",
+            {"GIT_ALTERNATE_OBJECT_DIRECTORIES": alt_objects},
+        )
+        alternates = gitdir / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            alternates.write_text(alt_objects + "\n", encoding="utf-8")
+            assert_recomputes(d, "objects-alternates-file")
+        finally:
+            alternates.unlink(missing_ok=True)
+
+        assert_recomputes(
+            d,
+            "numbered-config-env",
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.abbrev",
+                "GIT_CONFIG_VALUE_0": "12",
+            },
+        )
+        cfg = tempfile.NamedTemporaryFile("w", delete=False)
+        self.addCleanup(lambda: os.path.exists(cfg.name) and os.unlink(cfg.name))
+        cfg.write("[core]\n\tabbrev = 12\n")
+        cfg.close()
+        assert_recomputes(d, "global-config-env", {"GIT_CONFIG_GLOBAL": cfg.name})
+
+        with self.subTest("git-binary-identity"), contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            with mock.patch.object(lspec.shutil, "which", return_value=sys.executable):
+                with self.git_calls() as calls:
+                    tree = lspec.write_tree_cached(
+                        d, lambda: lspec.git("write-tree", cwd=d)
+                    )
+            self.assertEqual(self.count(calls, "write-tree"), 1, calls)
+            self.assertTrue(lspec._FULL_OID_RE.fullmatch(tree), tree)
+            lspec.forget_history()
+
+        with self.subTest("object-format-identity"), contextlib.chdir(d):
+            lspec.forget_history()
+            lspec._repo_facts(d)
+            env_key = (os.path.abspath(d), lspec._repo_env_tag())
+            facts = lspec._REPO_FACTS[env_key]
+            with self.git_calls() as calls:
+                sha1_env = lspec._persistent_object_environment(
+                    d, shared=False, write_tree=True
+                )
+                try:
+                    lspec._REPO_FACTS[env_key] = dict(facts, object_format="sha256")
+                    lspec._ANCESTRY_OBJECT_ENV.clear()
+                    sha256_env = lspec._persistent_object_environment(
+                        d, shared=False, write_tree=True
+                    )
+                finally:
+                    lspec._REPO_FACTS[env_key] = facts
+                    lspec._ANCESTRY_OBJECT_ENV.clear()
+            self.assertEqual(calls, [])
+            self.assertIsNotNone(sha1_env)
+            self.assertIsNotNone(sha256_env)
+            self.assertNotEqual(sha1_env, sha256_env)
+            lspec.forget_history()
+
+        alternate_index = gitdir / "alternate-index"
+        alternate_index.write_bytes((gitdir / "index").read_bytes())
+        assert_recomputes(
+            d, "alternate-index-path", {"GIT_INDEX_FILE": str(alternate_index)}
+        )
+
+        edit(d, "motor.html", "105 kW", "115 kW")
+        sh("git", "add", "motor.html", cwd=d)
+        changed = assert_recomputes(d, "changed-index-content")
+        self.assertNotEqual(changed, baseline)
 
 
 class IndexDirectParsing(unittest.TestCase):
@@ -27604,6 +27904,9 @@ print(json.dumps({"calls": calls, "result": result, "env": lspec._persistent_obj
                 lspec.forget_history()
                 lspec._repo_facts(dd)
                 object_env = lspec._persistent_object_environment(dd)
+                write_tree_env = lspec._persistent_object_environment(
+                    dd, shared=False, write_tree=True
+                )
                 with self.spy_calls() as calls:
                     tree = lspec.write_tree_cached(
                         dd, lambda: lspec.git("write-tree", cwd=dd)
@@ -27613,7 +27916,7 @@ print(json.dumps({"calls": calls, "result": result, "env": lspec._persistent_obj
                 index_path = key[2]
                 raw_key = lspec._index_raw_key(object_env, index_path, fp)
                 tree_key = lspec._write_tree_persistent_key(
-                    object_env, index_path, key[3]
+                    write_tree_env, index_path, key[3]
                 )
                 lspec.forget_history()
                 return calls, listing, tree, (raw_key, tree_key)

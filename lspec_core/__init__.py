@@ -399,13 +399,36 @@ _DISCOVERY_ENV = (
 )
 
 
+_DISCOVERY_CONFIG_COUNT = _DISCOVERY_ENV.index("GIT_CONFIG_COUNT")
+_ENV_MAPPING_TYPE = type(os.environ)
+_ENV_MAPPING_KEYS = (
+    tuple(os.environ.encodekey(name) for name in _DISCOVERY_ENV)
+    if hasattr(os.environ, "_data")
+    and hasattr(os.environ, "encodekey")
+    and hasattr(os.environ, "decodevalue")
+    else None
+)
+_ENV_MAPPING_DECODE = os.environ.decodevalue if _ENV_MAPPING_KEYS is not None else None
+
+
 def _repo_env_tag():
     """The environment Git discovery and config reads depend on, including any
     numbered command config. Git reads exactly GIT_CONFIG_COUNT pairs. Avoid
-    enumerating unrelated variables on every repo_root() call."""
+    enumerating unrelated variables on every repo_root() call. The standard
+    os.environ mapping stores encoded names and values in _data; read the
+    declared names there when the mapping is unchanged, preserving the public
+    .get path for tests or embedders that supply another mapping."""
     env = os.environ
-    values = tuple(map(env.get, _DISCOVERY_ENV))
-    count = env.get("GIT_CONFIG_COUNT")
+    if type(env) is _ENV_MAPPING_TYPE and _ENV_MAPPING_KEYS is not None:
+        data = env._data
+        decode = _ENV_MAPPING_DECODE
+        values = tuple(
+            None if raw is None else decode(raw)
+            for raw in map(data.get, _ENV_MAPPING_KEYS)
+        )
+    else:
+        values = tuple(map(env.get, _DISCOVERY_ENV))
+    count = values[_DISCOVERY_CONFIG_COUNT]
     if not count:
         return values
     if count.isdecimal() and len(count) < 10 and int(count) <= len(env):
@@ -931,11 +954,32 @@ def _ancestry_object_identity(common, cwd):
     return dict(primary=primary, alternates=alternates)
 
 
+_GIT_IDENTITIES = {}  # (path, stat key) -> content identity
+
+
+def _write_tree_stat_key(st):
+    # Windows fstat and os.stat can report different ctime values for the
+    # same unchanged file; dev/ino/size/mtime still identify the file and
+    # change on replacement or modification.
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _write_tree_git_identity(path):
     """Content identity for the resolved Git binary, unifying symlinks,
     hardlinks and byte-identical copies from one install while changing when
     the binary content changes. A read race or unreadable file falls back to
-    path plus stat, so unrelated binaries cannot share an identity."""
+    path plus stat, so unrelated binaries cannot share an identity. A stable
+    content result is memoized per process under the path and its stat key,
+    so repeated calls in one invocation do not rehash the same binary while a
+    replacement or modification misses and rehashes; failures are not cached."""
+    try:
+        initial = os.stat(path)
+    except OSError:
+        return ("path", path, _stat_fp(path))
+    key = (path, _write_tree_stat_key(initial))
+    cached = _GIT_IDENTITIES.get(key)
+    if cached is not None:
+        return cached
     try:
         with open(path, "rb") as f:
             before = os.fstat(f.fileno())
@@ -952,19 +996,15 @@ def _write_tree_git_identity(path):
     except OSError:
         return ("path", path, _stat_fp(path))
 
-    def stat_key(st):
-        # Windows fstat and os.stat can report different ctime values for the
-        # same unchanged file; dev/ino/size/mtime still identify the file and
-        # change on replacement or modification.
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-
     if (
-        stat_key(before) != stat_key(after)
-        or stat_key(current) != stat_key(before)
+        _write_tree_stat_key(before) != _write_tree_stat_key(after)
+        or _write_tree_stat_key(current) != _write_tree_stat_key(before)
         or total != before.st_size
     ):
         return ("path", path, _stat_fp(path))
-    return ("content", total, digest.hexdigest())
+    identity = ("content", total, digest.hexdigest())
+    _GIT_IDENTITIES[(path, _write_tree_stat_key(before))] = identity
+    return identity
 
 
 def _ancestry_object_environment(target, shared=True, env_tag=None, write_tree=False):
@@ -2752,31 +2792,52 @@ def parsed_blob(root, oid, path, keep=False):
 
 _HEADS = {}  # (root, repository env) -> (ref-file fingerprint, sha)
 _HEAD_TREES = {}  # (root, repository env) -> (ref-file fingerprint, tree)
+_HEAD_FILES = {}  # HEAD file path -> (stat fingerprint, stripped text)
+_COMMON_DIR_MEMO = {}  # gitdir -> (commondir marker stat fingerprint, common dir)
 
 
 def _common_dir_for_git_dir(gitdir):
     """The common git dir for GITDIR. A linked worktree names it in its
     `commondir` file; a plain repository is its own. GIT_COMMON_DIR overrides
-    it, as Git's own resolution does."""
+    it, as Git's own resolution does. The marker read is memoized per process
+    under its stat fingerprint, so an unchanged worktree avoids reopening it
+    while a changed marker misses and is read again."""
     override = os.environ.get("GIT_COMMON_DIR")
     if override:
         return os.path.abspath(override)
     marker = os.path.join(gitdir, "commondir")
-    if os.path.isfile(marker):
+    marker_fp = _stat_fp(marker)
+    cached = _COMMON_DIR_MEMO.get(gitdir)
+    if cached is not None and cached[0] == marker_fp:
+        return cached[1]
+    common = gitdir
+    if marker_fp is not None and os.path.isfile(marker):
         with open(marker, encoding="utf-8") as f:
             target = f.read().strip()
         if target:
-            return os.path.abspath(os.path.join(gitdir, target))
-    return gitdir
+            common = os.path.abspath(os.path.join(gitdir, target))
+    _COMMON_DIR_MEMO[gitdir] = (marker_fp, common)
+    return common
 
 
 def _head_fingerprint(gitdir):
     """What git rewrites when HEAD moves: HEAD's own text (per worktree), plus
     the stats of the ref and packed-refs files it names (missing files are part
     of the print). A linked worktree keeps HEAD in its own git dir but the
-    branch ref it names in the shared common dir."""
-    with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as f:
-        head = f.read().strip()
+    branch ref it names in the shared common dir. HEAD's small text is cached
+    under its stat fingerprint so repeated checks skip reopening an unchanged
+    file while a rewritten HEAD re-reads it."""
+    head_path = os.path.join(gitdir, "HEAD")
+    head_fp = _stat_fp(head_path)
+    cached = _HEAD_FILES.get(head_path)
+    if head_fp is not None and cached is not None and cached[0] == head_fp:
+        head = cached[1]
+    else:
+        with open(head_path, encoding="utf-8") as f:
+            head = f.read().strip()
+        after = _stat_fp(head_path)
+        if head_fp is not None and after == head_fp:
+            _HEAD_FILES[head_path] = (head_fp, head)
     common = _common_dir_for_git_dir(gitdir)
     watched = [os.path.join(common, "packed-refs")]
     if head.startswith("ref: "):
@@ -3032,17 +3093,23 @@ def head_commit(root):
     bundled repository facts while the files git writes on every ref update
     (HEAD, its branch ref, packed-refs) are unchanged; otherwise resolved by
     git once per process as before, so a memo lookup costs a few stats rather
-    than a subprocess."""
+    than a subprocess. The cached git dir and HEAD text keep repeated calls in
+    one invocation from repeating the same stats and file open; a ref/HEAD
+    rewrite still changes the fingerprint and refreshes the answer."""
     env = _repo_env_tag()
-    key = (root if root is not None else os.getcwd(), env)
+    base = root if root is not None else os.getcwd()
+    key = (base, env)
+    target = os.path.abspath(root) if root else base
     try:
-        fp = _head_fingerprint(git_dir_for(root))
+        gitdir = _GITDIRS.get((target, env))
+        if gitdir is None:
+            gitdir = git_dir_for(root)
+        fp = _head_fingerprint(gitdir)
     except (OSError, RuntimeError):
         return commit_sha("HEAD", root, _resolve=True)
     cached = _HEADS.get(key)
     if cached and cached[0] == fp:
         return cached[1]
-    target = os.path.abspath(root) if root else os.getcwd()
     facts = _REPO_FACTS.get((target, env))
     if facts is not None and facts.get("head_fp") == fp and facts.get("head"):
         sha = facts["head"]
@@ -24225,6 +24292,9 @@ _DISCOVERY_MEMOS = [
     _SHALLOW,
     _HEADS,
     _HEAD_TREES,
+    _HEAD_FILES,
+    _COMMON_DIR_MEMO,
+    _GIT_IDENTITIES,
     _SHORT_HEADS,
     _OBJECT_EXISTS,
     _OBJECT_RESOLUTIONS,

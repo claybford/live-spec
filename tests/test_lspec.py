@@ -7884,6 +7884,156 @@ class WriteTreeMemo(unittest.TestCase):
                 self.assertEqual(self.count(calls, "write-tree"), 0)
 
 
+class ProcessMicroCaches(unittest.TestCase):
+    """Per-process identity, HEAD and environment memoization preserves exact
+    answers and fallback behavior while skipping repeated work in one invocation;
+    stat, ref/HEAD, environment and explicit-forget changes all refresh it."""
+
+    def setUp(self):
+        lspec.forget_history()
+        self.addCleanup(lspec.forget_history)
+
+    def test_write_tree_git_identity_memo_hit_and_invalidation(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "git.EXE")
+        first_bytes = b"fake git A\n"
+        second_bytes = b"fake git B\n"
+        Path(path).write_bytes(first_bytes)
+        first = ("content", len(first_bytes), hashlib.sha256(first_bytes).hexdigest())
+        self.assertEqual(lspec._write_tree_git_identity(path), first)
+        with mock.patch("builtins.open", side_effect=AssertionError("reopened")):
+            self.assertEqual(lspec._write_tree_git_identity(path), first)
+
+        Path(path).write_bytes(second_bytes)
+        second = (
+            "content",
+            len(second_bytes),
+            hashlib.sha256(second_bytes).hexdigest(),
+        )
+        self.assertEqual(lspec._write_tree_git_identity(path), second)
+        self.assertNotEqual(second, first)
+
+        replacement = os.path.join(tmp, "replacement")
+        third_bytes = b"fake git C\n"
+        Path(replacement).write_bytes(third_bytes)
+        before = os.stat(path)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(replacement, path)
+        third = (
+            "content",
+            len(third_bytes),
+            hashlib.sha256(third_bytes).hexdigest(),
+        )
+        self.assertEqual(lspec._write_tree_git_identity(path), third)
+        self.assertNotEqual(third, second)
+
+        # Same-size, same-mtime in-place rewrites are stat-identical; the
+        # existing invalidation boundary (forget_history) re-reads the content.
+        before = os.stat(path)
+        Path(path).write_bytes(second_bytes)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        lspec.forget_history()
+        self.assertEqual(lspec._write_tree_git_identity(path), second)
+
+    def test_write_tree_git_identity_fallback_is_not_cached(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "git")
+        payload = b"fake git binary\n"
+        Path(path).write_bytes(payload)
+        expected = ("content", len(payload), hashlib.sha256(payload).hexdigest())
+        with mock.patch("builtins.open", side_effect=OSError("unreadable")):
+            fallback = lspec._write_tree_git_identity(path)
+        self.assertEqual(fallback[0], "path")
+        self.assertNotEqual(fallback, expected)
+        self.assertEqual(lspec._write_tree_git_identity(path), expected)
+
+    def test_head_commit_memo_reuses_and_tracks_head_ref_and_branch_moves(self):
+        d = repo()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        first = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+        branch = sh("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=d).strip()
+        with contextlib.chdir(d):
+            lspec.forget_history()
+            self.assertEqual(lspec.head_commit(d), first)
+            with mock.patch(
+                "builtins.open", side_effect=AssertionError("reopened")
+            ), mock.patch.object(
+                lspec.subprocess, "run", side_effect=AssertionError("git ran")
+            ):
+                self.assertEqual(lspec.head_commit(d), first)
+
+            edit(d, "motor.html", "120 kW", "105 kW")
+            commit(d, "docs: advance branch")
+            second = sh("git", "rev-parse", "HEAD", cwd=d).strip()
+            self.assertNotEqual(second, first)
+            self.assertEqual(lspec.head_commit(d), second)
+            with mock.patch(
+                "builtins.open", side_effect=AssertionError("reopened")
+            ), mock.patch.object(
+                lspec.subprocess, "run", side_effect=AssertionError("git ran")
+            ):
+                self.assertEqual(lspec.head_commit(d), second)
+
+            sh("git", "branch", "side", first, cwd=d)
+            sh("git", "checkout", "-q", "side", cwd=d)
+            self.assertEqual(lspec.head_commit(d), first)
+            sh("git", "update-ref", f"refs/heads/side", second, cwd=d)
+            self.assertEqual(lspec.head_commit(d), second)
+            sh("git", "checkout", "-q", branch, cwd=d)
+            self.assertEqual(lspec.head_commit(d), second)
+
+            lspec.forget_discovery()
+            self.assertEqual(lspec._HEAD_FILES, {})
+            self.assertEqual(lspec._COMMON_DIR_MEMO, {})
+            self.assertEqual(lspec.head_commit(d), second)
+
+    def test_env_tag_sees_same_length_environment_changes_in_process(self):
+        with mock.patch.dict(os.environ):
+            for name in (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+            ):
+                os.environ.pop(name, None)
+            base = lspec._repo_env_tag()
+            self.assertEqual(lspec._repo_env_tag(), base)
+            os.environ["GIT_DIR"] = "/one"
+            one = lspec._repo_env_tag()
+            self.assertNotEqual(one, base)
+            os.environ["GIT_DIR"] = "/two"
+            self.assertNotEqual(lspec._repo_env_tag(), one)
+            os.environ["GIT_DIR"] = "/two"
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "core.abbrev"
+            os.environ["GIT_CONFIG_VALUE_0"] = "12"
+            numbered = lspec._repo_env_tag()
+            os.environ["GIT_CONFIG_VALUE_0"] = "13"
+            self.assertNotEqual(lspec._repo_env_tag(), numbered)
+
+    def test_repo_root_recomputes_when_repository_environment_changes(self):
+        d1, d2 = repo(), repo()
+        self.addCleanup(shutil.rmtree, d1, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        with contextlib.chdir(d1), mock.patch.dict(os.environ):
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+                os.environ.pop(name, None)
+            lspec.forget_discovery()
+            self.assertEqual(lspec.repo_root(), d1)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_DIR": os.path.join(d2, ".git"),
+                    "GIT_WORK_TREE": d2,
+                },
+            ):
+                self.assertEqual(lspec.repo_root(), d2)
+
+
 class IndexAndWriteTreePersistence(unittest.TestCase):
     """Fingerprinted index listings and successful write-tree results persist
     in merge.json across fresh processes under a complete object environment
@@ -30580,6 +30730,9 @@ class MemoRegistries(unittest.TestCase):
             "_SHALLOW",
             "_HEADS",
             "_HEAD_TREES",
+            "_HEAD_FILES",
+            "_COMMON_DIR_MEMO",
+            "_GIT_IDENTITIES",
             "_SHORT_HEADS",
             "_OBJECT_EXISTS",
             "_OBJECT_RESOLUTIONS",

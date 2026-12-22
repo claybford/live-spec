@@ -25626,16 +25626,74 @@ def cmd_board(args):
     return 2
 
 
-def main(argv):
-    configure_output_encoding()
-    configure_native_git()
-    # Each CLI invocation is its own logical process; tests and embedders may
-    # call main() repeatedly in one interpreter after editing the checkout.
-    forget_status()
-    if _trace_enabled():
-        _trace_install()  # opt-in; never installed on an ordinary run
+class _LazyParseFallback(Exception):
+    """The lazy parser could not finish; the full parser re-parses for exact
+    errors and usage."""
+
+
+class _LazyArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _LazyParseFallback(message)
+
+
+_CLI_VERBS = (
+    "start",
+    "reconcile",
+    "finish",
+    "check",
+    "hook",
+    "announce",
+    "submit",
+    "land",
+    "claim",
+    "board",
+    "session",
+    "verify-integration",
+    "verify",
+    "show",
+    "neighbors",
+    "impact",
+    "fan-in",
+    "mv",
+    "import",
+    "graduate",
+    "export",
+    "find",
+    "serve",
+    "pick",
+    "copy",
+    "review",
+)
+
+
+def _cli_verb(argv):
+    """Return the verb of a normal single-verb invocation, or None when the
+    full parser is required: help, no command, unknown or abbreviated options,
+    an unknown verb, or anything else the small scanner leaves to argparse."""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help", "--"):
+            return None
+        if arg in ("--main", "--color"):
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                return None
+            i += 2
+        elif arg.startswith("--main=") or arg.startswith("--color="):
+            i += 1
+        elif arg.startswith("-"):
+            return None
+        else:
+            return arg if arg in _CLI_VERBS else None
+    return None
+
+
+def _cli_parser(only=None):
+    """Build the command parser. only=None registers every verb for complete
+    help and errors; only=VERB builds just that verb's subparser and epilog."""
     raw = argparse.RawDescriptionHelpFormatter
-    ap = argparse.ArgumentParser(
+    parser_class = argparse.ArgumentParser if only is None else _LazyArgumentParser
+    ap = parser_class(
         prog="lspec",
         formatter_class=raw,
         epilog=HELP["lspec"],
@@ -25664,475 +25722,520 @@ def main(argv):
             help="main spec (same as the global --main)",
         )
 
-    s = sub.add_parser(
-        "start",
-        help="open or report the request; list what to read",
-        formatter_class=raw,
-        epilog=HELP["start"] % (WORDS_MARK, RESUME_MAX_LINES),
-    )
-    s.add_argument("main_pos", nargs="?", metavar="MAIN")
-    add_main(s)
-    s.add_argument(
-        "--resume",
-        metavar="COMMIT",
-        help="follow-up in the same conversation: the handoff commit finish printed",
-    )
-    mode = s.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--solo",
-        action="store_true",
-        default=None,
-        help="declare you are the only writer across all clones for this request; use the local board offline",
-    )
-    mode.add_argument(
-        "--shared",
-        dest="solo",
-        action="store_false",
-        default=None,
-        help="resume remote coordination for this request",
-    )
-    s.add_argument(
-        "--adopt",
-        action="store_true",
-        help="continue a request another session left open, as this session",
-    )
-    s.add_argument(
-        "--reason", metavar="TEXT", help="with --adopt: why, quoted (the user's say-so)"
-    )
-    g = sub.add_parser(
-        "reconcile",
-        help="the commit gate: checklist, answers, receipt",
-        formatter_class=raw,
-        epilog=HELP["reconcile"] % SUBJECT_MAX,
-    )
-    g.add_argument("main_pos", nargs="?", metavar="MAIN")
-    add_main(g)
-    g.add_argument("--subject", help="the commit subject: one typed transition line")
-    g.add_argument(
-        "--assess",
-        metavar="ID",
-        help="include a claimed, pending merge assessment even when its evidence is unchanged",
-    )
-    g.add_argument("--body", help="commit body (review and seed assessments)")
-    g.add_argument(
-        "--next", action="store_true", help="show one open judgment item and its token"
-    )
-    g.add_argument(
-        "--tick",
-        metavar="TOKEN",
-        help="answer the item whose token this is, then show the next open one",
-    )
-    g.add_argument("--answer", help="the answer (see --next for the legal answers)")
-    g.add_argument(
-        "--ref", metavar="ID", help="the row or watch entry the answer names"
-    )
-    g.add_argument("--reason", metavar="TEXT", help="the reason, quoted")
-    f = sub.add_parser(
-        "finish",
-        help="hand off: clean tree, request summary, close the request",
-        formatter_class=raw,
-        epilog=HELP["finish"],
-    )
-    f.add_argument("main_pos", nargs="?", metavar="MAIN")
-    f.add_argument(
-        "--blocked",
-        metavar="REASON",
-        help="end with a blocked handoff naming what waits",
-    )
-    add_main(f)
-    c = sub.add_parser(
-        "check",
-        help="validator: structure, neighborhoods, --clean",
-        formatter_class=raw,
-        epilog=HELP["check"],
-    )
-    c.add_argument("main_pos", nargs="?", metavar="MAIN")
-    add_main(c)
-    c.add_argument("--diff", metavar="BASE")
-    c.add_argument("--neighborhood", metavar="TARGET")
-    c.add_argument(
-        "--template",
-        action="store_true",
-        help="validate a template: skip the unresolved-marker gate "
-        "(instance readiness is the default)",
-    )
-    c.add_argument(
-        "--staged",
-        action="store_true",
-        help="evaluate the candidate commit (the index), not the working tree",
-    )
-    c.add_argument(
-        "--clean",
-        action="store_true",
-        help="list staged/unstaged/untracked files repo-wide; nonzero while any remain",
-    )
-    c.add_argument("--finish-receipt", action="store_true", help=argparse.SUPPRESS)
-    c.add_argument("--commit-msg", dest="commit_msg", help=argparse.SUPPRESS)
-    h = sub.add_parser(
-        "hook",
-        help="run by the installed git hooks",
-        formatter_class=raw,
-        epilog=HELP["hook"],
-    )
-    h.add_argument(
-        "which",
-        choices=["pre-commit", "prepare-commit-msg", "commit-msg", "pre-receive"],
-    )
-    h.add_argument("msg", nargs="?")
-    h.add_argument("source", nargs="*")
-    an = sub.add_parser(
-        "announce",
-        help="announce ordinary work before editing: advisory, visible to other sessions",
-    )
-    an.add_argument("--intent", required=True)
-    an.add_argument(
-        "--scope", required=True, action="append", metavar="PATH[#ID][,...]"
-    )
-    an.add_argument(
-        "--done",
-        required=True,
-        metavar="TEXT",
-        help="the condition that makes the work finished",
-    )
-    an.add_argument(
-        "--target",
-        metavar="REMOTE/BRANCH",
-        help="where the work will land (default: the default target)",
-    )
-    add_main(an)
-    sm = sub.add_parser(
-        "submit",
-        help="finish a task at HEAD, push its branch for integration, record the submission",
-    )
-    sm.add_argument("task")
-    sm.add_argument("--remote")
-    sm.add_argument("--branch")
-    sm.add_argument("--target", metavar="REMOTE/BRANCH")
-    sm.add_argument(
-        "--no-push", action="store_true", help="record a submission already pushed"
-    )
-    sm.add_argument("--evidence", default="", help="e.g. the pull request's address")
-    add_main(sm)
-    ld = sub.add_parser(
-        "land", help="record that a task's work is in the target, by any merge method"
-    )
-    ld.add_argument("task")
-    ld.add_argument("--target", metavar="REMOTE/BRANCH")
-    ld.add_argument(
-        "--record",
-        action="store_true",
-        help="prepare the landing record a squash or rebase owes",
-    )
-    ld.add_argument(
-        "--archive",
-        metavar="REVIEW_COMMIT",
-        help="stage the durable landing receipt for a PR that rewrites commits",
-    )
-    ld.add_argument(
-        "--submission",
-        help="reviewed submission revision, required when recovering without a board row",
-    )
-    ld.add_argument(
-        "--at", help="actual last landed commit from the host or maintainer"
-    )
-    ld.add_argument(
-        "--before", help="target commit immediately before this submission landed"
-    )
-    ld.add_argument("--method", choices=("squash", "rebase"))
-    ld.add_argument(
-        "--evidence",
-        help="PR URL or specific maintainer record identifying this integration",
-    )
-    add_main(ld)
-    cl = sub.add_parser(
-        "claim",
-        help="claim a repair (an inherited merge obligation or an owed review) on the board",
-    )
-    cl.add_argument("obligation")
-    cl.add_argument("--intent", required=True)
-    cl.add_argument("--done", required=True)
-    cl.add_argument(
-        "--kind",
-        choices=["relationship", "derived-view", "review", "disposition"],
-        help="select the obligation when a merge assessment and a typed review share an ID",
-    )
-    cl.add_argument("--takeover", action="store_true")
-    cl.add_argument("--gen", type=int)
-    add_main(cl)
-    bd = sub.add_parser(
-        "board",
-        help="the coordination board: report | rules | check | wait | state",
-        epilog=PAR_OFFLINE,
-    )
-    bd.add_argument(
-        "action", nargs="?", choices=["report", "rules", "check", "wait", "state"]
-    )
-    bd.add_argument("task", nargs="?")
-    bd.add_argument("state", nargs="?", choices=sorted(PAR_NEXT))
-    bd.add_argument("--gen", type=int)
-    bd.add_argument("--commit")
-    bd.add_argument("--target")
-    bd.add_argument("--evidence", default="")
-    bd.add_argument("--timeout", type=float, default=300)
-    bd.add_argument("--interval", type=float, default=10)
-    add_main(bd)
-    se = sub.add_parser(
-        "session",
-        help="opt-in session brief: open | show | note | clear | link | sync",
-        formatter_class=raw,
-        epilog=HELP["session"],
-    )
-    se.add_argument("action", choices=["open", "show", "note", "clear", "link", "sync"])
-    se.add_argument("path", nargs="?", help="for link: the participating repository")
-    se.add_argument("--intent", metavar="TEXT", help="open: what this work is for")
-    se.add_argument(
-        "--done", metavar="TEXT", help="open: the condition that makes it finished"
-    )
-    se.add_argument("--next", metavar="TEXT", help="the one next action to resume")
-    se.add_argument(
-        "--repo",
-        action="append",
-        metavar="PATH[=ROLE]",
-        help="a participating repository",
-    )
-    se.add_argument(
-        "--pending", metavar="TEXT", help="note: a provisional interpretation"
-    )
-    se.add_argument(
-        "--destination", metavar="REPO#ANCHOR", help="where that interpretation belongs"
-    )
-    se.add_argument("--resolves", metavar="CONDITION", help="what settles it")
-    se.add_argument("--change", metavar="PATH", help="note: a path and its state")
-    se.add_argument("--state", choices=SESSION_STATES)
-    se.add_argument("--owner", choices=SESSION_OWNERS)
-    se.add_argument(
-        "--refresh", action="store_true", help="re-derive bases and import settings"
-    )
-    se.add_argument("--json", action="store_true", help="show: the raw brief")
-    se.add_argument(
-        "--adopt",
-        action="store_true",
-        help="show: read another session's brief explicitly, read-only",
-    )
-    add_main(se)
-    vi = sub.add_parser(
-        "verify-integration",
-        help="check a PR candidate against the current target before landing",
-    )
-    vi.add_argument("submission", metavar="SUBMISSION")
-    vi.add_argument("candidate", metavar="CANDIDATE")
-    vi.add_argument("--target", required=True, metavar="REMOTE/BRANCH")
-    add_main(vi)
-    vf = sub.add_parser(
-        "verify", help="check commits as landings, from the commits alone"
-    )
-    vf.add_argument("rev")
-    vf.add_argument("--since")
-    add_main(vf)
-    sh = sub.add_parser("show", help="print an element, a file whole, or --graph")
-    sh.add_argument(
-        "target",
-        nargs="?",
-        help="path#id for an element; a bare path delivers the file whole; omit with --graph",
-    )
-    add_main(sh)
-    sh.add_argument("--text", action="store_true")
-    sh.add_argument("--graph", action="store_true")
-    n = sub.add_parser(
-        "neighbors", help="one claim's neighborhood: edges, dependents, owed reviews"
-    )
-    n.add_argument("target")
-    add_main(n)
-    n.add_argument(
-        "--whole-file", action="store_true", help="allow file-wide neighborhood output"
-    )
-    i = sub.add_parser(
-        "impact", help="elements changed since BASE and the reviews they owe"
-    )
-    i.add_argument("base", nargs="?", default="HEAD")
-    add_main(i)
-    fi = sub.add_parser(
-        "fan-in",
-        help="read-only fan-in inspection across worker branches",
-        formatter_class=raw,
-        epilog=HELP["fan-in"],
-    )
-    fi.add_argument("base", metavar="BASE", help="the common base commit/ref")
-    fi.add_argument(
-        "workers", nargs="+", metavar="WORKER", help="worker branch or commit"
-    )
-    add_main(fi)
-    m = sub.add_parser(
-        "mv",
-        help="rename a file or anchor, repairing references",
-        formatter_class=raw,
-        epilog=HELP["mv"],
-    )
-    m.add_argument("old")
-    m.add_argument("new")
-    add_main(m)
-    im = sub.add_parser(
-        "import",
-        help="adopt another repository's unit under imports/NAME/",
-        formatter_class=raw,
-        epilog=HELP["import"],
-    )
-    im.add_argument(
-        "source", nargs="?", metavar="SOURCE", help="upstream git URL or local path"
-    )
-    im.add_argument(
-        "entry", nargs="?", metavar="ENTRY", help="the unit's entry file in upstream"
-    )
-    im.add_argument(
-        "--as", dest="name", metavar="NAME", help="the import's stable folder name"
-    )
-    im.add_argument("--edits", choices=("mirrored", "melded"))
-    im.add_argument("--version", choices=("pinned", "tracking"))
-    im.add_argument(
-        "--at", metavar="REV", help="upstream commit, tag or branch (default HEAD)"
-    )
-    im.add_argument(
-        "--adopting", metavar="TEXT", help="the subject or component this unit is"
-    )
-    im.add_argument("--reason", metavar="TEXT", help="why it is adopted")
-    im.add_argument("--rejected", metavar="TEXT", help="the alternatives rejected")
-    im.add_argument("--update", metavar="NAME", help="refetch an existing import")
-    im.add_argument(
-        "--dry-run", action="store_true", help="list the unit; write nothing"
-    )
-    add_main(im)
-    gr = sub.add_parser(
-        "graduate",
-        help="give a supporting spec its own repository; then replace ownership here",
-        formatter_class=raw,
-        epilog=HELP["graduate"],
-    )
-    gr.add_argument(
-        "file", nargs="?", metavar="FILE", help="the supporting spec to graduate"
-    )
-    gr.add_argument(
-        "--to", metavar="DIR", help="the new repository's directory (empty or absent)"
-    )
-    gr.add_argument(
-        "--name",
-        metavar="NAME",
-        help="the import's name in the parent (default: FILE's stem)",
-    )
-    gr.add_argument(
-        "--remote",
-        metavar="URL",
-        help="the new repository's remote, recorded as its source",
-    )
-    gr.add_argument(
-        "--at",
-        metavar="COMMIT",
-        help="the parent commit to graduate from (default HEAD)",
-    )
-    gr.add_argument(
-        "--replace",
-        metavar="NAME",
-        help="replace ownership of NAME here with an import",
-    )
-    gr.add_argument(
-        "--from",
-        dest="source",
-        metavar="SOURCE",
-        help="with --replace: the graduate's repository",
-    )
-    gr.add_argument("--edits", choices=("mirrored", "melded"))
-    gr.add_argument("--version", choices=("pinned", "tracking"))
-    gr.add_argument("--adopting", metavar="TEXT")
-    gr.add_argument("--reason", metavar="TEXT")
-    gr.add_argument("--rejected", metavar="TEXT")
-    add_main(gr)
-    ex = sub.add_parser(
-        "export",
-        help="a one-off, spec-shaped export of named claims and rows",
-        formatter_class=raw,
-        epilog=HELP["export"],
-    )
-    ex.add_argument("out", metavar="OUT.html")
-    ex.add_argument("ids", nargs="*", metavar="ID")
-    add_main(ex)
-    fd = sub.add_parser(
-        "find",
-        help="which supporting spec answers a question main gives no direction for",
-        formatter_class=raw,
-        epilog=HELP["find"],
-    )
-    fd.add_argument(
-        "question",
-        metavar="QUESTION",
-        nargs="?",
-        help="the live question, quoted, in the spec's own terms",
-    )
-    fd.add_argument(
-        "--warm",
-        action="store_true",
-        help="embed only the passages the cache lacks, and answer nothing (start and post-commit run it)",
-    )
-    fd.add_argument(
-        "--top",
-        type=int,
-        default=FIND_TOP,
-        metavar="N",
-        help=f"how many to list (default {FIND_TOP})",
-    )
-    add_main(fd)
-    sv = sub.add_parser(
-        "serve",
-        help="read the collection in a browser, with a map beside each page",
-        formatter_class=raw,
-        epilog=HELP["serve"] % SERVE_PORT,
-    )
-    sv.add_argument("main_pos", nargs="?", metavar="MAIN")
-    add_main(sv)
-    sv.add_argument(
-        "--port",
-        type=int,
-        default=SERVE_PORT,
-        help=f"port on 127.0.0.1 (default {SERVE_PORT}; 0 picks a free one; a taken port falls back to a free one)",
-    )
-    sv.add_argument(
-        "--open",
-        action="store_true",
-        help="open main in the default browser once serving (serve.sh / serve.bat pass it)",
-    )
-    pk = sub.add_parser(
-        "pick",
-        help="the route to a supporting spec find pointed to, then read it whole",
-        formatter_class=raw,
-        epilog=HELP["pick"],
-    )
-    pk.add_argument(
-        "target",
-        metavar="N|FILE",
-        help="a result number from the last find, or the file's path",
-    )
-    add_main(pk)
-    cp = sub.add_parser(
-        "copy",
-        help="start a new project from a copy of this main",
-        formatter_class=raw,
-        epilog=HELP["copy"],
-    )
-    cp.add_argument("--to", metavar="DIR", help="the new repository's directory")
-    add_main(cp)
-    r = sub.add_parser(
-        "review",
-        help="record a dependency review as a review: commit",
-        formatter_class=raw,
-        epilog=HELP["review"],
-    )
-    r.add_argument(
-        "claims",
-        nargs="+",
-        metavar="CLAIM",
-        help="the dependent claim(s) reviewed, path#id",
-    )
-    add_main(r)
-    r.add_argument("-m", "--message")
-    args = ap.parse_args(argv[1:])
+    if only is None or only == "start":
+        s = sub.add_parser(
+            "start",
+            help="open or report the request; list what to read",
+            formatter_class=raw,
+            epilog=HELP["start"] % (WORDS_MARK, RESUME_MAX_LINES),
+        )
+        s.add_argument("main_pos", nargs="?", metavar="MAIN")
+        add_main(s)
+        s.add_argument(
+            "--resume",
+            metavar="COMMIT",
+            help="follow-up in the same conversation: the handoff commit finish printed",
+        )
+        mode = s.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--solo",
+            action="store_true",
+            default=None,
+            help="declare you are the only writer across all clones for this request; use the local board offline",
+        )
+        mode.add_argument(
+            "--shared",
+            dest="solo",
+            action="store_false",
+            default=None,
+            help="resume remote coordination for this request",
+        )
+        s.add_argument(
+            "--adopt",
+            action="store_true",
+            help="continue a request another session left open, as this session",
+        )
+        s.add_argument(
+            "--reason", metavar="TEXT", help="with --adopt: why, quoted (the user's say-so)"
+        )
+    if only is None or only == "reconcile":
+        g = sub.add_parser(
+            "reconcile",
+            help="the commit gate: checklist, answers, receipt",
+            formatter_class=raw,
+            epilog=HELP["reconcile"] % SUBJECT_MAX,
+        )
+        g.add_argument("main_pos", nargs="?", metavar="MAIN")
+        add_main(g)
+        g.add_argument("--subject", help="the commit subject: one typed transition line")
+        g.add_argument(
+            "--assess",
+            metavar="ID",
+            help="include a claimed, pending merge assessment even when its evidence is unchanged",
+        )
+        g.add_argument("--body", help="commit body (review and seed assessments)")
+        g.add_argument(
+            "--next", action="store_true", help="show one open judgment item and its token"
+        )
+        g.add_argument(
+            "--tick",
+            metavar="TOKEN",
+            help="answer the item whose token this is, then show the next open one",
+        )
+        g.add_argument("--answer", help="the answer (see --next for the legal answers)")
+        g.add_argument(
+            "--ref", metavar="ID", help="the row or watch entry the answer names"
+        )
+        g.add_argument("--reason", metavar="TEXT", help="the reason, quoted")
+    if only is None or only == "finish":
+        f = sub.add_parser(
+            "finish",
+            help="hand off: clean tree, request summary, close the request",
+            formatter_class=raw,
+            epilog=HELP["finish"],
+        )
+        f.add_argument("main_pos", nargs="?", metavar="MAIN")
+        f.add_argument(
+            "--blocked",
+            metavar="REASON",
+            help="end with a blocked handoff naming what waits",
+        )
+        add_main(f)
+    if only is None or only == "check":
+        c = sub.add_parser(
+            "check",
+            help="validator: structure, neighborhoods, --clean",
+            formatter_class=raw,
+            epilog=HELP["check"],
+        )
+        c.add_argument("main_pos", nargs="?", metavar="MAIN")
+        add_main(c)
+        c.add_argument("--diff", metavar="BASE")
+        c.add_argument("--neighborhood", metavar="TARGET")
+        c.add_argument(
+            "--template",
+            action="store_true",
+            help="validate a template: skip the unresolved-marker gate "
+            "(instance readiness is the default)",
+        )
+        c.add_argument(
+            "--staged",
+            action="store_true",
+            help="evaluate the candidate commit (the index), not the working tree",
+        )
+        c.add_argument(
+            "--clean",
+            action="store_true",
+            help="list staged/unstaged/untracked files repo-wide; nonzero while any remain",
+        )
+        c.add_argument("--finish-receipt", action="store_true", help=argparse.SUPPRESS)
+        c.add_argument("--commit-msg", dest="commit_msg", help=argparse.SUPPRESS)
+    if only is None or only == "hook":
+        h = sub.add_parser(
+            "hook",
+            help="run by the installed git hooks",
+            formatter_class=raw,
+            epilog=HELP["hook"],
+        )
+        h.add_argument(
+            "which",
+            choices=["pre-commit", "prepare-commit-msg", "commit-msg", "pre-receive"],
+        )
+        h.add_argument("msg", nargs="?")
+        h.add_argument("source", nargs="*")
+    if only is None or only == "announce":
+        an = sub.add_parser(
+            "announce",
+            help="announce ordinary work before editing: advisory, visible to other sessions",
+        )
+        an.add_argument("--intent", required=True)
+        an.add_argument(
+            "--scope", required=True, action="append", metavar="PATH[#ID][,...]"
+        )
+        an.add_argument(
+            "--done",
+            required=True,
+            metavar="TEXT",
+            help="the condition that makes the work finished",
+        )
+        an.add_argument(
+            "--target",
+            metavar="REMOTE/BRANCH",
+            help="where the work will land (default: the default target)",
+        )
+        add_main(an)
+    if only is None or only == "submit":
+        sm = sub.add_parser(
+            "submit",
+            help="finish a task at HEAD, push its branch for integration, record the submission",
+        )
+        sm.add_argument("task")
+        sm.add_argument("--remote")
+        sm.add_argument("--branch")
+        sm.add_argument("--target", metavar="REMOTE/BRANCH")
+        sm.add_argument(
+            "--no-push", action="store_true", help="record a submission already pushed"
+        )
+        sm.add_argument("--evidence", default="", help="e.g. the pull request's address")
+        add_main(sm)
+    if only is None or only == "land":
+        ld = sub.add_parser(
+            "land", help="record that a task's work is in the target, by any merge method"
+        )
+        ld.add_argument("task")
+        ld.add_argument("--target", metavar="REMOTE/BRANCH")
+        ld.add_argument(
+            "--record",
+            action="store_true",
+            help="prepare the landing record a squash or rebase owes",
+        )
+        ld.add_argument(
+            "--archive",
+            metavar="REVIEW_COMMIT",
+            help="stage the durable landing receipt for a PR that rewrites commits",
+        )
+        ld.add_argument(
+            "--submission",
+            help="reviewed submission revision, required when recovering without a board row",
+        )
+        ld.add_argument(
+            "--at", help="actual last landed commit from the host or maintainer"
+        )
+        ld.add_argument(
+            "--before", help="target commit immediately before this submission landed"
+        )
+        ld.add_argument("--method", choices=("squash", "rebase"))
+        ld.add_argument(
+            "--evidence",
+            help="PR URL or specific maintainer record identifying this integration",
+        )
+        add_main(ld)
+    if only is None or only == "claim":
+        cl = sub.add_parser(
+            "claim",
+            help="claim a repair (an inherited merge obligation or an owed review) on the board",
+        )
+        cl.add_argument("obligation")
+        cl.add_argument("--intent", required=True)
+        cl.add_argument("--done", required=True)
+        cl.add_argument(
+            "--kind",
+            choices=["relationship", "derived-view", "review", "disposition"],
+            help="select the obligation when a merge assessment and a typed review share an ID",
+        )
+        cl.add_argument("--takeover", action="store_true")
+        cl.add_argument("--gen", type=int)
+        add_main(cl)
+    if only is None or only == "board":
+        bd = sub.add_parser(
+            "board",
+            help="the coordination board: report | rules | check | wait | state",
+            epilog=PAR_OFFLINE,
+        )
+        bd.add_argument(
+            "action", nargs="?", choices=["report", "rules", "check", "wait", "state"]
+        )
+        bd.add_argument("task", nargs="?")
+        bd.add_argument("state", nargs="?", choices=sorted(PAR_NEXT))
+        bd.add_argument("--gen", type=int)
+        bd.add_argument("--commit")
+        bd.add_argument("--target")
+        bd.add_argument("--evidence", default="")
+        bd.add_argument("--timeout", type=float, default=300)
+        bd.add_argument("--interval", type=float, default=10)
+        add_main(bd)
+    if only is None or only == "session":
+        se = sub.add_parser(
+            "session",
+            help="opt-in session brief: open | show | note | clear | link | sync",
+            formatter_class=raw,
+            epilog=HELP["session"],
+        )
+        se.add_argument("action", choices=["open", "show", "note", "clear", "link", "sync"])
+        se.add_argument("path", nargs="?", help="for link: the participating repository")
+        se.add_argument("--intent", metavar="TEXT", help="open: what this work is for")
+        se.add_argument(
+            "--done", metavar="TEXT", help="open: the condition that makes it finished"
+        )
+        se.add_argument("--next", metavar="TEXT", help="the one next action to resume")
+        se.add_argument(
+            "--repo",
+            action="append",
+            metavar="PATH[=ROLE]",
+            help="a participating repository",
+        )
+        se.add_argument(
+            "--pending", metavar="TEXT", help="note: a provisional interpretation"
+        )
+        se.add_argument(
+            "--destination", metavar="REPO#ANCHOR", help="where that interpretation belongs"
+        )
+        se.add_argument("--resolves", metavar="CONDITION", help="what settles it")
+        se.add_argument("--change", metavar="PATH", help="note: a path and its state")
+        se.add_argument("--state", choices=SESSION_STATES)
+        se.add_argument("--owner", choices=SESSION_OWNERS)
+        se.add_argument(
+            "--refresh", action="store_true", help="re-derive bases and import settings"
+        )
+        se.add_argument("--json", action="store_true", help="show: the raw brief")
+        se.add_argument(
+            "--adopt",
+            action="store_true",
+            help="show: read another session's brief explicitly, read-only",
+        )
+        add_main(se)
+    if only is None or only == "verify-integration":
+        vi = sub.add_parser(
+            "verify-integration",
+            help="check a PR candidate against the current target before landing",
+        )
+        vi.add_argument("submission", metavar="SUBMISSION")
+        vi.add_argument("candidate", metavar="CANDIDATE")
+        vi.add_argument("--target", required=True, metavar="REMOTE/BRANCH")
+        add_main(vi)
+    if only is None or only == "verify":
+        vf = sub.add_parser(
+            "verify", help="check commits as landings, from the commits alone"
+        )
+        vf.add_argument("rev")
+        vf.add_argument("--since")
+        add_main(vf)
+    if only is None or only == "show":
+        sh = sub.add_parser("show", help="print an element, a file whole, or --graph")
+        sh.add_argument(
+            "target",
+            nargs="?",
+            help="path#id for an element; a bare path delivers the file whole; omit with --graph",
+        )
+        add_main(sh)
+        sh.add_argument("--text", action="store_true")
+        sh.add_argument("--graph", action="store_true")
+    if only is None or only == "neighbors":
+        n = sub.add_parser(
+            "neighbors", help="one claim's neighborhood: edges, dependents, owed reviews"
+        )
+        n.add_argument("target")
+        add_main(n)
+        n.add_argument(
+            "--whole-file", action="store_true", help="allow file-wide neighborhood output"
+        )
+    if only is None or only == "impact":
+        i = sub.add_parser(
+            "impact", help="elements changed since BASE and the reviews they owe"
+        )
+        i.add_argument("base", nargs="?", default="HEAD")
+        add_main(i)
+    if only is None or only == "fan-in":
+        fi = sub.add_parser(
+            "fan-in",
+            help="read-only fan-in inspection across worker branches",
+            formatter_class=raw,
+            epilog=HELP["fan-in"],
+        )
+        fi.add_argument("base", metavar="BASE", help="the common base commit/ref")
+        fi.add_argument(
+            "workers", nargs="+", metavar="WORKER", help="worker branch or commit"
+        )
+        add_main(fi)
+    if only is None or only == "mv":
+        m = sub.add_parser(
+            "mv",
+            help="rename a file or anchor, repairing references",
+            formatter_class=raw,
+            epilog=HELP["mv"],
+        )
+        m.add_argument("old")
+        m.add_argument("new")
+        add_main(m)
+    if only is None or only == "import":
+        im = sub.add_parser(
+            "import",
+            help="adopt another repository's unit under imports/NAME/",
+            formatter_class=raw,
+            epilog=HELP["import"],
+        )
+        im.add_argument(
+            "source", nargs="?", metavar="SOURCE", help="upstream git URL or local path"
+        )
+        im.add_argument(
+            "entry", nargs="?", metavar="ENTRY", help="the unit's entry file in upstream"
+        )
+        im.add_argument(
+            "--as", dest="name", metavar="NAME", help="the import's stable folder name"
+        )
+        im.add_argument("--edits", choices=("mirrored", "melded"))
+        im.add_argument("--version", choices=("pinned", "tracking"))
+        im.add_argument(
+            "--at", metavar="REV", help="upstream commit, tag or branch (default HEAD)"
+        )
+        im.add_argument(
+            "--adopting", metavar="TEXT", help="the subject or component this unit is"
+        )
+        im.add_argument("--reason", metavar="TEXT", help="why it is adopted")
+        im.add_argument("--rejected", metavar="TEXT", help="the alternatives rejected")
+        im.add_argument("--update", metavar="NAME", help="refetch an existing import")
+        im.add_argument(
+            "--dry-run", action="store_true", help="list the unit; write nothing"
+        )
+        add_main(im)
+    if only is None or only == "graduate":
+        gr = sub.add_parser(
+            "graduate",
+            help="give a supporting spec its own repository; then replace ownership here",
+            formatter_class=raw,
+            epilog=HELP["graduate"],
+        )
+        gr.add_argument(
+            "file", nargs="?", metavar="FILE", help="the supporting spec to graduate"
+        )
+        gr.add_argument(
+            "--to", metavar="DIR", help="the new repository's directory (empty or absent)"
+        )
+        gr.add_argument(
+            "--name",
+            metavar="NAME",
+            help="the import's name in the parent (default: FILE's stem)",
+        )
+        gr.add_argument(
+            "--remote",
+            metavar="URL",
+            help="the new repository's remote, recorded as its source",
+        )
+        gr.add_argument(
+            "--at",
+            metavar="COMMIT",
+            help="the parent commit to graduate from (default HEAD)",
+        )
+        gr.add_argument(
+            "--replace",
+            metavar="NAME",
+            help="replace ownership of NAME here with an import",
+        )
+        gr.add_argument(
+            "--from",
+            dest="source",
+            metavar="SOURCE",
+            help="with --replace: the graduate's repository",
+        )
+        gr.add_argument("--edits", choices=("mirrored", "melded"))
+        gr.add_argument("--version", choices=("pinned", "tracking"))
+        gr.add_argument("--adopting", metavar="TEXT")
+        gr.add_argument("--reason", metavar="TEXT")
+        gr.add_argument("--rejected", metavar="TEXT")
+        add_main(gr)
+    if only is None or only == "export":
+        ex = sub.add_parser(
+            "export",
+            help="a one-off, spec-shaped export of named claims and rows",
+            formatter_class=raw,
+            epilog=HELP["export"],
+        )
+        ex.add_argument("out", metavar="OUT.html")
+        ex.add_argument("ids", nargs="*", metavar="ID")
+        add_main(ex)
+    if only is None or only == "find":
+        fd = sub.add_parser(
+            "find",
+            help="which supporting spec answers a question main gives no direction for",
+            formatter_class=raw,
+            epilog=HELP["find"],
+        )
+        fd.add_argument(
+            "question",
+            metavar="QUESTION",
+            nargs="?",
+            help="the live question, quoted, in the spec's own terms",
+        )
+        fd.add_argument(
+            "--warm",
+            action="store_true",
+            help="embed only the passages the cache lacks, and answer nothing (start and post-commit run it)",
+        )
+        fd.add_argument(
+            "--top",
+            type=int,
+            default=FIND_TOP,
+            metavar="N",
+            help=f"how many to list (default {FIND_TOP})",
+        )
+        add_main(fd)
+    if only is None or only == "serve":
+        sv = sub.add_parser(
+            "serve",
+            help="read the collection in a browser, with a map beside each page",
+            formatter_class=raw,
+            epilog=HELP["serve"] % SERVE_PORT,
+        )
+        sv.add_argument("main_pos", nargs="?", metavar="MAIN")
+        add_main(sv)
+        sv.add_argument(
+            "--port",
+            type=int,
+            default=SERVE_PORT,
+            help=f"port on 127.0.0.1 (default {SERVE_PORT}; 0 picks a free one; a taken port falls back to a free one)",
+        )
+        sv.add_argument(
+            "--open",
+            action="store_true",
+            help="open main in the default browser once serving (serve.sh / serve.bat pass it)",
+        )
+    if only is None or only == "pick":
+        pk = sub.add_parser(
+            "pick",
+            help="the route to a supporting spec find pointed to, then read it whole",
+            formatter_class=raw,
+            epilog=HELP["pick"],
+        )
+        pk.add_argument(
+            "target",
+            metavar="N|FILE",
+            help="a result number from the last find, or the file's path",
+        )
+        add_main(pk)
+    if only is None or only == "copy":
+        cp = sub.add_parser(
+            "copy",
+            help="start a new project from a copy of this main",
+            formatter_class=raw,
+            epilog=HELP["copy"],
+        )
+        cp.add_argument("--to", metavar="DIR", help="the new repository's directory")
+        add_main(cp)
+    if only is None or only == "review":
+        r = sub.add_parser(
+            "review",
+            help="record a dependency review as a review: commit",
+            formatter_class=raw,
+            epilog=HELP["review"],
+        )
+        r.add_argument(
+            "claims",
+            nargs="+",
+            metavar="CLAIM",
+            help="the dependent claim(s) reviewed, path#id",
+        )
+        add_main(r)
+        r.add_argument("-m", "--message")
+    return ap
+
+
+def main(argv):
+    configure_output_encoding()
+    configure_native_git()
+    # Each CLI invocation is its own logical process; tests and embedders may
+    # call main() repeatedly in one interpreter after editing the checkout.
+    forget_status()
+    if _trace_enabled():
+        _trace_install()  # opt-in; never installed on an ordinary run
+    rest = argv[1:]
+    verb = _cli_verb(rest)
+    if verb is None:
+        args = _cli_parser().parse_args(rest)
+    else:
+        try:
+            args = _cli_parser(verb).parse_args(rest)
+        except _LazyParseFallback:
+            args = _cli_parser().parse_args(rest)
     if args.verb is None:
         args.verb = "check"
         args.main_pos = None

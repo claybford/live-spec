@@ -10988,7 +10988,7 @@ class HookPythonLauncher(unittest.TestCase):
         for name in self.COMMIT_HOOKS:
             text = (self.HOOKS / name).read_text(encoding="utf-8")
             start = text.index('"$py" -c \'') + len('"$py" -c \'')
-            end = text.index("\n' \"$helper\"", start)
+            end = text.index('\n\' "$helper"', start)
             tree = ast.parse(text[start:end])
             top = set()
             for node in tree.body:
@@ -17024,6 +17024,110 @@ class CliArgs(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def _run_cli_parser(self, argv, force_full=False):
+        out, err = io.StringIO(), io.StringIO()
+        real = lspec._cli_verb
+        with mock.patch.object(
+            lspec, "_cli_verb", lambda args: None if force_full else real(args)
+        ):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = lspec.main(["lspec", *argv])
+                except SystemExit as exc:
+                    rc = ("exit", exc.code)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_lazy_parser_matches_full_parser_on_help_and_errors(self):
+        cases = [
+            ["--help"],
+            ["-h"],
+            ["bogus"],
+            ["--bogus"],
+            ["--bogus", "start"],
+            ["start", "--bogus"],
+            ["check", "--bogus"],
+            ["hook", "--main", "main.html", "pre-commit", "msg"],
+            ["review"],
+            ["find", "--top", "abc"],
+            ["--color", "bogus", "check"],
+            ["--main"],
+            ["start", "--main"],
+            ["--help", "start"],
+            ["start", "--bogus", "--help"],
+            ["--main=main.html", "start", "--help"],
+            ["--", "start", "--help"],
+            ["--ma", "main.html", "start", "--help"],
+        ] + [[verb, "--help"] for verb in lspec._CLI_VERBS]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._run_cli_parser(argv),
+                    self._run_cli_parser(argv, force_full=True),
+                )
+
+    def test_lazy_parser_dispatch_matches_full_parser(self):
+        seen = []
+
+        def fake_copy(args):
+            seen.append(vars(args))
+            return 0
+
+        with mock.patch.object(lspec, "cmd_copy", fake_copy):
+            for argv in (
+                ["copy"],
+                ["--main", "main.html", "copy", "--to", "out"],
+                ["--color=never", "copy", "--main", "main.html"],
+            ):
+                with self.subTest(argv=argv):
+                    seen.clear()
+                    lazy = self._run_cli_parser(argv)
+                    lazy_args = seen[-1]
+                    seen.clear()
+                    full = self._run_cli_parser(argv, force_full=True)
+                    self.assertEqual(lazy, full)
+                    self.assertEqual(lazy_args, seen[-1])
+
+    def test_lazy_parser_constructs_only_the_invoked_verb(self):
+        original = argparse._SubParsersAction.add_parser
+        seen = []
+
+        def record(self, name, *args, **kwargs):
+            seen.append(name)
+            return original(self, name, *args, **kwargs)
+
+        with mock.patch.object(argparse._SubParsersAction, "add_parser", record):
+            with mock.patch.object(lspec, "cmd_copy", return_value=0):
+                self.assertEqual(
+                    lspec.main(
+                        [
+                            "lspec",
+                            "--main",
+                            "main.html",
+                            "--color",
+                            "never",
+                            "copy",
+                            "--to",
+                            "out",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(seen, ["copy"])
+            seen.clear()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(
+                SystemExit
+            ) as exc:
+                lspec.main(["lspec", "review", "--help"])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertEqual(seen, ["review"])
+            seen.clear()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(
+                SystemExit
+            ) as exc:
+                lspec.main(["lspec", "--help"])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertEqual(seen, list(lspec._CLI_VERBS))
+
 
 class ChangeFeedback(unittest.TestCase):
     def fixture(self):
@@ -19387,16 +19491,13 @@ class LazyStartup(unittest.TestCase):
         return result.stdout
 
     def test_importing_facade_avoids_find_zipfile_and_numpy(self):
-        out = self.run_python(
-            """import sys
+        out = self.run_python("""import sys
 sys.path.insert(0, %r)
 import lspec_core
 bad = [n for n in ("lspec_core.find", "zipfile", "numpy") if n in sys.modules]
 assert not bad, bad
 print(lspec_core.MODEL_NAME, lspec_core.FIND_TOP, lspec_core.FIND_BATCH)
-"""
-            % str(self.ROOT)
-        )
+""" % str(self.ROOT))
         self.assertIn("granite-embedding-small-english-r2 5 64", out)
 
     def test_non_find_check_path_stays_lazy(self):
@@ -19463,17 +19564,14 @@ print("ok")
         self.assertEqual(self.run_python(script).strip(), "ok")
 
     def test_direct_find_module_import_binds_facade(self):
-        out = self.run_python(
-            """import sys
+        out = self.run_python("""import sys
 sys.path.insert(0, %r)
 import lspec_core.find as find
 assert find._chunk_words() == 120
 assert find._model_dir() == "models/granite-embedding-small-english-r2"
 assert find.model_folder().endswith("models/granite-embedding-small-english-r2")
 print("ok")
-"""
-            % str(self.ROOT)
-        )
+""" % str(self.ROOT))
         self.assertEqual(out.strip(), "ok")
 
 

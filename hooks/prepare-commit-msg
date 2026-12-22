@@ -137,7 +137,7 @@ if [ ! -f "$helper" ]; then
   helper="$root/hooks/lspec-hook-cache.py"
 fi
 LSPEC_TOOL_ROOT="$root" "$py" -c '
-import atexit, hashlib, importlib.util, os, subprocess, sys, tempfile, types
+import hashlib, os, sys, types
 cwd = os.getcwd()
 sys.path[:] = [x for x in sys.path if x not in ("", cwd)]
 helper_path = sys.argv[1]
@@ -186,6 +186,8 @@ def blob_hex(data, width):
     return digest.hexdigest()
 
 def git_blobs(oids):
+    import subprocess
+
     width = oid_len()
     if width == 0:
         raise SystemExit("hook: unknown Git object format")
@@ -245,6 +247,8 @@ if expected_helper:
         if cached is not None and blob_hex(cached, width) == expected_helper:
             module = load_helper(cached, target)
         else:
+            import tempfile
+
             data = git_blobs([expected_helper])[expected_helper]
             published = False
             temp_path = None
@@ -289,6 +293,8 @@ def write_bytes(path, data, mode_bits=0o644):
         raise SystemExit("hook: cannot write cached file: %s" % (exc,))
 
 def write_new(target, data):
+    import tempfile
+
     parent = os.path.dirname(target)
     try:
         os.makedirs(parent, exist_ok=True)
@@ -319,6 +325,9 @@ def write_new(target, data):
     return False
 
 def temp_dir(prefix):
+    import atexit
+    import tempfile
+
     try:
         path = tempfile.mkdtemp(prefix=prefix, dir=gitdir)
     except OSError:
@@ -361,6 +370,8 @@ def run_source(tool):
         sys.dont_write_bytecode = previous
 
 def _package_has_extra_modules():
+    import subprocess
+
     if mode == "staged":
         args = ["git", "ls-files", "-z", "--full-name", "--", "lspec_core"]
     else:

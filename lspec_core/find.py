@@ -21,21 +21,19 @@
 # SOFTWARE.
 """Find runtime for a Living Specification.
 
-Find's model constants and checks, passage chunking, parallel embedding and its
-cache, warm helpers and the find verb. Standard library at import; numpy and
-the numpy embedder are loaded only by find. This module must not import
-lspec_core. Repository, state and facade helpers, and the patchable MODEL_PINS,
-FIND_BATCH and Embedder values, are bound by lspec_core once available.
+Find's model checks, passage chunking, parallel embedding and its cache, warm
+helpers and the find verb. Standard library at import; numpy and the numpy
+embedder are loaded only by find. This module must not import lspec_core.
+Repository, state, model and chunk constants, facade helpers, and the patchable
+MODEL_PINS, FIND_BATCH and Embedder values, are bound by lspec_core once
+available.
 """
 
 import hashlib
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import time
-import zipfile
 
 from .embedding import Embedder
 from .model import claim_text, norm, rel
@@ -61,11 +59,11 @@ command = lambda col, verb, *args: _bound("command")
 
 
 def _pins():
-    return MODEL_PINS
+    return _bound("MODEL_PINS")
 
 
 def _batch():
-    return FIND_BATCH
+    return _bound("FIND_BATCH")
 
 
 def _embedder():
@@ -74,6 +72,22 @@ def _embedder():
 
 def _load_numpy():
     return import_numpy()
+
+
+def _model_dir():
+    return _bound("MODEL_DIR")
+
+
+def _chunk_words():
+    return _bound("CHUNK_WORDS")
+
+
+def _chunk_overlap():
+    return _bound("CHUNK_OVERLAP")
+
+
+def _chunk_min():
+    return _bound("CHUNK_MIN")
 
 
 # =============================================================== find
@@ -86,13 +100,6 @@ def _load_numpy():
 # the code below. numpy is its one dependency, imported by find alone, so every
 # other verb and the hooks stay standard-library.
 
-MODEL_NAME = "granite-embedding-small-english-r2"
-MODEL_DIR = os.path.join("models", MODEL_NAME)
-MODEL_PINS = {  # sha256, CRLF read as LF, of each file the model folder carries
-    "weights.npz": "3f6cd1704d830e8700f14cec67d8ccb468b9d4f5b14780d75d9c219f682538be",
-    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-}
-FIND_TOP = 5
 NUMPY_HINT = """\
 lspec find: needs numpy, which this Python lacks; every other verb and the hooks need only
 the standard library. The preferred setup is a virtual environment managed by uv:
@@ -103,7 +110,7 @@ Without uv: python3 -m venv .venv, then .venv/bin/pip install numpy."""
 
 def model_folder():
     """The model beside this lspec.py: the tool and its model share a revision."""
-    return os.path.join(tool_root(), MODEL_DIR)
+    return os.path.join(tool_root(), _model_dir())
 
 
 def model_problems(folder):
@@ -124,26 +131,28 @@ def model_problems(folder):
     return out
 
 
-CHUNK_WORDS, CHUNK_OVERLAP, CHUNK_MIN = 120, 20, 6
-
-
-def windows(text, least=CHUNK_MIN):
+def windows(text, least=None):
     """TEXT in windows of CHUNK_WORDS words overlapping by CHUNK_OVERLAP;
     nothing under LEAST words (for find, a bare heading carries no answer)."""
+    if least is None:
+        least = _chunk_min()
     words = text.split()
     if len(words) < max(least, 1):
         return []
-    step = CHUNK_WORDS - CHUNK_OVERLAP
+    size, overlap = _chunk_words(), _chunk_overlap()
+    step = size - overlap
     return [
-        " ".join(words[i : i + CHUNK_WORDS])
-        for i in range(0, max(len(words) - CHUNK_OVERLAP, 1), step)
+        " ".join(words[i : i + size])
+        for i in range(0, max(len(words) - overlap, 1), step)
     ]
 
 
-def spec_chunks(spec, least=CHUNK_MIN):
+def spec_chunks(spec, least=None):
     """A spec's text as chunks, [(anchor id or None, text)]: each id'd
     element's own text (its id'd descendants are chunks of their own), and the
     text between id'd elements, each windowed. Every word lands in a chunk."""
+    if least is None:
+        least = _chunk_min()
     # comments blanked to their own length, so the parser's element offsets still hold
     raw = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group()), spec.raw, flags=re.S)
     spans = sorted(
@@ -211,9 +220,6 @@ def find_chunks(col):
     return out
 
 
-FIND_BATCH = (
-    64  # passages per embed call: bounds memory, and the cache saves after each
-)
 FIND_MAX_WORKERS = (
     6  # each worker holds the model dequantized, about 200 MB, so 6 is about 1.2 GB
 )
@@ -316,6 +322,8 @@ def cached_vectors(
     wanted = set(map(key, texts))
     path, memo, owned = None, {}, set()
     if repo_root() is not None:
+        import zipfile
+
         path = state_path(name)
         sources = [path, *(state_path(other) for other in reversed(borrow))]
         if name == "find-vectors.npz":
@@ -338,6 +346,8 @@ def cached_vectors(
     def save():
         if not path:
             return
+        import tempfile
+
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".npz")
@@ -458,6 +468,8 @@ def warm_elsewhere(args):
         ["--main", args.main] if getattr(args, "main", None) else []
     )
     sys.stdout.flush()
+    import subprocess
+
     try:
         subprocess.run(
             argv + ["find", "--warm"], timeout=1800
@@ -477,6 +489,8 @@ def cmd_find(args):
         argv += ["find"] + (
             ["--warm"] if args.warm else [args.question, "--top", str(args.top)]
         )
+        import subprocess
+
         return subprocess.call(argv)
     col = load(args)
     if args.warm:
@@ -570,3 +584,10 @@ def cmd_find(args):
         "(live-spec.html#dl-find)."
     )
     return 0
+
+
+if __package__:
+    _parent = sys.modules.get(__package__)
+    _bind = getattr(_parent, "_bind_find", None) if _parent is not None else None
+    if _bind is not None:
+        _bind(sys.modules[__name__])

@@ -10983,6 +10983,27 @@ class HookPythonLauncher(unittest.TestCase):
             self.assertIn('"$py"', text, name)
             self.assertNotRegex(text, r"(?m)^\s*python3\b", name)
 
+    def test_inline_bootstrap_defers_fallback_only_imports(self):
+        fallback_only = {"atexit", "subprocess", "tempfile"}
+        for name in self.COMMIT_HOOKS:
+            text = (self.HOOKS / name).read_text(encoding="utf-8")
+            start = text.index('"$py" -c \'') + len('"$py" -c \'')
+            end = text.index("\n' \"$helper\"", start)
+            tree = ast.parse(text[start:end])
+            top = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    top.update(alias.name.split(".")[0] for alias in node.names)
+            self.assertEqual(top, {"hashlib", "os", "sys", "types"}, name)
+            self.assertNotIn("importlib", top, name)
+            nested = set()
+            for node in ast.walk(tree):
+                if node in tree.body or not isinstance(node, ast.Import):
+                    continue
+                nested.update(alias.name.split(".")[0] for alias in node.names)
+            self.assertTrue(fallback_only <= nested, (name, nested))
+            self.assertNotIn("importlib", nested, name)
+
 
 class HookMessagePath(unittest.TestCase):
     """The hooks' one message-path selection: Windows absolute forms pass
@@ -19346,6 +19367,114 @@ class Find(unittest.TestCase):
     def test_the_model_stays_behind_on_import(self):
         self.assertIn("models", lspec.TOOL_FILES)
         self.assertIn("lspec_core", lspec.TOOL_FILES)
+
+
+class LazyStartup(unittest.TestCase):
+    """Phase B1: find/zipfile stay off non-find startup; facade patches still
+    reach find after the lazy import."""
+
+    ROOT = Path(lspec.__file__).resolve().parent
+
+    def run_python(self, script, *args, cwd=None):
+        result = subprocess.run(
+            [sys.executable, "-c", script, *args],
+            cwd=str(cwd or self.ROOT),
+            env=dict(os.environ, LSPEC_NO_WARM="1", LSPEC_NO_VERSION="1"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_importing_facade_avoids_find_zipfile_and_numpy(self):
+        out = self.run_python(
+            """import sys
+sys.path.insert(0, %r)
+import lspec_core
+bad = [n for n in ("lspec_core.find", "zipfile", "numpy") if n in sys.modules]
+assert not bad, bad
+print(lspec_core.MODEL_NAME, lspec_core.FIND_TOP, lspec_core.FIND_BATCH)
+"""
+            % str(self.ROOT)
+        )
+        self.assertIn("granite-embedding-small-english-r2 5 64", out)
+
+    def test_non_find_check_path_stays_lazy(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        Path(d, "main.html").write_text(MAIN.format(extra=""))
+        Path(d, "motor.html").write_text(MOTOR.format(extra=""))
+        Path(d, "lspec.py").write_text("# tool\n")
+        script = """import sys
+sys.path.insert(0, %r)
+import lspec_core
+rc = lspec_core.main(["lspec.py", "--main", sys.argv[1], "check"])
+bad = [n for n in ("lspec_core.find", "zipfile", "numpy") if n in sys.modules]
+assert not bad, (bad, rc)
+print("RC", rc)
+""" % str(self.ROOT)
+        out = self.run_python(script, str(Path(d, "main.html")), cwd=d)
+        self.assertTrue(out.strip().splitlines()[-1].startswith("RC "), out)
+
+    def test_lazy_load_preserves_find_and_patchable_facade(self):
+        script = """import sys
+sys.path.insert(0, %r)
+import lspec_core as lspec
+assert "lspec_core.find" not in sys.modules
+class NP:
+    @staticmethod
+    def stack(xs):
+        return list(xs)
+    @staticmethod
+    def zeros(shape, dtype):
+        return []
+class F:
+    sizes = []
+    def embed(self, batch):
+        F.sizes.append(len(batch))
+        return [[float(i)] for i in range(len(batch))]
+class FakeEmbedder:
+    pass
+real_pins = dict(lspec.MODEL_PINS)
+lspec.repo_root = lambda: None
+lspec.FIND_BATCH = 2
+lspec.import_numpy = lambda: "patched-numpy"
+lspec.Embedder = FakeEmbedder
+lspec.MODEL_PINS = dict(real_pins, LICENSE="0" * 64)
+chunks = lspec.spec_chunks(lspec.Spec("x.html", '<p id="a">one two three four five six seven</p>'))
+assert chunks, chunks
+assert "lspec_core.find" in sys.modules
+_, made = lspec.cached_vectors(NP, F, ["a", "b", "c", "d", "e"])
+assert made == 5, made
+assert F.sizes == [2, 2, 1], F.sizes
+assert lspec._find._load_numpy() == "patched-numpy"
+assert lspec._find._embedder() is FakeEmbedder
+problems = lspec.model_problems(lspec.model_folder())
+assert any("LICENSE" in p for p in problems), problems
+lspec.MODEL_PINS = real_pins
+assert lspec.model_problems(lspec.model_folder()) == [], lspec.model_problems(lspec.model_folder())
+assert lspec._find._batch() == 2
+lspec.FIND_BATCH = 3
+assert lspec._find._batch() == 3
+assert lspec.find_chunks is not None
+assert callable(lspec.cmd_find)
+print("ok")
+""" % str(self.ROOT)
+        self.assertEqual(self.run_python(script).strip(), "ok")
+
+    def test_direct_find_module_import_binds_facade(self):
+        out = self.run_python(
+            """import sys
+sys.path.insert(0, %r)
+import lspec_core.find as find
+assert find._chunk_words() == 120
+assert find._model_dir() == "models/granite-embedding-small-english-r2"
+assert find.model_folder().endswith("models/granite-embedding-small-english-r2")
+print("ok")
+"""
+            % str(self.ROOT)
+        )
+        self.assertEqual(out.strip(), "ok")
 
 
 PICK_FILES = {
@@ -32826,6 +32955,93 @@ class HookCacheV2(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("modules beyond __init__.py", result.stderr)
         self.assertIn("current:check,--clean", Path(out).read_text(encoding="utf-8"))
+
+    def test_bootstrap_cold_warm_mismatch_and_legacy_fallbacks(self):
+        """The inline bootstrap still covers cold, warm and helper-mismatch
+        paths for all four hooks, and the legacy single-file cache stays
+        reachable after its imports moved out of the warm path."""
+        d = self.make_repo(self.package_files())
+        self.install_hooks(d)
+        sh("git", "add", "-A", cwd=d)
+        gitdir, _index, _objfmt = self.git_state(d)
+        msg = os.path.join(d, "COMMIT_EDITMSG")
+        Path(msg).write_text("docs: package\n", encoding="utf-8")
+        staged = (
+            ("pre-commit", []),
+            ("prepare-commit-msg", [msg]),
+            ("commit-msg", [msg]),
+        )
+
+        def clear_caches():
+            for path in Path(gitdir).glob("lspec-pkg-v2-*"):
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            for path in Path(gitdir).glob("lspec-helper-*.py"):
+                path.unlink()
+
+        def check(name, args, marker):
+            result, out = self.run_hook(d, name, args)
+            self.assertEqual(
+                result.returncode,
+                0,
+                name + ": " + result.stdout + result.stderr,
+            )
+            self.assertIn(marker, Path(out).read_text(encoding="utf-8"))
+
+        for name, args in staged:
+            with self.subTest(hook=name, path="cold"):
+                clear_caches()
+                check(name, args, "v1+nested:hook," + name)
+            with self.subTest(hook=name, path="warm"):
+                check(name, args, "v1+nested:hook," + name)
+        helper = Path(d, "hooks", "lspec-hook-cache.py")
+        original = helper.read_bytes()
+        helper.write_text("raise SystemExit(97)\n", encoding="utf-8")
+        for name, args in staged:
+            with self.subTest(hook=name, path="helper-mismatch"):
+                clear_caches()
+                check(name, args, "v1+nested:hook," + name)
+        self.commit_bypass(d, "docs: package fallback")
+        clear_caches()
+        check("post-commit", [], "v1+nested:check,--clean")
+        with self.subTest(hook="post-commit", path="warm"):
+            check("post-commit", [], "v1+nested:check,--clean")
+        helper.write_bytes(original)
+
+        d2 = self.make_repo({"lspec.py": self.stub_launcher(False)})
+        self.install_hooks(d2)
+        sh("git", "add", "lspec.py", cwd=d2)
+        sh(
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "docs: seed legacy",
+            cwd=d2,
+        )
+        for name, args in staged:
+            with self.subTest(hook=name, path="legacy"):
+                result, out = self.run_hook(d2, name, args)
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    name + ": " + result.stdout + result.stderr,
+                )
+                self.assertIn(
+                    "legacy:hook," + name,
+                    Path(out).read_text(encoding="utf-8"),
+                )
+        result, out = self.run_hook(d2, "post-commit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("legacy:check,--clean", Path(out).read_text(encoding="utf-8"))
 
     def test_pre_package_instance_upgrade_path_all_hooks(self):
         d = self.make_repo({"lspec.py": self.stub_launcher(False)})

@@ -136,7 +136,6 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import find as _find
 from . import model as _model
 from . import tooling as _tooling
 from .embedding import (
@@ -147,36 +146,6 @@ from .embedding import (
     _char_kind,
     _strings,
     pretokenize,
-)
-from .find import (
-    BLAS_THREAD_VARS,
-    CHUNK_MIN,
-    CHUNK_OVERLAP,
-    CHUNK_WORDS,
-    FIND_BATCH,
-    FIND_MAX_WORKERS,
-    FIND_TOP,
-    MODEL_DIR,
-    MODEL_NAME,
-    MODEL_PINS,
-    NUMPY_HINT,
-    _worker_embed,
-    _worker_model,
-    _worker_start,
-    cached_vectors,
-    cmd_find,
-    embed_batches,
-    find_chunks,
-    find_workers,
-    import_numpy,
-    model_folder,
-    model_problems,
-    spec_chunks,
-    venv_python,
-    warm_cache,
-    warm_elsewhere,
-    warm_progress,
-    windows,
 )
 from .model import (
     _CANON,
@@ -245,29 +214,104 @@ def _tooling_file():
 
 
 _tooling.file_getter = _tooling_file
-# The find module is bound to live facade lookups: repository and state helpers
-# live here, and tests patch MODEL_PINS, FIND_BATCH and Embedder on lspec.
-_find._pins = lambda: MODEL_PINS
-_find._batch = lambda: FIND_BATCH
-_find._embedder = lambda: Embedder
-_find._load_numpy = lambda: import_numpy()
-_find.claim_text = lambda *a, **k: claim_text(*a, **k)
-_find.norm = lambda *a, **k: norm(*a, **k)
-_find.rel = lambda *a, **k: rel(*a, **k)
-_find.tool_root = lambda *a, **k: tool_root(*a, **k)
-_find.launcher_path = lambda *a, **k: launcher_path(*a, **k)
-_find.repo_root = lambda *a, **k: repo_root(*a, **k)
-_find.state_path = lambda *a, **k: state_path(*a, **k)
-_find.git_dir = lambda *a, **k: git_dir(*a, **k)
-_find._common_dir_for_git_dir = lambda *a, **k: _common_dir_for_git_dir(*a, **k)
-_find.read_state = lambda *a, **k: read_state(*a, **k)
-_find.write_state = lambda *a, **k: write_state(*a, **k)
-_find.title = lambda *a, **k: title(*a, **k)
-_find.repo_rel = lambda *a, **k: repo_rel(*a, **k)
-_find.load = lambda *a, **k: load(*a, **k)
-_find.stamp = lambda *a, **k: stamp(*a, **k)
-_find.cmd = lambda *a, **k: cmd(*a, **k)
-_find.command = lambda *a, **k: command(*a, **k)
+# Find's model and chunking constants live in the facade so non-find startup,
+# toolset checks, parser construction and the help text need no find import.
+MODEL_NAME = "granite-embedding-small-english-r2"
+MODEL_DIR = os.path.join("models", MODEL_NAME)
+MODEL_PINS = {  # sha256, CRLF read as LF, of each file the model folder carries
+    "weights.npz": "3f6cd1704d830e8700f14cec67d8ccb468b9d4f5b14780d75d9c219f682538be",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+}
+FIND_TOP = 5
+FIND_BATCH = (
+    64  # passages per embed call: bounds memory, and the cache saves after each
+)
+CHUNK_WORDS, CHUNK_OVERLAP, CHUNK_MIN = 120, 20, 6
+
+# The find runtime is imported on first use. Its functions keep live facade
+# lookups so repository helpers and patched MODEL_PINS, FIND_BATCH, Embedder
+# and import_numpy values still reach find behavior.
+_FIND_EXPORTS = (
+    "BLAS_THREAD_VARS",
+    "FIND_MAX_WORKERS",
+    "NUMPY_HINT",
+    "_worker_embed",
+    "_worker_model",
+    "_worker_start",
+    "cached_vectors",
+    "cmd_find",
+    "embed_batches",
+    "find_chunks",
+    "find_workers",
+    "import_numpy",
+    "model_folder",
+    "model_problems",
+    "spec_chunks",
+    "venv_python",
+    "warm_cache",
+    "warm_elsewhere",
+    "warm_progress",
+    "windows",
+)
+_find_module = None
+
+
+def _bind_find(module):
+    module._pins = lambda: MODEL_PINS
+    module._batch = lambda: FIND_BATCH
+    module._embedder = lambda: Embedder
+    module._load_numpy = lambda: import_numpy()
+    module._model_dir = lambda: MODEL_DIR
+    module._chunk_words = lambda: CHUNK_WORDS
+    module._chunk_overlap = lambda: CHUNK_OVERLAP
+    module._chunk_min = lambda: CHUNK_MIN
+    module.claim_text = lambda *a, **k: claim_text(*a, **k)
+    module.norm = lambda *a, **k: norm(*a, **k)
+    module.rel = lambda *a, **k: rel(*a, **k)
+    module.tool_root = lambda *a, **k: tool_root(*a, **k)
+    module.launcher_path = lambda *a, **k: launcher_path(*a, **k)
+    module.repo_root = lambda *a, **k: repo_root(*a, **k)
+    module.state_path = lambda *a, **k: state_path(*a, **k)
+    module.git_dir = lambda *a, **k: git_dir(*a, **k)
+    module._common_dir_for_git_dir = lambda *a, **k: _common_dir_for_git_dir(*a, **k)
+    module.read_state = lambda *a, **k: read_state(*a, **k)
+    module.write_state = lambda *a, **k: write_state(*a, **k)
+    module.title = lambda *a, **k: title(*a, **k)
+    module.repo_rel = lambda *a, **k: repo_rel(*a, **k)
+    module.load = lambda *a, **k: load(*a, **k)
+    module.stamp = lambda *a, **k: stamp(*a, **k)
+    module.cmd = lambda *a, **k: cmd(*a, **k)
+    module.command = lambda *a, **k: command(*a, **k)
+    globals().setdefault("_find", module)
+    for name in _FIND_EXPORTS:
+        if name not in globals():
+            globals()[name] = getattr(module, name)
+
+
+def _load_find():
+    global _find_module
+    if _find_module is not None:
+        return _find_module
+    from . import find as module
+
+    _find_module = module
+    _bind_find(module)
+    return module
+
+
+def __getattr__(name):
+    if name == "_find":
+        return _load_find()
+    if name in _FIND_EXPORTS:
+        _load_find()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _find_verb(args):
+    _load_find()
+    return cmd_find(args)
+
 
 WATCH_PREFIX = "watch-"  # a watch entry is a table row whose id starts with this
 
@@ -14236,6 +14280,7 @@ def cmd_start(args):
         + "."
     )
     if len(col.specs) > 1 and not os.environ.get("LSPEC_NO_WARM"):
+        _load_find()
         done = warm_cache(col)
         line = (
             f"passage cache current: {done[0]} passage(s) embedded in {done[1]:.1f}s"
@@ -14831,7 +14876,7 @@ def copy_tool(root, dest):
             else root
         )
         if name == "models":
-            base = os.path.dirname(os.path.dirname(model_folder()))
+            base = tool_dir
         src = os.path.join(base, *name.split("/"))
         if not os.path.exists(src):
             raise ImportRefused(
@@ -18500,6 +18545,7 @@ def serve_passages(col, least=CHUNK_MIN):
     """Every passage of every collection file, main included, in collection and
     document order: [(path, anchor or None, text)]: the chunks find embeds, or
     with LEAST=1 every word, short claims included (exact search)."""
+    _load_find()
     return [(p, a, t) for p, s in col.specs.items() for a, t in spec_chunks(s, least)]
 
 
@@ -18546,6 +18592,7 @@ class ServeSearch:
     def __init__(self):
         import threading
 
+        _load_find()
         self.np, self.model, self.lock = import_numpy(), None, threading.Lock()
         self.problem = (
             None
@@ -18624,6 +18671,7 @@ def cmd_serve(args):
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import parse_qs, unquote, urlsplit
 
+    _load_find()
     if (
         import_numpy() is None and venv_python()
     ):  # semantic search wants numpy: the README's .venv
@@ -26117,7 +26165,7 @@ def main(argv):
             "graduate": cmd_graduate,
             "export": cmd_export,
             "copy": cmd_copy,
-            "find": cmd_find,
+            "find": _find_verb,
             "serve": cmd_serve,
             "pick": cmd_pick,
             "claim": cmd_claim,

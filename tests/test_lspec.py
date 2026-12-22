@@ -2103,6 +2103,7 @@ class C(unittest.TestCase):
             "lspec_core/tooling.py",
             "lspec_core/trace.py",
             "lspec_core/embedding.py",
+            "lspec_core/find.py",
         ):
             with self.subTest(missing=missing):
                 files = dict(base)
@@ -2120,6 +2121,7 @@ class C(unittest.TestCase):
             "lspec_core/tooling.py",
             "lspec_core/trace.py",
             "lspec_core/embedding.py",
+            "lspec_core/find.py",
         ):
             self.assertIn(name, modules)
         self.assertFalse(any("__pycache__" in name for name in modules))

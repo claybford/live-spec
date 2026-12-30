@@ -103,6 +103,16 @@ With a `.venv` in the repository, `python3 lspec.py find` uses it on its own.
 `start` and the post-commit hook keep its passage index in `.git/lspec/`
 current, so a search answers without embedding the collection first.
 
+## Reciprocal mirrors
+
+Two collections that need each other's whole main can pair mirrored tracking
+imports. Each side names the folder used by the other. For example, in A use
+`--as middle --reciprocal left` and in B use `--as left --reciprocal middle`.
+See [the pairing procedure](portability.html#reciprocal) and
+`python3 lspec.py import --help`. Use `lspec serve` to follow return links
+in a browser. To return to one-way tracking, retire the reverse import
+upstream, then run `python3 lspec.py import --update middle --unpair` in A.
+
 ## Working on this repo
 
 An agent session starts with `AGENTS.md`. Commit types come from the spec's

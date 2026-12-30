@@ -5355,16 +5355,20 @@ def has_edge(spec, src, hrefs):
     )
 
 
-def target_text_at(commit, a_path, link_href):
+def target_text_at(commit, a_path, link_href, resolve_at=None):
     """Target claim signature at COMMIT, None when the target is absent."""
-    tp, fr = resolve(a_path, link_href)
+    tp, fr = (
+        resolve_at(commit, a_path, link_href)
+        if resolve_at is not None
+        else resolve(a_path, link_href)
+    )
     if fr is None:
         return None
     tspec = file_at(commit, tp or a_path)
     return tspec.sig(fr) if tspec is not None and fr in tspec.elems else None
 
 
-def edge_introduction(root, a_path, src, href, floor, revision="HEAD"):
+def edge_introduction(root, a_path, src, href, floor, revision="HEAD", resolve_at=None):
     """The commit that introduced the edge SRC -> HREF in A_PATH, searching
     forward from the lineage floor. Introduction is keyed to the edge itself
     — the dependent claim's id plus its typed target — so an unrelated link
@@ -5391,7 +5395,7 @@ def edge_introduction(root, a_path, src, href, floor, revision="HEAD"):
         ]
         if any(l["href"] == href for l in pedges):
             continue  # the edge already existed
-        new_text = target_text_at(sha, a_path, href)
+        new_text = target_text_at(sha, a_path, href, resolve_at)
         still = {
             l["href"]
             for l in file_at(sha, a_path).links
@@ -5402,7 +5406,7 @@ def edge_introduction(root, a_path, src, href, floor, revision="HEAD"):
                 continue  # that edge survives: this one is a birth
             if (
                 new_text is not None
-                and target_text_at(parents[0], a_path, l["href"]) == new_text
+                and target_text_at(parents[0], a_path, l["href"], resolve_at) == new_text
             ):
                 raise HistoryUnavailable(
                     f"{l['href']} -> {href} at {sha[:7]}: the target's address changed "
@@ -5412,7 +5416,7 @@ def edge_introduction(root, a_path, src, href, floor, revision="HEAD"):
     raise HistoryUnavailable("committed link has no established introduction baseline")
 
 
-def review_baseline(a_path, src, href, revision="HEAD", label=None):
+def review_baseline(a_path, src, href, revision="HEAD", label=None, resolve_at=None):
     """-> (commit, provenance) the edge SRC -> HREF in A_PATH is compared
     against: the newest review event naming the claim ("review" or
     "reviewed"), else the edge's introduction ("introduced"); (None,
@@ -5430,11 +5434,13 @@ def review_baseline(a_path, src, href, revision="HEAD", label=None):
     head = commit_sha(revision, root)
     store = baseline_store(root, head, boundaries) if head else None
     key = f"{repo_rel(a_path)}\0{src}\0{href}"
+    if resolve_at is not None:
+        key += "\0reciprocal"
     if store is not None and key in store:
         return tuple(store[key])
     display = revision if label is None else label
     try:
-        result = _review_baseline(root, a_path, src, href, boundaries, revision)
+        result = _review_baseline(root, a_path, src, href, boundaries, revision, resolve_at)
     except HistoryUnavailable as e:
         relabeled = _relabel_history_error(e, revision, display)
         if relabeled is e:
@@ -6382,7 +6388,7 @@ def flush_merges():
 atexit.register(flush_merges)
 
 
-def _review_baseline(root, a_path, src, href, boundaries, revision):
+def _review_baseline(root, a_path, src, href, boundaries, revision, resolve_at=None):
     name = f"{repo_rel(a_path)}#{src}"
     try:
         floor = lineage_floor(root, a_path, revision)
@@ -6393,7 +6399,10 @@ def _review_baseline(root, a_path, src, href, boundaries, revision):
             return None, "uncommitted"
         if boundaries:
             raise HistoryIncomplete("shallow clone")
-        return edge_introduction(root, a_path, src, href, floor, revision), "introduced"
+        return (
+            edge_introduction(root, a_path, src, href, floor, revision, resolve_at),
+            "introduced",
+        )
     except HistoryUnavailable:
         raise
     except (RuntimeError, OSError) as e:
@@ -6443,14 +6452,74 @@ IMPORT_DECL = re.compile(
 )
 
 
+def reciprocal_id(source, root=None):
+    """Comparable transport address, never a fetch. Keep local paths distinct
+    from hosted paths and preserve non-default ports and case-sensitive paths."""
+    from urllib.parse import unquote, urlsplit
+
+    if not source:
+        return ""
+    location = source
+    if "://" not in source and not os.path.isabs(source):
+        scp = re.fullmatch(r"(?:[^/@:]+@)?([^/:]+):(.+)", source)
+        if scp and len(scp[1]) > 1:
+            location = "ssh://" + scp[1] + "/" + scp[2].lstrip("/")
+    if "://" in location:
+        try:
+            url = urlsplit(location)
+            host, port = url.hostname, url.port
+        except ValueError:
+            return ""
+        if url.scheme == "file" and host in (None, "localhost"):
+            from urllib.request import url2pathname
+
+            location = url2pathname(url.path)
+        else:
+            path = unquote(url.path).strip("/").removesuffix(".git")
+            if not host or not path:
+                return ""
+            if host == "github.com":
+                path = path.lower()
+            default = {"https": 443, "ssh": 22, "http": 80, "git": 9418}
+            suffix = "" if port in (None, default.get(url.scheme)) else f":{port}"
+            return f"remote:{host}{suffix}/{path}"
+    if not os.path.isabs(location):
+        location = os.path.join(root or os.getcwd(), location)
+    return "local:" + os.path.normcase(os.path.realpath(location))
+
+
+def reciprocal_ids(root):
+    """Addresses of the receiving checkout, including its primary worktree."""
+    root = os.path.abspath(root)
+    identities = {reciprocal_id(root), reciprocal_id(repo_source(root), root)}
+    common = git("rev-parse", "--git-common-dir", cwd=root, check=False).strip()
+    if common and os.path.basename(common) == ".git":
+        identities.add(reciprocal_id(os.path.dirname(os.path.join(root, common))))
+    return identities - {""}
+
+
+RECIPROCAL_ATTR = re.compile(
+    r"""\sdata-reciprocal(?=[\s=>]|$)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""",
+    re.I,
+)
+
+
 def import_decl(row):
-    """The import declaration of a split row — {source, rev, edits, version}
+    """The import declaration of a split row — source, rev, edits, version
+    and an optional reciprocal name on the row. Read the other fields
     from its one <code data-import> element — or None for a plain split row;
     a string names a malformed declaration."""
     found = [
         html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip()
         for m in IMPORT_RE.finditer(row)
     ]
+    # The return name belongs to this split row, never a descendant's markup.
+    tag = row.partition(">")[0]
+    marker = RECIPROCAL_ATTR.findall(tag)
+    if marker:
+        peer = html.unescape("".join(marker[0]))
+        if len(marker) != 1 or not import_name_ok(peer) or not found:
+            return "data-reciprocal requires one valid return name on an import row"
     if not found:
         return None
     if len(found) > 1:
@@ -6461,12 +6530,34 @@ def import_decl(row):
             f"malformed data-import {found[0]!r}: the form is "
             "SOURCE @ REV mirrored|melded pinned|tracking"
         )
+    if marker and m.groups()[2:] != ("mirrored", "tracking"):
+        return "data-reciprocal requires a mirrored tracking import"
     return {
         "source": m.group(1),
         "rev": m.group(2),
         "edits": m.group(3),
         "version": m.group(4),
+        **({"reciprocal": peer} if marker else {}),
     }
+
+
+def _split_hrefs(row):
+    """HTML file targets in a split row's selection cell."""
+    cell = re.search(r"<td\b[^>]*>(.*?)</td>", row, re.S)
+    return re.findall(r'href="([^"#]+\.html)(?:#[^"]*)?"', cell[1]) if cell else []
+
+
+def _split_would_cycle(edges, parent, child):
+    """Whether another justification closes a cycle in the split graph."""
+    pending, seen = [child], set()
+    while pending:
+        path = pending.pop()
+        if path == parent:
+            return True
+        if path not in seen:
+            seen.add(path)
+            pending.extend(edges.get(path, ()))
+    return False
 
 
 def _collection_blob_wanted(root, main, read_basis):
@@ -6514,6 +6605,11 @@ class Collection:
         self.imports = (
             {}
         )  # name -> {source, rev, edits, version, dir, entry, row: (path, rid)}
+        self.returns = {}  # omitted absolute directory -> immediate importer directory
+        self._return_rows = {}  # omitted directory -> declaration and its location
+        self._reciprocal_members = set()
+        self._reciprocal_splits = {}
+        self._local_reciprocal_ids = None
         self._build()
 
     # ---- imports
@@ -6536,9 +6632,8 @@ class Collection:
     def imported(self, path):
         return bool(self.import_chain(path))
 
-    def _record_import(self, p, rid, row, child):
+    def _record_import(self, p, rid, decl, child):
         """Register the import a split row declares; None for a plain row."""
-        decl = import_decl(row)
         if isinstance(decl, str):
             self.fails.append(f"[import] {rid} in {rel(p)}: {decl}")
             return
@@ -6572,6 +6667,168 @@ class Collection:
             "row": (p, rid),
             "nested": self.imported(p),
         }
+
+    def _local_ids(self):
+        if self._local_reciprocal_ids is None:
+            root = repo_root()
+            self._local_reciprocal_ids = reciprocal_ids(root) if root else set()
+        return self._local_reciprocal_ids
+
+    def _return_present(self, directory):
+        """Test the omitted directory itself or any tracked entry below it."""
+        if self.basis == "worktree":
+            return os.path.lexists(directory)
+        root = repo_root()
+        name = posix(os.path.relpath(directory, root))
+        listing = (
+            index_listing(root)
+            if self._read_basis == "staged"
+            else tree_listing(root, self._read_basis)
+        )
+        return name in listing or any(p.startswith(name + "/") for p in listing)
+
+    def _record_return(self, p, rid, decl, child, chain, directory):
+        """Cut the declared reverse split, retaining its original evidence."""
+        incoming = chain[-1]
+        parent_main = incoming["row"][0]
+        where = f"[reciprocal] {rid} in {rel(p)}"
+        expected = os.path.join(directory, os.path.basename(parent_main))
+        source = reciprocal_id(decl["source"]) if isinstance(decl, dict) else ""
+        if (
+            p != incoming["entry"]
+            or child != expected
+            or not isinstance(decl, dict)
+            or (decl["edits"], decl["version"]) != ("mirrored", "tracking")
+            or decl.get("reciprocal", incoming["name"]) != incoming["name"]
+            or not source
+            or source == reciprocal_id(incoming["source"])
+            # Transport establishes the repository address at the top level.
+            # Historical checks and relocated clones need only the committed pair.
+            or (len(chain) > 1 and source != reciprocal_id(chain[-2]["source"]))
+        ):
+            self.fails.append(f"{where}: mismatched reciprocal return to {rel(expected)}")
+        elif directory in self.returns:
+            self.fails.append(f"{where}: reciprocal return declared twice for {rel(directory)}")
+        elif self._return_present(directory):
+            self.fails.append(f"{where}: reciprocal return directory must be omitted: {rel(directory)}")
+        else:
+            target = os.path.dirname(parent_main)
+            self.returns[directory] = target
+            self._return_rows[directory] = {
+                **decl,
+                "dir": directory,
+                "target": target,
+                "entry": child,
+                "row": (p, rid),
+            }
+
+    def _valid_reciprocal_branch(self, p, rid, decl, child, chain):
+        """Validate an ordinary retained branch within a reciprocal projection."""
+        incoming = chain[-1] if chain else None
+        marked = isinstance(decl, dict) and decl.get("reciprocal")
+        where = f"[reciprocal] {rid} in {rel(p)}"
+        if incoming and not child.startswith(incoming["dir"] + os.sep):
+            self.fails.append(f"{where}: split escapes its component at {rel(child)}")
+            return False
+        if (
+            incoming and decl is None
+            and child.startswith(os.path.join(incoming["dir"], IMPORTS_DIR) + os.sep)
+        ):
+            self.fails.append(f"{where}: split reaches an undeclared import at {rel(child)}")
+            return False
+        if marked:
+            entry = incoming["entry"] if incoming else self.main
+            component = incoming["dir"] if incoming else repo_root() or os.path.dirname(self.main)
+            if p != entry or os.path.dirname(p) != component:
+                self.fails.append(f"{where}: reciprocal imports are declared in the component's root main")
+                return False
+            prefix = os.path.join(component, IMPORTS_DIR) + os.sep
+            parts = child[len(prefix) :].split(os.sep) if child.startswith(prefix) else []
+            if len(parts) != 2 or not import_name_ok(parts[0]):
+                self.fails.append(f"{where}: reciprocal import must link its root main under imports/<name>/")
+                return False
+        if not isinstance(decl, dict):
+            return True
+        source = reciprocal_id(decl["source"])
+        if marked and not source:
+            self.fails.append(f"{where}: reciprocal import needs a repository source identity")
+            return False
+        ancestors = self._local_ids() | {reciprocal_id(r["source"]) for r in chain}
+        if source and (source in ancestors or (marked and source in self._reciprocal_members)):
+            self.fails.append(f"{where}: unpaired reciprocal return or cycle to {decl['source']}")
+            return False
+        if marked:
+            self._reciprocal_members.add(source)
+        return True
+
+    def _split_children(self, p, spec):
+        chain = self.import_chain(p)
+        incoming = chain[-1] if chain else None
+        back = incoming.get("reciprocal") if incoming else None
+        directory = os.path.join(incoming["dir"], IMPORTS_DIR, back) if back else None
+        active = any(rec.get("reciprocal") for rec in chain)
+        split_sink = self.fyi if self.mirrored(p) else self.fails
+        for rid, row in spec.rows("dl-split-"):
+            files = _split_hrefs(row)
+            marked = bool(RECIPROCAL_ATTR.search(row.partition(">")[0]))
+            decl = import_decl(row)
+            reciprocal = active or marked
+            sink = self.fails if marked else split_sink
+            paths = [os.path.abspath(os.path.join(os.path.dirname(p), f)) for f in files]
+            if len(files) != 1:
+                if (active and isinstance(decl, str)) or (
+                    directory and any(path.startswith(directory + os.sep) for path in paths)
+                ):
+                    sink = self.fails
+                sink.append(
+                    f"[split] {rid} in {rel(p)}: selection "
+                    f"cell must link exactly one file (found {len(files)})"
+                )
+                continue
+            lexical = paths[0]
+            child = canon(lexical)
+            if directory and lexical.startswith(directory + os.sep):
+                self._record_return(p, rid, decl, lexical, chain, directory)
+                continue
+            if reciprocal:
+                if isinstance(decl, str):
+                    self.fails.append(f"[import] {rid} in {rel(p)}: {decl}")
+                    continue
+                if os.path.normcase(child) != os.path.normcase(lexical):
+                    self.fails.append(
+                        f"[reciprocal] {rid} in {rel(p)}: split path traverses a symlink"
+                    )
+                    continue
+                if not self._valid_reciprocal_branch(p, rid, decl, child, chain):
+                    continue
+            if child in self.parents:
+                if reciprocal:
+                    if _split_would_cycle(self._reciprocal_splits, p, child):
+                        self.fails.append(
+                            f"[reciprocal] {rid} in {rel(p)}: split cycle to {rel(child)}"
+                        )
+                        continue
+                    self._reciprocal_splits.setdefault(p, set()).add(child)
+                if any(
+                    rec.get("reciprocal") and rec["entry"] == child
+                    for rec in self.import_chain(child)
+                ):
+                    sink = self.fails
+                sink.append(
+                    f"[split] {rel(child)} justified twice "
+                    f"({self.parents[child][1]}, {rid}) — one parent per file"
+                )
+                continue
+            if not self._exists(child):
+                sink.append(
+                    f"[split] {rid} in {rel(p)} links {files[0]}, which does not exist (ghost row)"
+                )
+                continue
+            self._record_import(p, rid, decl, child)
+            if reciprocal:
+                self._reciprocal_splits.setdefault(p, set()).add(child)
+            self.parents[child] = (p, rid)
+            yield child
 
     def _read(self, p):
         """-> (Spec|None, error|None). None spec = absent at this basis."""
@@ -6620,40 +6877,13 @@ class Collection:
             if s is None:
                 continue  # main/file absent at this basis: empty collection
             self.specs[p] = s
-            for rid, row in s.rows("dl-split-"):
-                tds = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
-                files = (
-                    re.findall(r'href="([^"#]+\.html)(?:#[^"]*)?"', tds[0])
-                    if tds
-                    else []
-                )
-                sink = self.fyi if self.mirrored(p) else self.fails
-                if len(files) != 1:
-                    sink.append(
-                        f"[split] {rid} in {rel(p)}: selection "
-                        f"cell must link exactly one file (found {len(files)})"
-                    )
-                    continue
-                child = canon(os.path.join(os.path.dirname(p), files[0]))
-                if child in self.parents:
-                    sink.append(
-                        f"[split] {rel(child)} justified twice "
-                        f"({self.parents[child][1]}, {rid}) — one parent per file"
-                    )
-                    continue
-                if not self._exists(child):
-                    (self.fyi if self.mirrored(p) else self.fails).append(
-                        f"[split] {rid} in {rel(p)} links {files[0]}, which does not exist (ghost row)"
-                    )
-                    continue
-                self._record_import(p, rid, row, child)
-                self.parents[child] = (p, rid)
-                queue.append(child)
+            queue.extend(self._split_children(p, s))
+        orphan_fails = set()
         for p, s in self.specs.items():
             for l in s.links:
                 if l["rel"] == "external":  # declared outside this collection
                     continue
-                tgt, _ = resolve(p, l["href"])
+                tgt, _ = self.resolve_ref(p, l["href"])
                 if (
                     tgt
                     and tgt not in self.specs
@@ -6661,21 +6891,13 @@ class Collection:
                     and tgt.endswith(".html")
                 ):
                     self.orphans.add(tgt)
+                    if not self.mirrored(p) or (
+                        not self.mirrored(tgt) and resolve(p, l["href"])[0] == tgt
+                    ):
+                        orphan_fails.add(tgt)
         for o in sorted(self.orphans):
-            # An orphan inside a mirrored import is upstream's defect (FYI);
-            # one the importer's own files link is the importer's.
-            linked_by_owned = any(
-                not self.mirrored(p)
-                and any(
-                    resolve(p, l["href"])[0] == o
-                    for l in s.links
-                    if l["rel"] != "external"
-                )
-                for p, s in self.specs.items()
-            )
-            (
-                self.fails if linked_by_owned or not self.mirrored(o) else self.fyi
-            ).append(
+            # A mirrored link returning to a now-uncollected file is FYI.
+            (self.fails if o in orphan_fails else self.fyi).append(
                 f"[split] {rel(o)} is linked from the collection but has no split row (orphan)"
             )
         root = os.path.dirname(self.main)
@@ -6708,9 +6930,38 @@ class Collection:
                 self.disconnected.append(fp)
 
     # ---- addressing
+    def _follow_returns(self, path):
+        path = os.path.abspath(path)
+        evidence = []
+        while True:
+            for directory, target in self.returns.items():
+                if path == directory or path.startswith(directory + os.sep):
+                    evidence.append(self._return_rows[directory])
+                    path = target + path[len(directory) :]
+                    break  # the destination is an ancestor, so each hop shortens
+            else:
+                return canon(path), evidence
+
+    def resolve_path(self, path):
+        """Resolve a collection path through any omitted reciprocal branches."""
+        return self._follow_returns(path)[0] if self.returns else canon(path)
+
+    def return_evidence(self, path):
+        """Recorded declarations traversed by PATH, in order of traversal."""
+        return self._follow_returns(path)[1] if self.returns else []
+
+    def resolve_ref(self, from_path, href):
+        """Like resolve, using this collection's reciprocal return directories."""
+        if not self.returns:
+            return resolve(from_path, href)
+        path, _, frag = href.partition("#")
+        if not path or is_external(path):
+            return resolve(from_path, href)
+        return self.resolve_path(os.path.join(os.path.dirname(from_path), path)), frag
+
     def parse_target(self, target):
         path, _, frag = target.partition("#")
-        p = canon(path) if path else self.main
+        p = self.resolve_path(path) if path else self.main
         if p not in self.specs:
             raise ValueError(f"{rel(p)} is not in the collection")
         if frag and frag not in self.specs[p].elems:
@@ -6721,7 +6972,7 @@ class Collection:
         """Every resolved internal link: (from_path, link, to_path, frag)."""
         for p, s in self.specs.items():
             for l in s.links:
-                tgt, frag = resolve(p, l["href"])
+                tgt, frag = self.resolve_ref(p, l["href"])
                 if frag is None and tgt is None:
                     continue
                 yield p, l, (tgt or p), frag
@@ -6736,6 +6987,38 @@ class Collection:
         for fp, l, tp, fr in self.edges():
             if is_dep(l):
                 yield fp, l, tp, fr
+
+
+def collection_ref(col, path, href):
+    """Resolve a link, including for standalone specimens without a collection."""
+    return getattr(col, "resolve_ref", resolve)(path, href)
+
+
+def historical_refs(main):
+    """Resolve a historical href using the return declarations at its own basis."""
+    views = {}
+    root = Path(canon(main)).parent
+
+    def at(revision, path, href):
+        target, frag = resolve(path, href)
+        if target is None:
+            return target, frag
+        # Only a nested import path can return. The checkout itself may
+        # live under imports/, and an older revision may name a different return.
+        try:
+            parts = Path(target).relative_to(root).parts
+        except ValueError:
+            return target, frag
+        if parts.count(IMPORTS_DIR) < 2:
+            return target, frag
+        if revision not in views:
+            view = Collection(main, basis=revision)
+            if view.read_fails:
+                raise HistoryUnavailable("; ".join(view.read_fails))
+            views[revision] = view
+        return views[revision].resolve_ref(path, href)
+
+    return at
 
 
 IMPORTS_DIR = (
@@ -7092,7 +7375,7 @@ def count_checksums(spec, facts, fails, where):
             )
 
 
-def volatile_ordinals(spec, collection_paths=()):
+def volatile_ordinals(spec, collection_paths=(), resolve_ref=resolve):
     """Count §N / &sect;N in prose. A §N addresses *this collection* only when
     it is bare or inside a link into the collection; inside a link to anything
     else (http, a .md, a sibling collection) or inside <cite> it is a citation
@@ -7100,7 +7383,7 @@ def volatile_ordinals(spec, collection_paths=()):
 
     def leaving(m):
         href = m.group(1)
-        tgt, frag = resolve(spec.path, href)
+        tgt, frag = resolve_ref(spec.path, href)
         if tgt is None and frag is None:
             return " "  # external scheme
         if tgt is None or tgt in collection_paths:
@@ -7251,7 +7534,7 @@ def slot_dispositions(col):
         if col.mirrored(p):
             continue
         for l in s.links:
-            tp, fr = resolve(p, l["href"])
+            tp, fr = collection_ref(col, p, l["href"])
             tp = tp or p
             if not fr:
                 continue
@@ -7575,6 +7858,7 @@ def check_structure(col, specimens=True, markers=True):
     fails = list(col.fails)
     mirrored = getattr(col, "mirrored", lambda p: False)
     imported = getattr(col, "imported", lambda p: False)
+    resolve_ref = getattr(col, "resolve_ref", resolve)
     commit_types(col, fails)
     main = getattr(col, "main", None)
     if main is not None:
@@ -7613,7 +7897,7 @@ def check_structure(col, specimens=True, markers=True):
             if s.ids.count(i) > 1:
                 fails.append(f"[dup-id] {r}: id={i!r} defined {s.ids.count(i)}x")
         for l in s.links:
-            tgt, frag = resolve(p, l["href"])
+            tgt, frag = resolve_ref(p, l["href"])
             if tgt is None and frag is None:
                 continue
             if tgt is None:
@@ -7705,7 +7989,7 @@ def check_structure(col, specimens=True, markers=True):
                         f"{link['href']!r}; a reference cites its target's id "
                         f"as link text (dl-rowname)"
                     )
-        n = volatile_ordinals(s, col.specs)
+        n = volatile_ordinals(s, col.specs, resolve_ref)
         if n:
             fails.append(
                 f"[ordinal] {r}: {n} volatile section reference(s) "
@@ -7856,6 +8140,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
     obligations, so edges from those files are not computed at all."""
     owed = []
     root = repo_root()
+    mirrored = getattr(col, "mirrored", lambda p: False)
     if root is None:
         return [
             {
@@ -7866,6 +8151,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                 "note": "not a git checkout",
             }
             for fp, l, tp, fr in col.depends_on_edges()
+            if not mirrored(fp)
         ]
     if head_status() == "unborn":
         # No committed state: nothing is owed against, and nothing is unknown.
@@ -7879,11 +8165,11 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                 "incomplete": "no commits yet",
             }
             for fp, l, tp, fr in col.depends_on_edges()
-            if l["src"] is not None
+            if l["src"] is not None and not mirrored(fp)
         ]
     read_basis = _basis_read_ref(basis, root)
     cache, seen, dirty_cache = {}, {}, {}
-    mirrored = getattr(col, "mirrored", lambda p: False)
+    resolve_at = historical_refs(col.main) if getattr(col, "returns", None) else None
     edges = list(col.depends_on_edges())
     if basis != "staged":
         _prefetch_owed_edge_blobs(col, root, read_basis, edges, pending_seeds)
@@ -7900,6 +8186,7 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                 l["href"],
                 "HEAD" if basis == "staged" else read_basis,
                 label="HEAD" if basis == "staged" else basis,
+                resolve_at=resolve_at,
             )
             rec = {
                 "dependent": (fp, l["src"]),
@@ -7912,10 +8199,15 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                 owed.append(rec)
                 seen[pair] = rec
             else:
-                _prefetch_immutable_path_blobs(root, base, (fp, tp))
-                key = (base, tp)
+                old_target = tp
+                if resolve_at is not None:
+                    old_target = resolve_at(base, fp, l["href"])[0] or fp
+                if old_target != tp:
+                    rec["baseline_target"] = old_target
+                _prefetch_immutable_path_blobs(root, base, (fp, old_target))
+                key = (base, old_target)
                 if key not in cache:
-                    cache[key] = file_at(base, tp)
+                    cache[key] = file_at(base, old_target)
                 bkey = (basis, tp)
                 if bkey not in cache:
                     cache[bkey] = spec_at_basis(tp, read_basis, label=basis)
@@ -7943,6 +8235,10 @@ def owed_reviews(col, dirty_paths=None, basis="HEAD", pending_seeds=()):
                     seen[pair] = rec
                 elif btext != htext:
                     rec.update(kind="content", note=sig_views(btext, htext))
+                    owed.append(rec)
+                    seen[pair] = rec
+                elif old_target != tp:
+                    rec.update(kind="address", note=f"target at baseline was {addr(old_target, fr)}")
                     owed.append(rec)
                     seen[pair] = rec
                 # moved source: same href in baseline file under a different source id —
@@ -8133,7 +8429,7 @@ def print_owed(owed, prefix="REVIEW", col=None):
             print(paint(f"    baseline {r['baseline'][:7]} ({r['how']})", "grey"))
 
 
-def head_edges(col, root):
+def head_edges(col, root, head=None):
     """Depends-on edges as of HEAD: (fp, link, tp, fr). Files identical in
     HEAD and the index contribute the collection's own edges; changed or
     deleted files are read from their HEAD trees, so an obligation a staged
@@ -8143,14 +8439,15 @@ def head_edges(col, root):
         if n.endswith(".html"):
             files.add(canon(os.path.join(root, n)))
     edges = []
+    view = head or col
     for p in sorted(files):
         s = file_at("HEAD", p)  # None: the file is new in this commit
-        if s is None or col.mirrored(p):
+        if s is None or view.mirrored(p):
             continue
         for l in s.links:
             if not is_dep(l) or l["src"] is None:
                 continue
-            tgt, fr = resolve(p, l["href"])
+            tgt, fr = view.resolve_ref(p, l["href"])
             if tgt is None and fr is None:
                 continue
             edges.append((p, l, tgt or p, fr))
@@ -8180,17 +8477,15 @@ def disappear_cause(r, col):
         if r["kind"] == "unknown":
             return f"clearance cannot be established ({r['note']})", True
         links = [l for l in s.links_in(src) if is_dep(l)]
-        if not any(
-            (resolve(fp, l["href"])[0] or fp, resolve(fp, l["href"])[1]) == (tp, fr)
-            for l in links
-        ):
+        destinations = (collection_ref(col, fp, l["href"]) for l in links)
+        if not any((target or fp, frag) == (tp, fr) for target, frag in destinations):
             return "dependency removed; record a review of the surviving claim", True
         # The link stands, so the obligation left only if the target's staged
         # text equals the baseline text; anything less established blocks.
         base = r.get("baseline")
         if base is None:
             return "clearance cannot be established (no baseline tree)", True
-        bspec = file_at(base, tp)
+        bspec = file_at(base, r.get("baseline_target", tp))
         staged = spec_at_basis(tp, "staged")
         if (
             bspec is None
@@ -8845,8 +9140,9 @@ def find_id(ctx, ident):
     path, sep, frag = ident.partition("#")
     if not sep:
         path, frag = "", ident
+    target = ctx.staged.resolve_path(path) if path else None
     for p, s in ctx.staged.specs.items():
-        if frag in s.elems and (not path or canon(path) == p or repo_rel(p) == path):
+        if frag in s.elems and (not path or target == p or repo_rel(p) == path):
             return p, frag
     return None
 
@@ -9399,6 +9695,11 @@ def mechanical_items(ctx, today):
     return items
 
 
+def _import_settings(rec):
+    return (rec["source"], rec["rev"], rec["edits"], rec["version"],
+            rec.get("reciprocal") or "")
+
+
 def mirror_items(ctx):
     """Mechanical: a staged change to mirrored content that `lspec import`
     did not write. The manifest (lspec/imports.json, transaction state) holds
@@ -9457,21 +9758,18 @@ def mirror_items(ctx):
         if rec["nested"] or rec["edits"] != "mirrored":
             continue
         was = before.get(key)
-        changed = was is None or (
-            was["rev"],
-            was["source"],
-            was["edits"],
-            was["version"],
-        ) != (rec["rev"], rec["source"], rec["edits"], rec["version"])
+        changed = (
+            was is None or _import_settings(was) != _import_settings(rec)
+            or was["entry"] != rec["entry"]
+        )
         if not changed:
             continue  # the committed record stands; the manifest is evidence for changes
         known = manifest.get(rec["name"])
         p, rid = rec["row"]
-        if known is None or (
-            known.get("rev"),
-            known.get("source"),
-            known.get("edits"),
-        ) != (rec["rev"], rec["source"], "mirrored"):
+        if (known is None
+                or any(known.get(k) != rec.get(k)
+                       for k in ("rev", "source", "edits", "version", "reciprocal"))
+                or known.get("entry") != posix(os.path.relpath(rec["entry"], rec["dir"]))):
             why = (
                 "no import manifest in this worktree"
                 if known is None
@@ -9490,7 +9788,9 @@ def mirror_items(ctx):
                     ),
                 )
             )
-            continue
+            # A setting mismatch must not hide a second, independent byte change.
+            if known is None:
+                continue
         base = repo_rel(rec["dir"]) + "/"
         present = {
             n[len(base) :]: oid for n, oid in index.items() if n.startswith(base)
@@ -9539,7 +9839,7 @@ def import_items(ctx):
         was = before.get(key)
         p, rid = rec["row"]
         name = f"{IMPORTS_DIR}/{rec['name']}"
-        fields = (rec["source"], rec["rev"], rec["edits"], rec["version"])
+        fields = _import_settings(rec)
         if was is None:
             expect = "adopted"
             question = (
@@ -9549,7 +9849,7 @@ def import_items(ctx):
                 "to reach one part (answer adopted, stating what it is)? If not, wait for "
                 "upstream to pinch off the subject."
             )
-        elif (was["source"], was["rev"], was["edits"], was["version"]) != fields:
+        elif _import_settings(was) != fields or was["entry"] != rec["entry"]:
             expect = "updated"
             question = (
                 f"{name} changes from {was['edits']}, {was['version']} @ {was['rev'][:12]} "
@@ -9559,6 +9859,11 @@ def import_items(ctx):
             )
         else:
             continue
+        if rec.get("reciprocal"):
+            question += (
+                f" Is imports/{rec['reciprocal']}/ the agreed return folder upstream, "
+                "including during initial setup, and do the other branches belong in the mirror?"
+            )
         unit = sorted(rel(q) for q in col.specs if q.startswith(rec["dir"] + os.sep))
         # Bound to everything the excerpt shows the answerer: the row's whole
         # text (what is adopted, rejected and why), not only its fields.
@@ -9691,7 +9996,7 @@ def open_claims(col, p, raw, text):
     """The counts an Open clause states: [int], empty when it states none."""
     claims = [number_value(m.group(1)) for m in OPEN_COUNT.finditer(text)]
     for m in OPEN_IN.finditer(raw):
-        tp, _ = resolve(p, m.group(2) or m.group(3))
+        tp, _ = collection_ref(col, p, m.group(2) or m.group(3))
         if (tp or p) in col.specs:
             claims.append(number_value(m.group(1)))
     if OPEN_NONE.match(text):
@@ -9764,7 +10069,7 @@ def derived_open_failures(col, p, spec):
         )
     cited, scopes = set(), False
     for link in links:
-        tp, frag = resolve(p, link["href"])
+        tp, frag = collection_ref(col, p, link["href"])
         tp = tp or p
         if tp not in col.specs or getattr(col, "mirrored", lambda path: False)(tp):
             continue
@@ -9859,7 +10164,7 @@ def derived_locked_failures(col, p, spec, rows):
             )
     mirrored = getattr(col, "mirrored", lambda path: False)
     for link in links:
-        tp, frag = resolve(p, link["href"])
+        tp, frag = collection_ref(col, p, link["href"])
         tp = tp or p
         if not frag or not frag.startswith("dl-") or (tp, frag) in rows:
             continue
@@ -9905,7 +10210,7 @@ def watch_entries(col, owned=True):
 def links_watch(col, p, links):
     """True when one of LINKS (href, rel) from file P targets a watch entry."""
     for href, _ in links:
-        tp, fr = resolve(p, href)
+        tp, fr = collection_ref(col, p, href)
         tp = tp or p
         if (
             fr
@@ -10035,14 +10340,14 @@ def review_subject_items(ctx, named, retired):
     sources = {
         f"{repo_rel(fp)}#{l['src']}"
         for fp, l, _, _ in col.depends_on_edges()
-        if l["src"]
+        if l["src"] and not col.mirrored(fp)
     }
     sources |= {f"{repo_rel(fp)}#{l['src']}" for fp, l, _, _ in retired}
     if ctx.head is not None:
         sources |= {
             f"{repo_rel(fp)}#{l['src']}"
             for fp, l, _, _ in ctx.head.depends_on_edges()
-            if l["src"]
+            if l["src"] and not ctx.head.mirrored(fp)
         }
     sources |= awaiting_confirmation(ctx.root, ctx.request)
     for name in sorted(named - sources):
@@ -10080,7 +10385,11 @@ def head_obligations(ctx):
     col = ctx.staged
     try:
         return owed_reviews(
-            SimpleNamespace(depends_on_edges=lambda: iter(head_edges(col, ctx.root)))
+            SimpleNamespace(
+                depends_on_edges=lambda: iter(head_edges(col, ctx.root, ctx.head)),
+                main=col.main,
+                returns=getattr(ctx.head, "returns", None),
+            )
         )
     except HistoryUnavailable as e:
         return [
@@ -10093,7 +10402,7 @@ def head_obligations(ctx):
                 **({"incomplete": str(e)} if isinstance(e, HistoryIncomplete) else {}),
             }
             for fp, l, tp, fr in col.depends_on_edges()
-            if l["src"] is not None
+            if l["src"] is not None and not col.mirrored(fp)
         ]
 
 
@@ -10709,7 +11018,7 @@ def derived_item(ctx, head, status_path=None, include_unlinked=True):
     linked, linked_by, whole_files, via_file = [], {}, {}, set()
     for p, s in status:
         for l in s.links_in("status"):
-            tp, fr = resolve(p, l["href"])
+            tp, fr = col.resolve_ref(p, l["href"])
             tp = tp or p
             # A target outside the collection (a rel=external file) is not a
             # source this tool can read or compare; including it would report
@@ -10812,7 +11121,7 @@ def derived_item(ctx, head, status_path=None, include_unlinked=True):
             view.append("  was: " + (ctx.head_specs[p].text("status") or ""))
             view.append("  now: " + now)
             for href in changed_clause_links(ctx.head_specs[p], s, "status"):
-                tp, fr = resolve(p, href)
+                tp, fr = col.resolve_ref(p, href)
                 if fr:
                     whole.add((tp or p, fr))
         else:
@@ -11021,17 +11330,19 @@ def neighbor_relations(ctx):
         for l in col.specs[p].links:
             if l["src"] != eid:
                 continue
-            tp, fr = resolve(p, l["href"])
+            tp, fr = col.resolve_ref(p, l["href"])
             tp = tp or p
             if fr and tp in col.specs and fr in col.specs[tp].elems:
                 neighbors.setdefault((tp, fr), set()).add(
                     claim_rel(ctx, p, eid, "cited by")
                 )
     for q, sq in col.specs.items():
+        if col.mirrored(q):
+            continue  # a mirrored dependent's review belongs to its upstream
         for l in sq.links:
             if not l["src"]:
                 continue
-            tp, fr = resolve(q, l["href"])
+            tp, fr = col.resolve_ref(q, l["href"])
             if fr is None:
                 continue
             tp = tp or q
@@ -11056,7 +11367,7 @@ def changed_dependencies(ctx, np_, nid):
     col = ctx.staged
     out = []
     for l in col.specs[np_].links_in(nid):
-        tp, fr = resolve(np_, l["href"])
+        tp, fr = col.resolve_ref(np_, l["href"])
         tp = tp or np_
         if not is_dep(l) or l["src"] != nid or not fr:
             continue
@@ -11197,7 +11508,8 @@ def unanchored_links(ctx):
             for l in spec.links:
                 if l["src"] is not None or not start <= l["off"] < end:
                     continue
-                tp, fr = resolve(p, l["href"])
+                view = (ctx.head or ctx.staged) if text[0] == "-" else ctx.staged
+                tp, fr = view.resolve_ref(p, l["href"])
                 tp = tp or p
                 if fr and tp in ctx.staged.specs and fr in ctx.staged.specs[tp].elems:
                     where = "added" if text[0] == "+" else "removed"
@@ -11268,6 +11580,7 @@ SESSION_FORMAT = "lspec-session-1"
 SESSION_ROLES = ("operating", "upstream", "importer", "participant")
 SESSION_STATES = ("uncommitted", "staged", "committed", "submitted", "landed")
 SESSION_OWNERS = ("importer", "upstream")
+SESSION_IMPORT_FIELDS = ("edits", "version", "rev", "source", "reciprocal", "entry")
 
 
 def session_common_dir():
@@ -11365,20 +11678,28 @@ def session_repo_now(path):
     return {"branch": branch or None, "head": head or None}
 
 
+def _session_import_fields(record):
+    fields = {key: record[key] for key in SESSION_IMPORT_FIELDS if key in record}
+    if fields.get("entry"):
+        fields["entry"] = posix(fields["entry"])
+    return fields
+
+
 def session_import_decls(main_path):
     """The split-row import declarations of MAIN, without loading the collection."""
+    main_path = canon(main_path)
     try:
-        with open(main_path, encoding="utf-8") as f:
-            text = f.read()
+        spec = Spec(main_path)
     except OSError:
         return None
+    directory = os.path.dirname(main_path)
     out = {}
-    for m in re.finditer(
-        r'<tr\b[^>]*\bid="dl-split-([^"]+)"[^>]*>.*?</tr>', text, re.S
-    ):
-        decl = import_decl(m.group(0))
-        if isinstance(decl, dict):
-            out[m.group(1)] = decl
+    for rid, row in spec.rows("dl-split-"):
+        decl = import_decl(row)
+        files = _split_hrefs(row)
+        if isinstance(decl, dict) and len(files) == 1:
+            decl["entry"] = canon(os.path.join(directory, files[0]))
+            out[rid.removeprefix("dl-split-")] = _session_import_fields(decl)
     return out
 
 
@@ -11416,10 +11737,11 @@ def session_stale(data):
                 if cur is None:
                     stale.append(f"import {name}: declaration gone")
                     continue
+                before = _session_import_fields(rec)
                 moved = [
-                    f"{k} {rec.get(k)} -> {cur.get(k)}"
-                    for k in ("edits", "version", "rev", "source")
-                    if rec.get(k) != cur.get(k)
+                    f"{key} {before.get(key)} -> {cur.get(key)}"
+                    for key in SESSION_IMPORT_FIELDS
+                    if before.get(key) != cur.get(key)
                 ]
                 if moved:
                     stale.append(f"import {name}: settings moved ({'; '.join(moved)})")
@@ -11446,6 +11768,7 @@ def session_lines(data, stale, path):
         out.append(
             f"  import {rec.get('name')}: {rec.get('edits')}, {rec.get('version')} "
             f"@ {short(rec.get('rev'))} — write: {rec.get('write')} ({rec.get('source')})"
+            + (f" reciprocal={rec['reciprocal']}" if rec.get("reciprocal") else "")
         )
     for p in data.get("pending") or []:
         out.append(
@@ -11825,6 +12148,8 @@ def _session_import_lines(rec, note, root, brief_rec, out, attention, source_rep
     else:
         state = "current"
     extra = " (pinned; not tracked)" if version != "tracking" else ""
+    if rec.get("reciprocal"):
+        extra += f" reciprocal={rec['reciprocal']}"
     out.append(
         f"  import {name}: {edits}, {version} @ {rev} \u2014 source {rec['source']}; "
         f"state={state}{extra}; write rule: {_session_write_rule(rec)}"
@@ -12024,11 +12349,7 @@ def session_open(args):
                 {
                     "repo": root,
                     "name": rec["name"],
-                    "entry": posix(rec["entry"]),
-                    "source": rec["source"],
-                    "rev": rec["rev"],
-                    "edits": rec["edits"],
-                    "version": rec["version"],
+                    **_session_import_fields(rec),
                     "write": "never" if rec["edits"] == "mirrored" else "local",
                 }
             )
@@ -12136,9 +12457,9 @@ def session_note(args):
             for rec in data.get("imports") or []:
                 cur = (decls or {}).get(rec.get("name"))
                 if cur:
-                    rec.update(
-                        {k: cur[k] for k in ("source", "rev", "edits", "version")}
-                    )
+                    for key in SESSION_IMPORT_FIELDS:
+                        rec.pop(key, None)
+                    rec.update(cur)
                     rec["write"] = "never" if cur["edits"] == "mirrored" else "local"
     data["updated"] = now_iso()
     write_json(path, data)
@@ -12527,7 +12848,7 @@ def answer_described(it, ctx, answer, ref, text):
             )
         pointers = []
         for link in staged.links_in(eid):
-            target, _ = resolve(p, link["href"])
+            target, _ = ctx.staged.resolve_ref(p, link["href"])
             if (
                 target
                 and target.startswith(ctx.root + os.sep)
@@ -13093,7 +13414,19 @@ def print_graph(col):
     deps = list(col.depends_on_edges())
     print(f"  depends-on edges: {len(deps)}")
     for fp, l, tp, fr in deps:
-        print(f"    {addr(fp, l['src'])} -> {addr(tp, fr)}")
+        print(f"    {addr(fp, l['src'])} -> {addr(tp, fr)}{dependent_owner(col, fp)}")
+    if col.returns:
+        print(f"  reciprocal returns: {len(col.returns)}")
+        for directory, target in sorted(col.returns.items()):
+            evidence = col.return_evidence(directory)[0]
+            print(
+                f"    {rel(directory)}/ -> {rel(target)}/ "
+                f"({addr(*evidence['row'])}, {evidence['source']} @ {evidence['rev']})"
+            )
+
+
+def dependent_owner(col, path):
+    return " [FYI: review upstream]" if col.mirrored(path) else ""
 
 
 def neighborhood(col, p, frag, semantic=True, staged=False):
@@ -13101,14 +13434,16 @@ def neighborhood(col, p, frag, semantic=True, staged=False):
     print(title(f"== {addr(p, frag)}"))
     inbound = col.inbound(p, frag)
     outbound = s.links_in(frag) if frag else s.links
+    resolved = ((l, col.resolve_ref(p, l["href"])) for l in outbound)
+    destinations = [
+        (l, tgt or p, fr)
+        for l, (tgt, fr) in resolved
+        if (tgt, fr) != (None, None)
+    ]
     print(title("MECHANICAL"))
     print(f"  {status('PASS')} target exists")
     bad = []
-    for l in outbound:
-        tgt, fr = resolve(p, l["href"])
-        if tgt is None and fr is None:
-            continue
-        t = tgt or p
+    for l, t, fr in destinations:
         if t not in col.specs or (fr and fr not in col.specs[t].elems):
             bad.append(l["href"])
     print(
@@ -13136,40 +13471,30 @@ def neighborhood(col, p, frag, semantic=True, staged=False):
         )
     # counterparts: outbound targets that link back
     counter = []
-    for l in outbound:
-        tgt, fr = resolve(p, l["href"])
-        t = tgt or p
+    for _, t, fr in destinations:
         if fr and t in col.specs and fr in col.specs[t].elems:
-            back = [
-                x
-                for x in col.specs[t].links_in(fr)
-                if resolve(t, x["href"]) in ((None, frag), (p, frag))
-                or (
-                    resolve(t, x["href"])[0] in (None, p)
-                    and resolve(t, x["href"])[1] == frag
-                )
-            ]
-            if back:
+            back = (col.resolve_ref(t, x["href"]) for x in col.specs[t].links_in(fr))
+            if any((target or t, fragment) == (p, frag) for target, fragment in back):
                 counter.append(addr(t, fr))
     print()
     print(title("EDGES"))
-    outs = [
-        addr(resolve(p, l["href"])[0] or p, resolve(p, l["href"])[1])
-        for l in outbound
-        if resolve(p, l["href"]) != (None, None)
-    ]
+    outs = [addr(t, fr) for _, t, fr in destinations]
     deps = col.dependents(p, frag)
     edge_list(
         "inbound",
         [
             f"{addr(fp, l['src'])}{' [depends-on]' if l['rel']=='depends-on' else ''}"
+            f"{dependent_owner(col, fp) if is_dep(l) else ''}"
             f"{load_hint(col, fp)}"
             for fp, l in inbound
         ],
     )
     edge_list("outbound", outs)
     edge_list("counterparts", counter)
-    edge_list("dependents", [addr(fp, l["src"]) + load_hint(col, fp) for fp, l in deps])
+    edge_list(
+        "dependents",
+        [addr(fp, l["src"]) + dependent_owner(col, fp) + load_hint(col, fp) for fp, l in deps],
+    )
     # Owed reviews against this surface's basis: a staged report reads the
     # index (the candidate commit), never working-tree dirt; a working-tree
     # report flags uncommitted target changes, which clear nothing.
@@ -13266,14 +13591,16 @@ def cmd_impact(args):
             if st == "changed":
                 print(f"    {shorten(d[0])}\n    → {shorten(d[1])}")
             reviews = [
-                f"    REVIEW {addr(fp, l['src'])}  depends-on {addr(p, i)}"
+                f"    {'FYI' if col.mirrored(fp) else 'REVIEW'} {addr(fp, l['src'])}"
+                f"  depends-on {addr(p, i)}"
                 f"  [{'address-only' if st == 'moved' else 'content'}]{load_hint(col, fp, p)}"
                 for fp, l in (col.dependents(p, i) if st != "removed" else [])
             ]
             if st in ("removed", "moved"):
                 # dependents still pointing at the old id
                 reviews += [
-                    f"    REVIEW {addr(fp, l['src'])}  depends-on {addr(p, fr)}"
+                    f"    {'FYI' if col.mirrored(fp) else 'REVIEW'} {addr(fp, l['src'])}"
+                    f"  depends-on {addr(p, fr)}"
                     f"  [target {'removed' if st == 'removed' else 'renamed'}]"
                     for fp, l, tp, fr in col.depends_on_edges()
                     if tp == p and fr == (i if st == "removed" else d)
@@ -14753,6 +15080,8 @@ def review_claims(col, targets, retired):
             raise ReviewRefused(str(e))
         if not frag:
             raise ReviewRefused(f"{t} names a file; name the dependent claim")
+        if col.mirrored(p):
+            raise ReviewRefused(f"{addr(p, frag)} is mirrored; its review belongs upstream")
         deps = [
             l for l in col.specs[p].links_in(frag) if is_dep(l) and l["src"] == frag
         ]
@@ -14769,7 +15098,7 @@ def review_claims(col, targets, retired):
         claims.append((p, frag))
         files.add(repo_rel(p))
         for l in deps:
-            tgt, _ = resolve(p, l["href"])
+            tgt, _ = col.resolve_ref(p, l["href"])
             files.add(repo_rel(tgt or p))
         for fp, link, tp, fr in retired:
             if (fp, link["src"]) == (p, frag):
@@ -14780,12 +15109,13 @@ def review_claims(col, targets, retired):
 def already_reviewed(col, claims):
     """Lines naming the recorded review of each claim that owes nothing."""
     out = []
+    resolve_at = historical_refs(col.main) if col.returns else None
     for p, f in claims:
         for l in col.specs[p].links_in(f):
             if not is_dep(l) or l["src"] != f:
                 continue
             try:
-                sha, how = review_baseline(p, f, l["href"])
+                sha, how = review_baseline(p, f, l["href"], resolve_at=resolve_at)
             except HistoryUnavailable:
                 continue
             if sha and how in ("review", "reviewed"):
@@ -15057,9 +15387,9 @@ def cmd_pick(args):
             )
             return 2
         target = files[int(target) - 1]
-    p = canon(os.path.join(repo_root() or os.getcwd(), target))
+    p = col.resolve_path(os.path.join(repo_root() or os.getcwd(), target))
     if p not in col.specs:
-        p = canon(target)
+        p = col.resolve_path(target)
     if p not in col.specs:
         print(
             f"lspec pick: {target} is not in {rel(col.main)}'s collection (lspec show --graph lists it)",
@@ -15282,41 +15612,171 @@ def resource_refs(raw):
     ]
 
 
-def select_unit(tmp, sha, entry):
+def select_unit(tmp, sha, entry, source=None):
     """The imported unit (dl-selection): ENTRY, every file its split rows reach
     (upstream's own imports included), and every other upstream file those
     spec files link. -> (spec paths in walk order, other linked paths, notes,
     {path: oid}). Upstream's tool copy is never selected."""
+    unit = project_unit(tmp, sha, entry, source)
+    return unit.specs, unit.linked, unit.notes, unit.files
+
+
+def reciprocal_pair(col, source, entry, name, back, edits, version):
+    """The root pair's expected return, based on the importing repository."""
+    if not import_name_ok(back):
+        raise ImportRefused(f"{back!r}: invalid reciprocal import name")
+    if (edits, version) != ("mirrored", "tracking"):
+        raise ImportRefused("--reciprocal requires a mirrored tracking import")
+    root = repo_root()
+    if (
+        not root
+        or os.path.dirname(col.main) != root
+        or col.main not in col.specs
+        or not is_main(col.specs[col.main])
+        or not entry.endswith(".html")
+        or posixpath.basename(entry) != entry
+        or "\\" in entry
+    ):
+        raise ImportRefused("--reciprocal requires two whole, repository-root mains")
+    identity = reciprocal_id(source, root)
+    if not identity:
+        raise ImportRefused(f"{source!r}: unsupported reciprocal repository source")
+    parents = reciprocal_ids(root)
+    if identity in parents:
+        raise ImportRefused("reciprocal import cannot return to its own repository")
+    return SimpleNamespace(
+        name=name, back=back, parents=parents, target=os.path.basename(col.main)
+    )
+
+
+def return_rev_span(spec, rid, row, rev):
+    """Exact offsets for the one revision token that does not affect projection."""
+    code = IMPORT_RE.search(row)
+    match = re.search(rf"(?<= @ ){rev}(?= mirrored tracking\s*$)", code[1])
+    if not match:
+        raise ImportRefused(f"{spec.path}#{rid}: cannot isolate reciprocal return revision")
+    start = spec.elems[rid][0] + code.start(1) + match.start()
+    return start, start + len(rev)
+
+
+def project_unit(tmp, sha, entry, source, pair=None, *, unpair=False):
+    """Walk the committed unit. Each frame is one component's copied snapshot.
+
+    A return is recognized by the incoming frame and the retained split row.
+    Exclude its entire prefix, even when resources elsewhere link into it.
+    Never open a repository named by a nested declaration.
+    """
     files = upstream_files(tmp, sha)
     if entry not in files:
         raise ImportRefused(f"{entry} is not a file of {sha[:12]}")
-    specs, linked, notes, queue = [], set(), [], [entry]
+    root = repo_root() if source else None
+    source_id = reciprocal_id(source, root) if source else ""
+    parent_ids = pair.parents if pair else (reciprocal_ids(root) if root else set())
+    frame = SimpleNamespace(
+        prefix="",
+        entry=entry,
+        identity=source_id,
+        pair=pair,
+        ancestors=parent_ids,
+        strict=pair is not None,
+    )
+    specs, linked, notes, queue = [], set(), [], [(entry, frame)]
+    seen, returns, masks = {entry}, {}, {}
+    reciprocal_entries, split_edges = set(), {}
+    members = {source_id} if pair else set()
     while queue:
-        path = queue.pop(0)
-        if path in specs:
-            continue
+        path, frame = queue.pop(0)
         specs.append(path)
-        s = Spec(path, blob_text(tmp, files[path]))
+        try:
+            s = Spec(path, blob_bytes(tmp, files[path]).decode("utf-8"))
+        except UnicodeDecodeError as e:
+            raise ImportRefused(f"{path}: imported spec is not UTF-8") from e
+        if frame.pair and path == frame.entry and (
+            not is_main(s) or posixpath.dirname(path) != frame.prefix.rstrip("/")
+        ):
+            raise ImportRefused(f"{path}: a reciprocal entry must be a component's root main")
+        return_prefix = (
+            f"{frame.prefix}{IMPORTS_DIR}/{frame.pair.back}/" if frame.pair else None
+        )
         for rid, row in s.rows("dl-split-"):
-            tds = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
-            hrefs = (
-                re.findall(r'href="([^"#]+\.html)(?:#[^"]*)?"', tds[0]) if tds else []
-            )
-            for href in hrefs[:1]:
-                child = tree_join(path, href)
-                if child in files:
-                    queue.append(child)
-                else:
-                    notes.append(
-                        f"{path}: split row {rid} links {href}, absent upstream"
-                    )
+            hrefs = _split_hrefs(row)
+            marked = bool(RECIPROCAL_ATTR.search(row.partition(">")[0]))
+            reciprocal = frame.strict or marked
+            declaration = import_decl(row)
+            if reciprocal and len(hrefs) != 1:
+                if marked or isinstance(declaration, str) or (
+                    return_prefix
+                    and any(tree_join(path, h).startswith(return_prefix) for h in hrefs)
+                ):
+                    raise ImportRefused(f"{path}#{rid}: expected one split target")
+                notes.append(
+                    f"{path}#{rid}: selection cell must link exactly one file (found {len(hrefs)})"
+                )
+                continue
+            if not hrefs:
+                continue
+            child = tree_join(path, hrefs[0])
+            if reciprocal and isinstance(declaration, str):
+                raise ImportRefused(f"{path}#{rid}: {declaration}")
+            if frame.strict and (
+                not child.startswith(frame.prefix) or child.startswith(("/", "../"))
+            ):
+                raise ImportRefused(f"{path}#{rid}: split target escapes its component")
+            if return_prefix and child.startswith(return_prefix) and (
+                path != frame.entry or not isinstance(declaration, dict)
+            ):
+                raise ImportRefused(
+                    f"{path}#{rid}: mismatched reciprocal return for {frame.pair.back}"
+                )
+            next_frame = frame
+            if isinstance(declaration, dict):
+                next_frame, cut = projected_import(frame, s, rid, child, declaration)
+                if cut:
+                    if cut in returns:
+                        raise ImportRefused(f"{path}#{rid}: duplicate reciprocal return")
+                    returns[cut] = declaration.get("reciprocal")
+                    masks[path] = return_rev_span(s, rid, row, declaration["rev"])
+                    continue
+                if next_frame is not frame and next_frame.pair:
+                    if next_frame.identity in members:
+                        raise ImportRefused(
+                            f"{path}#{rid}: reciprocal source repeated: {declaration['source']}"
+                        )
+                    members.add(next_frame.identity)
+            if child in files:
+                if child in seen:
+                    if marked or child in reciprocal_entries:
+                        raise ImportRefused(
+                            f"{path}#{rid}: reciprocal path {child} justified twice"
+                        )
+                    if reciprocal:
+                        if _split_would_cycle(split_edges, path, child):
+                            raise ImportRefused(f"{path}#{rid}: split cycle to {child}")
+                        split_edges.setdefault(path, set()).add(child)
+                        notes.append(f"{path}#{rid}: {child} justified twice")
+                    continue
+                if reciprocal:
+                    split_edges.setdefault(path, set()).add(child)
+                if marked:
+                    reciprocal_entries.add(child)
+                seen.add(child)
+                queue.append((child, next_frame))
+            elif next_frame.pair and next_frame is not frame:
+                raise ImportRefused(f"{path}#{rid}: reciprocal entry {child} is absent")
+            else:
+                notes.append(f"{path}: split row {rid} links {hrefs[0]}, absent upstream")
         for href in resource_refs(
             s.raw
         ):  # a rel=external repository file still travels
             tgt = tree_join(path, href)
             if tgt and tgt in files and tgt not in specs:
                 linked.add(tgt)
-    linked -= set(specs)
+    def in_return(path):
+        return any(path == cut.rstrip("/") or path.startswith(cut) for cut in returns)
+
+    if any(in_return(path) for path in specs):
+        raise ImportRefused("a split row enters an omitted reciprocal return subtree")
+    linked = {p for p in linked - seen if not in_return(p)}
     tool = {
         q
         for q in specs + sorted(linked)
@@ -15327,7 +15787,81 @@ def select_unit(tmp, sha, entry):
         notes.append("left behind, upstream's tool copy: " + ", ".join(sorted(tool)))
     specs = [q for q in specs if q not in tool]
     linked = sorted(q for q in linked if q not in tool)
-    return specs, linked, notes, files
+    for cut, back in sorted(returns.items()):
+        pending = " (awaiting the upstream reciprocal declaration)" if not back else ""
+        notes.append(f"reciprocal return {cut} omitted{pending}")
+    if pair:
+        cut = f"{IMPORTS_DIR}/{pair.back}/"
+        if unpair:
+            if cut in returns:
+                raise ImportRefused(
+                    f"{pair.name}: upstream still imports this collection at {cut}; "
+                    "retire that import upstream first or select a revision without it with --at"
+                )
+            notes.append("unpair: restore an ordinary mirror without a return")
+        elif cut not in returns:
+            notes.append(f"reciprocal bootstrap: awaiting upstream import {pair.back}")
+    return SimpleNamespace(
+        specs=specs,
+        linked=linked,
+        notes=notes,
+        files=files,
+        returns=returns,
+        masks=masks,
+        members=members,
+    )
+
+
+def projected_import(frame, spec, rid, child, decl):
+    """Return a nested frame, or the exact prefix of a verified return."""
+    base = posixpath.join(posixpath.dirname(spec.path), IMPORTS_DIR) + "/"
+    parts = child[len(base):].split("/", 1) if child.startswith(base) else []
+    back = decl.get("reciprocal")
+    pair = frame.pair
+    where = f"{spec.path}#{rid}"
+    identity = reciprocal_id(decl["source"])
+    if len(parts) != 2 or not import_name_ok(parts[0]):
+        if frame.strict or back:
+            raise ImportRefused(f"{where}: invalid reciprocal component import path {child}")
+        return frame, None
+    name, entry = parts
+    prefix = base + name + "/"
+    if pair and name == pair.back and spec.path == frame.entry:
+        if (
+            identity not in pair.parents
+            or entry != pair.target
+            or (decl["edits"], decl["version"]) != ("mirrored", "tracking")
+            or (back and back != pair.name)
+        ):
+            raise ImportRefused(f"{where}: mismatched reciprocal return for {name}")
+        return frame, prefix
+    if pair and identity in pair.parents:
+        raise ImportRefused(f"{where}: unpaired return to the importer; expected {pair.back}")
+    ancestors = frame.ancestors | ({frame.identity} - {""})
+    if (frame.strict or back) and identity in ancestors:
+        raise ImportRefused(f"{where}: reciprocal import cycle through {decl['source']}")
+    if back and (
+        spec.path != frame.entry
+        or not is_main(spec)
+        or posixpath.dirname(spec.path) != frame.prefix.rstrip("/")
+        or not frame.identity
+        or not identity
+    ):
+        raise ImportRefused(f"{where}: reciprocal imports require identifiable root mains")
+    nested_pair = None
+    if back:
+        nested_pair = SimpleNamespace(
+            name=name, back=back, parents={frame.identity}, target=posixpath.basename(spec.path)
+        )
+    nested = SimpleNamespace(
+        prefix=prefix,
+        entry=child,
+        identity=identity,
+        ancestors=ancestors,
+        strict=frame.strict or bool(back),
+        pair=nested_pair,
+    )
+    return nested, None
 
 
 def demote_main(text):
@@ -15503,10 +16037,12 @@ def local_source(source, root=None):
 
 
 def import_row(
-    name, entry_rel, adopting, rejected, reason, source, sha, edits, version
+    name, entry_rel, adopting, rejected, reason, source, sha, edits, version,
+    reciprocal=None,
 ):
+    pair_attr = f' data-reciprocal="{html.escape(reciprocal)}"' if reciprocal else ""
     return (
-        f'<tr id="dl-split-{name}"><td><code>dl-split-{name}</code> '
+        f'<tr id="dl-split-{name}"{pair_attr}><td><code>dl-split-{name}</code> '
         f'<a href="{entry_rel}">{entry_rel}</a> {html.escape(adopting)}</td>'
         f"<td>{html.escape(rejected)}</td>"
         f"<td>{html.escape(reason)} <code data-import>{html.escape(source)} @ {sha} "
@@ -15517,21 +16053,22 @@ def import_row(
 def insert_row(main_path, row_html):
     """Place ROW_HTML after main's last decision row, else as the first row of
     the table after the element id=log; refuse when neither exists."""
-    with open(main_path, encoding="utf-8") as fh:
+    with open(main_path, encoding="utf-8", newline="") as fh:
         text = fh.read()
+    newline = "\r\n" if "\r\n" in text else "\n"
     s = Spec(main_path, text)
     rows = s.rows()
     if rows:
         last = rows[-1][0]
         _, end = s.elems[last]
-        return text[:end] + "\n" + row_html + text[end:]
+        return text[:end] + newline + row_html + text[end:]
     if "log" in s.elems:
         start = s.elems["log"][1]
         m = re.compile(r"<table\b[^>]*>(\s*<tr\b[^>]*>.*?</tr>)?", re.S).search(
             text, start
         )
         if m:
-            return text[: m.end()] + "\n" + row_html + text[m.end() :]
+            return text[: m.end()] + newline + row_html + text[m.end() :]
     raise ImportRefused(
         f"{rel(main_path)} has no decision log to hold the import row; add "
         f'one (a table after an element id="log") and rerun'
@@ -15568,6 +16105,8 @@ def cmd_import(args):
     try:
         if args.update:
             return import_update(col, args)
+        if getattr(args, "unpair", False):
+            raise ImportRefused("--unpair requires --update NAME")
         return import_new(col, args)
     except ImportRefused as e:
         print(f"lspec import: {e}", file=sys.stderr)
@@ -15584,6 +16123,28 @@ def print_selection(sha, specs, linked, notes):
         print(f"  linked {q}")
     for n in notes:
         print(f"  {status('note')}: {n}")
+
+
+def guard_reciprocal_members(col, unit, dest):
+    for record in col.imports.values():
+        if (
+            record.get("reciprocal")
+            and record["dir"] != dest
+            and not record["dir"].startswith(dest + os.sep)
+            and reciprocal_id(record["source"]) in unit.members
+        ):
+            raise ImportRefused(
+                f"{rel(dest)}: reciprocal source repeated: {record['source']} "
+                f"already imported at {rel(record['dir'])}"
+            )
+
+
+def guard_reciprocal_replacement(root, dest):
+    if git(
+        "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
+        repo_rel(dest), cwd=root,
+    ):
+        raise ImportRefused(f"{rel(dest)} has local changes; settle them before replacing the mirror")
 
 
 def import_new(col, args):
@@ -15616,12 +16177,21 @@ def import_new(col, args):
             f"{rel(col.main)} already has a row dl-split-{name}; choose another name"
         )
     source = local_source(source)
+    reciprocal = getattr(args, "reciprocal", None)
+    pair = None
+    if reciprocal is not None:
+        pair = reciprocal_pair(col, source, entry, name, reciprocal, args.edits, args.version)
     dest = os.path.join(os.path.dirname(col.main), IMPORTS_DIR, name)
-    if os.path.exists(dest):
+    if os.path.lexists(dest):
         raise ImportRefused(f"{rel(dest)} exists; choose another name or remove it")
     tmp, sha = fetch_upstream(source, args.at)
     try:
-        specs, linked, notes, files = select_unit(tmp, sha, entry)
+        unit = project_unit(tmp, sha, entry, source, pair)
+        specs, linked, notes, files = unit.specs, unit.linked, unit.notes, unit.files
+        if unit.members:
+            if dest != canon(dest):
+                raise ImportRefused(f"{rel(dest)}: reciprocal import destination traverses a symlink")
+            guard_reciprocal_members(col, unit, dest)
         print_selection(sha, specs, linked, notes)
         if args.dry_run:
             print("dry run: nothing written")
@@ -15635,27 +16205,16 @@ def import_new(col, args):
                 notes.append(
                     f"{entry} is a main: its operating declarations are inert here"
                 )
+        entry_rel = posix(posixpath.join(IMPORTS_DIR, name, entry))
+        row = import_row(
+            name, entry_rel, args.adopting, args.rejected or "TBD", args.reason,
+            source, sha, args.edits, args.version, reciprocal,
+        )
+        text = insert_row(col.main, row)
         written, removed = write_unit(tmp, files, specs + linked, dest, demote)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    entry_rel = posix(
-        os.path.relpath(
-            os.path.join(dest, *entry.split("/")), os.path.dirname(col.main)
-        )
-    )
-    row = import_row(
-        name,
-        entry_rel,
-        args.adopting,
-        args.rejected or "TBD",
-        args.reason,
-        source,
-        sha,
-        args.edits,
-        args.version,
-    )
-    text = insert_row(col.main, row)
-    with open(col.main, "w", encoding="utf-8") as fh:
+    with open(col.main, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     forget_status()
     manifest = read_state("imports.json") or {}
@@ -15664,6 +16223,7 @@ def import_new(col, args):
         "rev": sha,
         "edits": args.edits,
         "version": args.version,
+        "reciprocal": reciprocal,
         "entry": entry,
         "files": written,
         "at": now_iso(),
@@ -15693,10 +16253,12 @@ def import_new(col, args):
     return 0
 
 
-def rewrite_import_decl(main_path, rid, sha, edits=None, version=None, source=None):
+def rewrite_import_decl(
+    main_path, rid, sha, edits=None, version=None, source=None, reciprocal=None
+):
     """Rewrite row RID's data-import declaration with SHA and, when given,
     new settings or source."""
-    with open(main_path, encoding="utf-8") as fh:
+    with open(main_path, encoding="utf-8", newline="") as fh:
         text = fh.read()
     s = Spec(main_path, text)
     a, b = s.elems[rid]
@@ -15713,7 +16275,13 @@ def rewrite_import_decl(main_path, rid, sha, edits=None, version=None, source=No
     )
     if n != 1:
         raise ImportRefused(f"{rid}: no data-import declaration to update")
-    with open(main_path, "w", encoding="utf-8") as fh:
+    if reciprocal != decl.get("reciprocal"):
+        tag, sep, rest = new_row.partition(">")
+        tag = RECIPROCAL_ATTR.sub("", tag)
+        if reciprocal:
+            tag += f' data-reciprocal="{html.escape(reciprocal)}"'
+        new_row = tag + sep + rest
+    with open(main_path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text[:a] + new_row + text[b:])
     forget_status()
 
@@ -15757,24 +16325,7 @@ def ensure_implicit_update_descends(tmp, rec, sha):
     branches that do, so an update cannot move the mirror onto another line
     or backwards. Explicit --at is the operator's assertion and bypasses this."""
     name, rev, source = rec["name"], rec["rev"], rec["source"]
-    src = local_source(source)
-    present = (
-        subprocess.run(
-            ["git", "cat-file", "-e", rev + "^{commit}"],
-            cwd=tmp,
-            capture_output=True,
-            check=False,
-        ).returncode
-        == 0
-    )
-    if not present:
-        try:
-            git_net("fetch", "-q", src, rev, cwd=tmp)
-        except RuntimeError as e:
-            raise ImportRefused(
-                f"{name}: cannot fetch the mirror revision {rev[:12]} from "
-                f"{source}: {e}"
-            ) from e
+    fetch_adopted_revision(tmp, rec)
     rc = ancestry_status(rev, sha, tmp)
     if rc == 0:
         return
@@ -15802,6 +16353,90 @@ def ensure_implicit_update_descends(tmp, rec, sha):
     )
 
 
+def fetch_adopted_revision(tmp, rec, *, batch=False, timeout=None):
+    """Fetch the previous commit only when it is absent from the scratch repo."""
+    name, rev, source = rec["name"], rec["rev"], rec["source"]
+    present = (
+        subprocess.run(
+            ["git", "cat-file", "-e", rev + "^{commit}"],
+            cwd=tmp,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if not present:
+        try:
+            git_net(
+                "fetch", "-q", local_source(source), rev, cwd=tmp,
+                batch=batch, timeout=timeout,
+            )
+        except RuntimeError as e:
+            raise ImportRefused(
+                f"{name}: cannot fetch the mirror revision {rev[:12]} from "
+                f"{source}: {e}"
+            ) from e
+
+
+def projected_match(tmp, before, after):
+    """Compare the selected paths and exact bytes, except return-row revisions."""
+    paths = set(after.specs + after.linked)
+    if paths != set(before.specs + before.linked) or before.masks.keys() != after.masks.keys():
+        return False
+    for path in paths:
+        old, new = before.files[path], after.files[path]
+        if old == new:
+            continue
+        if path not in after.masks:
+            return False
+        old_start, old_end = before.masks[path]
+        new_start, new_end = after.masks[path]
+        left = blob_bytes(tmp, old).decode("utf-8")
+        right = blob_bytes(tmp, new).decode("utf-8")
+        if (left[:old_start], left[old_end:]) != (right[:new_start], right[new_end:]):
+            return False
+    return True
+
+
+def reciprocal_refresh(tmp, rec, sha, entry, pair, unit, *, explicit=False):
+    """Whether the requested projection can keep the last adopted revision."""
+    rev = rec["rev"]
+    if sha == rev:
+        return True
+    if explicit:
+        # The target fetch includes its ancestors. A missing adopted commit
+        # can therefore be bypassed without fetching the old line.
+        adopted = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=tmp, capture_output=True, text=True, check=False,
+        )
+        if adopted.returncode == 1 and not adopted.stderr:
+            return False
+        if adopted.returncode:
+            raise ImportRefused(
+                f"{rec['name']}: cannot resolve the mirror revision {rev[:12]} "
+                f"({adopted.stderr.strip() or f'git rev-parse exited {adopted.returncode}'})"
+            )
+        rc = ancestry_status(adopted.stdout.strip(), sha, tmp)
+        if rc == 1:
+            return False
+        if rc != 0:
+            raise ImportRefused(
+                f"{rec['name']}: cannot verify whether {sha[:12]} descends from "
+                f"the mirror revision {rev[:12]} (git merge-base exited {rc})"
+            )
+    before = project_unit(tmp, rev, entry, rec["source"], pair)
+    cut = f"{IMPORTS_DIR}/{pair.back}/"
+    if not explicit and cut in before.returns and (
+        cut not in unit.returns or (before.returns[cut] and not unit.returns[cut])
+    ):
+        raise ImportRefused(
+            f"{rec['name']}: reciprocal return {cut} disappeared upstream; "
+            "use --at REV to deliberately adopt a bootstrap snapshot"
+        )
+    return projected_match(tmp, before, unit)
+
+
 def import_update(col, args):
     name = args.update
     rec = next(
@@ -15820,6 +16455,26 @@ def import_update(col, args):
         )
     edits = getattr(args, "edits", None) or rec["edits"]
     version = getattr(args, "version", None) or rec["version"]
+    requested = getattr(args, "reciprocal", None)
+    recorded = rec.get("reciprocal")
+    unpair = getattr(args, "unpair", False)
+    if unpair and not recorded:
+        raise ImportRefused(f"{name}: --unpair requires an existing reciprocal mirror")
+    if recorded and (edits, version) != (rec["edits"], rec["version"]):
+        raise ImportRefused(
+            f"{name}: reciprocal mirrors require mirrored tracking; first run "
+            f"import --update {name} --unpair at a revision without the reverse import, "
+            "then switch settings separately"
+        )
+    reciprocal = recorded if requested is None else requested
+    entry = posix(os.path.relpath(rec["entry"], rec["dir"]))
+    pair = None if reciprocal is None else reciprocal_pair(
+        col, rec["source"], entry, name, reciprocal, edits, version
+    )
+    if pair and rec["row"][0] != col.main:
+        raise ImportRefused("--reciprocal must be declared in the repository's root main")
+    if pair and (edits, version) != (rec["edits"], rec["version"]):
+        raise ImportRefused("switch to mirrored tracking before declaring --reciprocal")
     if (edits, version) != (rec["edits"], rec["version"]):
         return import_switch(col, rec, args, edits, version)
     if rec["edits"] == "melded":
@@ -15828,16 +16483,34 @@ def import_update(col, args):
     try:
         if rec["edits"] == "mirrored" and args.at is None:
             ensure_implicit_update_descends(tmp, rec, sha)
-        entry = posix(os.path.relpath(rec["entry"], rec["dir"]))
-        specs, linked, notes, files = select_unit(tmp, sha, entry)
+        # Validate the old boundary even when leaving it. Removing the
+        # marker while retaining a reverse split would create a self-copy.
+        unit = project_unit(tmp, sha, entry, rec["source"], pair, unpair=unpair)
+        if unpair:
+            reciprocal = None
+        elif recorded and reciprocal != recorded:
+            if f"{IMPORTS_DIR}/{reciprocal}/" not in unit.returns:
+                raise ImportRefused(f"{name}: upstream has no matching return at {reciprocal}")
+        specs, linked, notes, files = unit.specs, unit.linked, unit.notes, unit.files
+        if unit.members:
+            guard_reciprocal_members(col, unit, rec["dir"])
         print_selection(sha, specs, linked, notes)
-        if sha == rec["rev"]:
+        if recorded and reciprocal == recorded:
+            if reciprocal_refresh(tmp, rec, sha, entry, pair, unit, explicit=args.at is not None):
+                print(
+                    f"{name}: reciprocal projection unchanged at {sha[:12]}; "
+                    f"retaining adopted revision {rec['rev'][:12]}; nothing to update"
+                )
+                return 0
+        elif not pair and sha == rec["rev"]:
             print(f"{name} is at {sha[:12]} already; nothing to update")
             return 0
         if args.dry_run:
             print("dry run: nothing written")
             return 0
         root = repo_root()
+        if unit.members:
+            guard_reciprocal_replacement(root, rec["dir"])
         tracked = git("ls-files", "-z", "--", repo_rel(rec["dir"]), cwd=root).split(
             "\0"
         )
@@ -15848,13 +16521,14 @@ def import_update(col, args):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     p, rid = rec["row"]
-    rewrite_import_decl(p, rid, sha)
+    rewrite_import_decl(p, rid, sha, reciprocal=reciprocal)
     manifest = read_state("imports.json") or {}
     manifest[name] = {
         "source": rec["source"],
         "rev": sha,
         "edits": rec["edits"],
         "version": rec["version"],
+        "reciprocal": reciprocal,
         "entry": entry,
         "files": written,
         "at": now_iso(),
@@ -15892,10 +16566,16 @@ def import_switch(col, rec, args, edits, version):
     manifest = read_state("imports.json") or {}
     note = []
     written = (manifest.get(name) or {}).get("files", {})
+    if edits == rec["edits"] and args.dry_run:
+        print(f"{name}: {rec['version']} -> {version} at {rec['rev'][:12]}; dry run: nothing written")
+        return 0
     if edits != rec["edits"]:
         tmp, sha = fetch_upstream(rec["source"], rec["rev"])
         try:
-            specs, linked, notes, files = select_unit(tmp, sha, entry)
+            unit = project_unit(tmp, sha, entry, rec["source"])
+            specs, linked, notes, files = unit.specs, unit.linked, unit.notes, unit.files
+            if unit.members:
+                guard_reciprocal_members(col, unit, rec["dir"])
             if args.dry_run:
                 print_selection(sha, specs, linked, notes)
                 print("dry run: nothing written")
@@ -15940,6 +16620,7 @@ def import_switch(col, rec, args, edits, version):
         "rev": rec["rev"],
         "edits": edits,
         "version": version,
+        "reciprocal": None,
         "entry": entry,
         "files": written,
         "at": now_iso(),
@@ -16014,7 +16695,10 @@ def import_merge(col, rec, args):
                 f"{rec['source']}: {e}"
             ) from e
         entry = posix(os.path.relpath(rec["entry"], rec["dir"]))
-        specs, linked, notes, files = select_unit(tmp, sha, entry)
+        unit = project_unit(tmp, sha, entry, rec["source"])
+        specs, linked, notes, files = unit.specs, unit.linked, unit.notes, unit.files
+        if unit.members:
+            guard_reciprocal_members(col, unit, rec["dir"])
         print_selection(sha, specs, linked, notes)
         if sha == rec["rev"]:
             print(f"{name} is at {sha[:12]} already; nothing to update")
@@ -16025,7 +16709,7 @@ def import_merge(col, rec, args):
         base_files = upstream_files(tmp, rec["rev"])
         demote = entry if is_main(Spec(entry, blob_text(tmp, files[entry]))) else None
         try:
-            bspecs, blinked, _, _ = select_unit(tmp, rec["rev"], entry)
+            bspecs, blinked, _, _ = select_unit(tmp, rec["rev"], entry, rec["source"])
             before = set(bspecs + blinked)  # the unit as the recorded base defined it
         except ImportRefused:
             before = set()
@@ -17039,6 +17723,19 @@ def inherit_items(ctx):
 TRACK_TIMEOUT = 30  # seconds per network step of a tracking check at start
 
 
+def reciprocal_tracking(col, tmp, sha, rec):
+    entry = posix(os.path.relpath(rec["entry"], rec["dir"]))
+    pair = reciprocal_pair(
+        col, rec["source"], entry, rec["name"], rec["reciprocal"],
+        rec["edits"], rec["version"],
+    )
+    unit = project_unit(tmp, sha, entry, rec["source"], pair)
+    cut = f"{IMPORTS_DIR}/{pair.back}/"
+    pair_status = "paired" if unit.returns.get(cut) else "bootstrap"
+    unchanged = reciprocal_refresh(tmp, rec, sha, entry, pair, unit)
+    return unchanged, pair_status
+
+
 def tracking_notices(col):
     """One record per tracking import: behind by N commits, ahead of upstream
     HEAD, unrelated, up to date, or unreachable; never a block, never a write
@@ -17046,9 +17743,10 @@ def tracking_notices(col):
     lspec/tracking.json, transaction state, so serve can say when upstream
     was last looked at.
     -> [{"name", "state", "line"}], state one of behind | ahead | unrelated |
-    current | unreachable | unknown."""
+    current | unreachable | unknown. A reciprocal check adds pair_status
+    once it can validate a projection."""
     out, seen = [], read_state("tracking.json") or {}
-    for key, rec in sorted(col.imports.items()):
+    for _, rec in sorted(col.imports.items()):
         if rec["nested"] or rec["version"] != "tracking":
             continue
         note = {
@@ -17058,6 +17756,8 @@ def tracking_notices(col):
             "behind": None,
             "state": None,
             "error": None,
+            "reciprocal": rec.get("reciprocal"),
+            "pair_status": None,
         }
         seen[rec["name"]] = note
         try:
@@ -17074,89 +17774,54 @@ def tracking_notices(col):
             )
             continue
         note["upstream"] = sha
+        adopted = rec["rev"]
         try:
-            if sha == rec["rev"]:
-                note["behind"] = 0
-                note["state"] = "current"
-                out.append(
-                    {
-                        "name": rec["name"],
-                        "state": "current",
-                        "line": f"{rec['name']}: up to date at {sha[:12]}",
-                    }
-                )
-                continue
-            try:
-                git_net(
-                    "fetch",
-                    "-q",
-                    local_source(rec["source"]),
-                    rec["rev"],
-                    cwd=tmp,
-                    batch=True,
-                    timeout=TRACK_TIMEOUT,
-                )
-                rec_to_head = ancestry_status(rec["rev"], sha, tmp)
-                head_to_rec = ancestry_status(sha, rec["rev"], tmp)
-                if rec_to_head == 0:
-                    n = int(
-                        git(
-                            "rev-list", "--count", f"{rec['rev']}..{sha}", cwd=tmp
-                        ).strip()
-                    )
-                    note["behind"] = n
-                    note["state"] = "behind"
-                    out.append(
-                        {
-                            "name": rec["name"],
-                            "state": "behind",
-                            "line": f"{rec['name']}: upstream has {n} new commit(s) since "
-                            f"{rec['rev'][:12]}",
-                        }
-                    )
-                elif head_to_rec == 0:
-                    n = int(
-                        git(
-                            "rev-list", "--count", f"{sha}..{rec['rev']}", cwd=tmp
-                        ).strip()
-                    )
-                    note["state"] = "ahead"
-                    out.append(
-                        {
-                            "name": rec["name"],
-                            "state": "ahead",
-                            "line": f"{rec['name']}: upstream HEAD is behind the mirror; "
-                            f"the mirror is {n} commit(s) newer ({sha[:12]} -> "
-                            f"{rec['rev'][:12]})",
-                        }
-                    )
-                elif rec_to_head == 1 and head_to_rec == 1:
-                    note["state"] = "unrelated"
-                    out.append(
-                        {
-                            "name": rec["name"],
-                            "state": "unrelated",
-                            "line": f"{rec['name']}: the mirror and upstream HEAD are "
-                            f"different lines ({rec['rev'][:12]} vs {sha[:12]})",
-                        }
-                    )
+            rec_to_head = head_to_rec = 0
+            if sha != adopted:
+                fetch_adopted_revision(tmp, rec, batch=True, timeout=TRACK_TIMEOUT)
+                rec_to_head = ancestry_status(adopted, sha, tmp)
+                head_to_rec = ancestry_status(sha, adopted, tmp) if rec_to_head else 1
+            if rec_to_head == 0:
+                unchanged = sha == adopted
+                if rec.get("reciprocal"):
+                    unchanged, note["pair_status"] = reciprocal_tracking(col, tmp, sha, rec)
+                if unchanged:
+                    note.update(state="current", behind=0)
+                    line = f"up to date at {sha[:12]}"
+                    if sha != adopted:
+                        line = (
+                            f"reciprocal projection unchanged at upstream HEAD {sha[:12]}; "
+                            f"retaining adopted revision {adopted[:12]}"
+                        )
                 else:
-                    raise RuntimeError(
-                        f"git merge-base --is-ancestor could not classify "
-                        f"{rec['rev'][:12]} and {sha[:12]}"
-                    )
-            except RuntimeError:
-                note["state"] = "unknown"
-                out.append(
-                    {
-                        "name": rec["name"],
-                        "state": "unknown",
-                        "line": f"{rec['name']}: upstream is at {sha[:12]}, "
-                        f"the import at {rec['rev'][:12]}",
-                    }
+                    n = int(git("rev-list", "--count", f"{adopted}..{sha}", cwd=tmp).strip())
+                    note.update(state="behind", behind=n)
+                    line = f"upstream has {n} new commit(s) since {adopted[:12]}"
+            elif head_to_rec == 0:
+                n = int(git("rev-list", "--count", f"{sha}..{adopted}", cwd=tmp).strip())
+                note["state"] = "ahead"
+                line = (
+                    "upstream HEAD is behind the mirror; the mirror is "
+                    f"{n} commit(s) newer ({sha[:12]} -> {adopted[:12]})"
                 )
+            elif rec_to_head == 1 and head_to_rec == 1:
+                note["state"] = "unrelated"
+                line = f"the mirror and upstream HEAD are different lines ({adopted[:12]} vs {sha[:12]})"
+            else:
+                raise RuntimeError("git merge-base could not classify upstream HEAD")
+        except (ImportRefused, RuntimeError, OSError) as e:
+            note.update(state="unknown", error=str(e))
+            line = f"upstream is at {sha[:12]}, the import at {adopted[:12]}"
+            if rec.get("reciprocal"):
+                line += f"; reciprocal projection could not be verified ({e})"
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        if note["pair_status"] == "bootstrap":
+            line += f"; reciprocal bootstrap awaiting upstream declaration for {rec['reciprocal']}"
+        out.append({
+            "name": rec["name"], "state": note["state"], "line": f"{rec['name']}: {line}",
+            **({"pair_status": note["pair_status"]} if note["pair_status"] else {}),
+        })
     if seen and repo_root() is not None:
         try:
             write_state("tracking.json", seen)
@@ -17253,6 +17918,7 @@ def imports_report(col, notices):
         print(
             f"  {rec['name']}: {rec['edits']}, {rec['version']} — {rec['source']} @ {rec['rev'][:12]}; "
             f"entry {rel(rec['entry'])}"
+            + (f"; reciprocal return {rec['reciprocal']}" if rec.get("reciprocal") else "")
             + (f"; nested imports: {', '.join(nested)}" if nested else "")
         )
         if rec["edits"] == "mirrored":
@@ -17715,6 +18381,10 @@ Both settings are explicit:
   --version pinned   stays at SHA until a deliberate --update
   --version tracking start recommends --update when upstream has moved; the
                      verb applies it
+  --reciprocal NAME  names the upstream return import in a mirrored tracking
+                     relationship between two whole root mains. Use each
+                     side's local --as name as the other side's --reciprocal.
+                     The first adoption can start while the return is pending.
 --adopting TEXT says what subject or component the unit is (the selection
 cell); --reason TEXT why it is adopted (the reason cell); --rejected TEXT the
 alternatives (else TBD, which the gate refuses until filled). The result is
@@ -17722,6 +18392,11 @@ staged for one ordinary commit, whose gate asks the adoption question
 (adopted --reason): is the whole unit the subject adopted, not a broader
 collection taken to reach one part? Take a broader unit never: wait for
 upstream to pinch the subject off. --dry-run lists the unit and writes nothing.
+
+The reciprocal name is recorded as data-reciprocal on the split row. A
+matching return row and its provenance travel with upstream's unmodified
+bytes. The files under its return import folder are omitted. Local tools
+resolve links through that folder to the receiving collection.
 
 Slots: a mirrored unit's [ADAPT] choices are the id'd elements carrying the
 marker. Each takes one disposition in MAIN's own files or the commit is
@@ -17739,7 +18414,7 @@ which asks every review the changed claims trigger (the dependents' neighbor
 items) and acknowledges the update (updated). Without --at, a mirrored update
 is refused when the resolved target does not descend from the recorded
 revision; the error names the upstream branches that contain the mirror, to
-pass as --at. Explicit --at applies the chosen target. A melded update three-way merges
+pass as --at. Use --at to choose a target explicitly. A melded update three-way merges
 the recorded base, the new revision and the local copy file by file (git
 merge-file), the demotion applied to both upstream sides first so an upstream
 edit to a removed operating part is dropped, not merged; conflicts stay in the
@@ -17747,7 +18422,25 @@ files between <<<<<<< local and >>>>>>> upstream, and the gate refuses the
 markers until they are resolved. The gate's mirror item refuses any staged change
 to mirrored content that an import or update did not write: the manifest in
 lspec/imports.json (transaction state, deletable: an update rewrites it) holds
-the fetched blob ids.""",
+the fetched blob ids.
+
+--update NAME --reciprocal RETURN converts an existing mirrored tracking
+import to a reciprocal one. Later updates reuse the declared return name.
+A plain update refuses the loss of an established return. Use --at REV to
+deliberately return to a bootstrap snapshot. A mismatched return is refused
+even with --at. If the upstream return folder moved, use --reciprocal NEW
+to adopt a revision with the matching return under its new name.
+
+--update NAME --unpair [--at REV] takes an ordinary mirrored tracking copy
+from a revision without the reverse import. Retire the reverse split and
+its files upstream first, or select a pre-pair revision. Use --dry-run to
+check the selection. Switch to pinned or melded in a separate command.
+
+For reciprocal mirrors, a descendant with unchanged files apart from return
+revision tokens stages nothing, even with --at main. After a history rewrite,
+use --at REV. If the old commit is unavailable or outside the target's history,
+the update records the target and copies its exact bytes, including return
+revisions.""",
     "serve": """\
 For people reading the spec: serves the collection at http://127.0.0.1:PORT/
 (default %d; this machine only) with a map beside every page, until Ctrl-C.
@@ -18006,13 +18699,14 @@ function node(n){var a=el("a","n"+(n.role==="import"?" imp":"")+(n.url===D.curre
   if(n.row)a.appendChild(el("span","via","via "+n.row));
   var det=null;
   if(n.import){var t=n.import.track,behind=t&&!t.error&&t.behind?t.behind:0,
-    ts=t&&!t.error?(t.state||(behind?"behind":"current")):(t&&t.error?"unreachable":null);
-    var sum=n.import.edits+" \u00b7 "+n.import.version+(n.import.version==="tracking"?(!t?" \u00b7 not checked":t.error?" \u00b7 unreachable":ts==="ahead"?" \u00b7 mirror ahead":ts==="unrelated"?" \u00b7 different lines":behind?" \u00b7 "+behind+" behind":" \u00b7 up to date"):"");
+    ts=t&&(t.state||(t.error?"unreachable":behind?"behind":"current"));
+    var sum=n.import.edits+" \u00b7 "+n.import.version+(n.import.version==="tracking"?(n.import.nested?" \u00b7 nested":!t?" \u00b7 not checked":ts==="unknown"?" \u00b7 unverified":t.error?" \u00b7 unreachable":ts==="ahead"?" \u00b7 mirror ahead":ts==="unrelated"?" \u00b7 different lines":behind?" \u00b7 "+behind+" behind":" \u00b7 up to date"):"");
     a.appendChild(el("span","via"+(behind||ts==="ahead"||ts==="unrelated"?" behind":""),sum));
     det=el("div","det");var line=function(txt,cls){det.appendChild(el("span","cnt"+(cls?" "+cls:""),txt));};
     line("from "+n.import.source);line("at "+n.import.rev+(n.import.version==="pinned"?", pinned: never checked upstream":""));
-    if(n.import.version==="tracking")line(!t?"upstream not checked since this revision; start checks it":
-      t.error?"upstream unreachable "+ago(t.ago)+" ago":ts==="ahead"?"upstream checked "+ago(t.ago)+" ago: upstream HEAD is behind the mirror":
+    if(n.import.reciprocal)line("reciprocal: "+n.import.reciprocal+(n.import.returnRev?" (recorded at "+n.import.returnRev+")":" (awaiting return row)"));
+    if(n.import.version==="tracking")line(n.import.nested?"tracked by the importing component":!t?"upstream not checked since this revision; start checks it":
+      ts==="unknown"?"upstream comparison could not be verified":t.error?"upstream unreachable "+ago(t.ago)+" ago":ts==="ahead"?"upstream checked "+ago(t.ago)+" ago: upstream HEAD is behind the mirror":
       ts==="unrelated"?"upstream checked "+ago(t.ago)+" ago: mirror and upstream HEAD are different lines":
       "upstream checked "+ago(t.ago)+" ago: "+(behind?behind+" commit"+(behind===1?"":"s")+" behind":"up to date"),behind||ts==="ahead"||ts==="unrelated"?"behind":"");
     var r=n.relation,mine=D.version==="source"?"this live-spec":"this instance's live-spec";
@@ -18469,7 +19163,8 @@ def serve_tracking(rec):
         if repo_root() is not None
         else None
     )
-    if not note or note.get("rev") != rec["rev"]:
+    if (not note or note.get("rev") != rec["rev"]
+            or note.get("reciprocal") != rec.get("reciprocal")):
         return None
     return {
         "ago": max(0, int(time.time()) - int(note.get("checked", 0))),
@@ -18489,6 +19184,12 @@ def serve_map(col, current, root):
         parent, rid = col.parents.get(p, (None, "main"))
         chain = col.import_chain(p)
         rec = chain[-1] if chain else None
+        return_rev = None
+        if rec and rec.get("reciprocal") and rec["entry"] == p:
+            back = os.path.join(rec["dir"], IMPORTS_DIR, rec["reciprocal"])
+            evidence = col.return_evidence(back)
+            if evidence:
+                return_rev = evidence[0]["rev"][:12]
         nodes.append(
             {
                 "url": url(p),
@@ -18503,12 +19204,15 @@ def serve_map(col, current, root):
                         "edits": rec["edits"],
                         "version": rec["version"],
                         "rev": rec["rev"][:7],
+                        "reciprocal": rec.get("reciprocal"),
+                        "returnRev": return_rev,
+                        "nested": rec["nested"],
                         "source": re.sub(
                             r"^(https?://|git@)|\.git$", "", rec["source"]
                         ),
                         "track": (
                             serve_tracking(rec)
-                            if rec["version"] == "tracking"
+                            if rec["version"] == "tracking" and not rec["nested"]
                             else None
                         ),
                     }
@@ -18591,6 +19295,23 @@ def serve_page(raw, data, root):
     asset = SERVE_ASSET.replace("__LSPEC_MAP__", payload)
     i = raw.lower().rfind("</body>")
     return raw[:i] + asset + raw[i:] if i >= 0 else raw + asset
+
+
+def serve_return(col, fs, root):
+    """Redirect an omitted return to its canonical URL so relative links on
+    the destination page use the right base. Check both sides of the alias."""
+    from urllib.parse import quote
+
+    target = col.resolve_path(fs)
+    if target == canon(fs) or not os.path.isfile(target):
+        return None
+    try:
+        url = "/" + quote(posix(os.path.relpath(target, root)))
+    except ValueError:  # different drives on Windows
+        return None
+    if serve_refused(url, root):
+        return None
+    return url
 
 
 def serve_refused(path, root):
@@ -18815,6 +19536,16 @@ def cmd_serve(args):
                     403, "not served: dotfiles and paths outside the instance"
                 )
             fs = self.translate_path(self.path)
+            if not os.path.exists(fs) and IMPORTS_DIR in Path(path).parts:
+                location = serve_return(Collection(main), fs, root)
+                if location:
+                    # Browsers inherit the fragment on a fragment-free Location.
+                    query = urlsplit(self.path).query
+                    self.send_response(302)
+                    self.send_header("Location", location + ("?" + query if query else ""))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
             if not fs.endswith(".html") or not os.path.isfile(fs):
                 return (
                     SimpleHTTPRequestHandler.do_GET(self)
@@ -19196,7 +19927,10 @@ class MergeScanner:
             raise ParallelError("incomplete collection: " + "; ".join(c.read_fails))
         # parsed_blob interns each immutable spec by path and blob. Commits
         # touching only unrelated files can share the entire evidence index.
-        identity = tuple((path, s, c.mirrored(path)) for path, s in c.specs.items())
+        identity = (
+            tuple((path, s, c.mirrored(path)) for path, s in c.specs.items()),
+            tuple(c.returns.items()),
+        )
         if identity in self.collections:
             self.cache[sha] = self.collections[identity]
             return self.cache[sha]
@@ -19230,7 +19964,7 @@ class MergeScanner:
             for link in s.links:
                 if not link["src"]:
                     continue
-                target, fragment = self.tool.resolve(path, link["href"])
+                target, fragment = c.resolve_ref(path, link["href"])
                 target = target or path
                 if target not in c.specs:
                     continue
@@ -26135,6 +26869,14 @@ def _cli_parser(only=None):
         )
         im.add_argument("--edits", choices=("mirrored", "melded"))
         im.add_argument("--version", choices=("pinned", "tracking"))
+        pairing = im.add_mutually_exclusive_group()
+        pairing.add_argument(
+            "--reciprocal", metavar="NAME", help="upstream return folder for a mirrored tracking main"
+        )
+        pairing.add_argument(
+            "--unpair", action="store_true",
+            help="restore an ordinary mirror with --update at a revision without a reverse import",
+        )
         im.add_argument(
             "--at", metavar="REV", help="upstream commit, tag or branch (default HEAD)"
         )

@@ -1746,6 +1746,92 @@ class G(unittest.TestCase):
         self.assertIn("main.html#claim -> motor.html#power", out)
 
 
+class ReciprocalViews(unittest.TestCase):
+    """The map, browser, search and brief should all see the same projection."""
+
+    def test_source_addresses(self):
+        ident = lspec.reciprocal_id
+        remote = ident("git@github.com:Example/One.git")
+        self.assertEqual(remote, ident("https://github.com/example/one/"))
+        self.assertEqual(remote, ident("ssh://git@github.com:22/Example/One"))
+        self.assertNotEqual(remote, ident("ssh://git@github.com:2222/Example/One"))
+        self.assertNotEqual(remote, ident("https://github.com/other/one"))
+        self.assertNotEqual(ident("https://example.org/X"), ident("https://example.org/x"))
+        self.assertEqual(ident(os.getcwd()), ident(Path.cwd().as_uri()))
+        self.assertEqual(ident("ssh://host:bad/path"), "")
+
+    def test_historical_lookup_ignores_checkout_ancestors_named_imports(self):
+        main = str(Path.cwd() / "imports" / "project" / "main.html")
+        at = lspec.historical_refs(main)
+        with mock.patch.object(lspec, "Collection") as load:
+            for href in ("imports/b/main.html#claim", "../imports/other/main.html"):
+                self.assertEqual(at("HEAD", main, href), lspec.resolve(main, href))
+            load.assert_not_called()
+            view = load.return_value
+            view.read_fails = []
+            view.resolve_ref.return_value = (main, "claim")
+            href = "imports/b/imports/a/main.html#claim"
+            self.assertEqual(at("HEAD", main, href), (main, "claim"))
+            load.assert_called_once_with(main, basis="HEAD")
+            view.resolve_ref.assert_called_once_with(main, href)
+
+    def test_return_marker_validation(self):
+        row = ('<tr id="dl-split-b" data-reciprocal="a"><td>'
+               '<code data-import>repo @ 1234567 mirrored tracking</code></td></tr>')
+        self.assertEqual(lspec.import_decl(row)["reciprocal"], "a")
+        for replacement in ('"../x"', '""', '"a" data-reciprocal="b"'):
+            self.assertIsInstance(lspec.import_decl(row.replace('"a"', replacement)), str)
+        for wrong in ("mirrored pinned", "melded tracking"):
+            self.assertIsInstance(lspec.import_decl(row.replace("mirrored tracking", wrong)), str)
+
+    def _pair(self):
+        needs_git()
+        d = importer()
+        self.addCleanup(shutil.rmtree, d)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(d)
+        child = Path("imports/b")
+        child.mkdir(parents=True)
+        for path, name, back, source in [
+            (Path("main.html"), "b", "a", "https://example.org/b"),
+            (child / "main.html", "a", "b", d),
+        ]:
+            row = lspec.import_row(name, f"imports/{name}/main.html", "pair",
+                                   "duplicate", "one copy", source, "a"*40,
+                                   "mirrored", "tracking")
+            row = row.replace("<tr ", f'<tr data-reciprocal="{back}" ')
+            path.write_text(DOWN_MAIN.format(params="").replace('<th>W</th></tr>', '<th>W</th></tr>' + row))
+        Path("photo 1.png").write_bytes(b"image")
+        Path(".hidden").write_text("private")
+        commit(d, "docs: pair")
+        return os.getcwd()
+
+    def test_map_search_and_redirects(self):
+        root = self._pair()
+        col = lspec.Collection("main.html")
+        self.assertFalse(col.fails)
+        data = lspec.serve_map(col, "main.html", root)
+        self.assertEqual(len(data["nodes"]), 2)
+        info = data["nodes"][1]["import"]
+        self.assertEqual((info["reciprocal"], info["returnRev"]), ("a", "a"*12))
+        self.assertEqual(lspec.search_exact(col, "one copy", root)[1], 2)
+        prefix = "imports/b/imports/a/"
+        for path, expected in [("main.html", "/main.html"), ("photo 1.png", "/photo%201.png"),
+                               (".hidden", None), ("missing", None)]:
+            self.assertEqual(lspec.serve_return(col, prefix + path, root), expected)
+        self.assertFalse(Path(prefix).exists())
+
+    def test_session_detects_changed_pair_and_ignores_stale_tracking_cache(self):
+        root = self._pair()
+        rec = lspec.Collection("main.html").imports["b"]
+        lspec.write_state("tracking.json", {"b": {"rev": rec["rev"], "behind": 4}})
+        self.assertIsNone(lspec.serve_tracking(rec))
+        brief = {"home": {"path": root, "main": "main.html"}, "imports": [rec]}
+        self.assertEqual(lspec.session_stale(brief), [])
+        edit(root, "main.html", 'data-reciprocal="a"', 'data-reciprocal="other"')
+        self.assertIn("reciprocal a -> other", " ".join(lspec.session_stale(brief)))
+
+
 class ServeMap(unittest.TestCase):
     """lspec serve: the map is the Collection's verdicts as data; the page on
     disk is never changed; dotfiles and paths outside the instance are refused."""
@@ -10325,7 +10411,9 @@ class RevisionRegressions(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 1, "", "not a symref")
                     return subprocess.CompletedProcess(args, 0, ref + "\n", "")
 
-                with mock.patch.dict(lspec._HEADS, clear=True), mock.patch.object(
+                # A previous test in this shard can cache the real checkout's
+                # HEAD in either memo before the simulated Git replies below.
+                with mock.patch.dict(lspec._REPO_FACTS, clear=True), mock.patch.dict(lspec._HEADS, clear=True), mock.patch.object(
                     lspec, "git", side_effect=fake
                 ), mock.patch.object(
                     lspec.subprocess, "run", side_effect=fake_run
@@ -11392,6 +11480,32 @@ class HookIntegration(unittest.TestCase):
         return subprocess.CompletedProcess(
             r.args, r.returncode, log + r.stdout, r.stderr
         )
+
+    def test_reciprocal_mirrors_commit_through_hooks_and_settle(self):
+        a, b = self.hrepo(), self.hrepo()
+        for dst, src, name, back in ((a, b, "b", "a"), (b, a, "a", "b")):
+            ensure_request(dst)
+            rc, out = cli(
+                dst, "import", src, "main.html", "--as", name,
+                "--reciprocal", back, "--edits", "mirrored", "--version", "tracking",
+                "--adopting", "shared requirements", "--rejected", "duplicate text",
+                "--reason", "each collection maintains its own claims",
+            )
+            self.assertEqual(rc, 0, out)
+            result = self.gcommit(dst, f"docs: import {name}")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rc, out = cli(a, "import", "--update", "b")
+        self.assertEqual(rc, 0, out)
+        subject = "docs: refresh b"
+        rc, out = settle(a, subject, answers={"import": ["updated"]})
+        self.assertEqual(rc, 0, out)
+        result = self.gcommit(a, subject, settle_=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(Path(a, "imports/b/imports/a").exists())
+        rc, out = cli(b, "import", "--update", "a")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("projection unchanged", out)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=b), "")
 
     def test_documented_install_preserves_executable_sources_and_blocks(self):
         d = self.hrepo()
@@ -14153,6 +14267,587 @@ class Imports(unittest.TestCase):
         )
 
 
+class ReciprocalImports(unittest.TestCase):
+    """Exercise reciprocal whole-main mirrors through the production importer."""
+
+    def peer(self, name):
+        needs_git()
+        d = str(Path(tempfile.mkdtemp()).resolve())
+        self.addCleanup(shutil.rmtree, d)
+        Path(d, "main.html").write_text(
+            MAIN.format(extra="").replace(
+                '<h1 id="top">Main</h1>', f'<h1 id="top">{name}</h1>'
+            )
+        )
+        Path(d, "motor.html").write_text(
+            MOTOR.format(extra="").replace("120 kW", f"{name} power")
+        )
+        sh("git", "init", "-q", cwd=d)
+        commit(d, f"seed: {name}")
+        return d
+
+    def adopt(
+        self, d, u, name, back=None, *,
+        entry="main.html", edits="mirrored", version="tracking", at=None,
+    ):
+        return cli(
+            d, "import", u, entry, "--as", name, "--edits", edits,
+            "--version", version, "--adopting", "shared engineering context",
+            "--rejected", "duplicate the context", "--reason", "share the claims",
+            *(["--reciprocal", back] if back is not None else []),
+            *(["--at", at] if at else []),
+        )
+
+    def connect(self, a, b, name_b, name_a):
+        for d, u, name, back in ((a, b, name_b, name_a), (b, a, name_a, name_b)):
+            rc, out = self.adopt(d, u, name, back)
+            self.assertEqual(rc, 0, out)
+            commit(d, f"docs: import {name}")
+
+    def refresh(self, d, name, *, expect_changed, dry_run=False, at=None):
+        before = head(d)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=d), "")
+        args = ["--at", at] if at is not None else []
+        if dry_run:
+            args.append("--dry-run")
+        rc, out = cli(d, "import", "--update", name, *args)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(head(d), before, out)
+        changed = sh("git", "diff", "--cached", "--name-only", cwd=d).splitlines()
+        if expect_changed and not dry_run:
+            self.assertIn("main.html", changed, out)
+            commit(d, f"docs: update {name}")
+        else:
+            self.assertEqual(changed, [], out)
+            self.assertEqual(sh("git", "status", "--porcelain", cwd=d), "", out)
+        return out
+
+    def assert_copy(self, receiver, path, source, original, *, staged=False):
+        revision = "" if staged else "HEAD"
+        self.assertEqual(
+            sh("git", "rev-parse", f"{revision}:{path}", cwd=receiver),
+            sh("git", "rev-parse", f"HEAD:{original}", cwd=source),
+        )
+
+    def test_chain_propagates_owned_edit_once_and_ignores_reverse_revision(self):
+        a, b, c = (self.peer(name) for name in "ABC")
+        self.connect(a, b, "middle", "left")
+        self.connect(b, c, "right", "central")
+        self.refresh(a, "middle", expect_changed=True)
+        self.refresh(b, "left", expect_changed=False)
+        self.refresh(b, "right", expect_changed=True)
+        self.refresh(a, "middle", expect_changed=True)
+        self.refresh(c, "central", expect_changed=False)
+
+        edit(a, "motor.html", "A power", "A revised power")
+        commit(a, "docs: change A power")
+        rc, out = cli(b, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("import --update left", out)
+        manifest = state_file(b, "imports.json")
+        before = manifest.read_bytes()
+        preview = self.refresh(b, "left", expect_changed=True, dry_run=True)
+        self.assertIn("motor.html", preview)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.refresh(b, "left", expect_changed=True)
+        self.refresh(c, "central", expect_changed=True)
+        self.assert_copy(c, "imports/central/imports/left/motor.html", a, "motor.html")
+
+        directions = ((a, "middle"), (b, "left"), (b, "right"), (c, "central"))
+        heads = [head(d) for d in (a, b, c)]
+        manifest_before = state_file(a, "imports.json").read_bytes()
+        for d, name in directions:
+            self.refresh(d, name, expect_changed=False)
+        self.assertEqual([head(d) for d in (a, b, c)], heads)
+        self.assertEqual(state_file(a, "imports.json").read_bytes(), manifest_before)
+        rc, out = cli(a, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("OUT OF DATE", out)
+        self.assertNotIn("import --update middle", out)
+        for d in (a, b, c):
+            paths = sh("git", "ls-files", "*.html", cwd=d).splitlines()
+            self.assertEqual(len(paths), 6, paths)
+        spec = lspec.Spec(str(Path(b, "main.html")))
+        reverse_row = dict(spec.rows())["dl-split-left"]
+        revised_row = reverse_row.replace("share the claims", "use the drawings")
+        edit(b, "main.html", reverse_row, revised_row)
+        commit(b, "docs: revise the return import rationale")
+        self.refresh(a, "middle", expect_changed=True)
+        self.assert_copy(a, "imports/middle/main.html", b, "main.html")
+
+    def test_branch_propagates_to_two_siblings_and_stops(self):
+        a, b, c, d, e = (self.peer(name) for name in "ABCDE")
+        self.connect(a, b, "b", "a")
+        self.connect(b, c, "c", "b")
+        self.connect(b, d, "d", "b")
+        self.connect(d, e, "e", "d")
+        edges = ((a, "b"), (b, "a"), (b, "c"), (c, "b"),
+                 (b, "d"), (d, "b"), (d, "e"), (e, "d"))
+        for _ in range(5):
+            updates = 0
+            for receiver, name in edges:
+                rc, out = cli(receiver, "import", "--update", name)
+                self.assertEqual(rc, 0, out)
+                if sh("git", "diff", "--cached", "--name-only", cwd=receiver):
+                    commit(receiver, f"docs: update {name}")
+                    updates += 1
+            if not updates:
+                break
+        else:
+            self.fail("reciprocal branches did not settle after pairing")
+        edit(e, "motor.html", "E power", "E revised power")
+        commit(e, "docs: change E power")
+        for receiver, name in ((d, "e"), (b, "d"), (a, "b"), (c, "b")):
+            self.refresh(receiver, name, expect_changed=True)
+        for receiver in (a, c):
+            self.assert_copy(receiver, "imports/b/imports/d/imports/e/motor.html",
+                             e, "motor.html")
+        for receiver, name in edges:
+            self.refresh(receiver, name, expect_changed=False)
+        for receiver in (a, b, c, d, e):
+            self.assertEqual(
+                len(sh("git", "ls-files", "*.html", cwd=receiver).splitlines()), 10
+            )
+
+    def test_triangle_is_refused_without_writing(self):
+        a, b, c = (self.peer(name) for name in "ABC")
+        self.connect(a, b, "b", "a")
+        self.connect(b, c, "c", "b")
+        self.refresh(b, "c", expect_changed=True)
+        self.refresh(a, "b", expect_changed=True)
+        rc, out = self.adopt(c, a, "a", "c")
+        self.assertEqual(rc, 2, out)
+        self.assertRegex(out.lower(), "cycle|repeat")
+        self.assertFalse(Path(c, "imports", "a").exists())
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=c), "")
+
+    def test_plain_split_defects_in_reciprocal_mirror_are_fyi(self):
+        a, b = (self.peer(name) for name in "AB")
+        self.connect(a, b, "b", "a")
+        rows = (
+            ("duplicate", '<a href="motor.html">motor</a>'),
+            ("ghost", '<a href="ghost.html">ghost</a>'),
+            ("malformed", 'two targets <a href="motor.html">motor</a> and '
+                          '<a href="also.html">also</a>'),
+        )
+        split_rows = "".join(
+            f'<tr id="dl-split-{rid}"><td><code>dl-split-{rid}</code> {selection}</td>'
+            '<td>keep in main</td><td>own clock.</td></tr>\n'
+            for rid, selection in rows
+        )
+        split_rows += (
+            '<tr id="dl-split-missing"><td><code>dl-split-missing</code> '
+            '<a href="imports/workshop/main.html">workshop</a></td><td>keep in main</td>'
+            '<td><code data-import>https://example.com/workshop @ 0123456 '
+            'mirrored pinned</code></td></tr>\n'
+        )
+        edit(b, "main.html", "</table>", split_rows + "</table>")
+        Path(b, "also.html").write_text(MOTOR.format(extra=""))
+        commit(b, "docs: record ordinary split defects")
+
+        out = self.refresh(a, "b", expect_changed=True)
+        self.assertIn("motor.html justified twice", out)
+        self.assertIn("ghost.html, absent upstream", out)
+        self.assertIn("imports/workshop/main.html, absent upstream", out)
+        self.assertIn("selection cell must link exactly one file (found 2)", out)
+        self.assert_copy(a, "imports/b/also.html", b, "also.html")
+        rc, out = cli(a, "check")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("FYI: [split] imports/b/motor.html justified twice", out)
+        for row in ("ghost", "malformed", "missing"):
+            self.assertIn(f"FYI: [split] dl-split-{row} in imports/b/main.html", out)
+
+    def test_plain_split_cycle_in_reciprocal_mirror_blocks(self):
+        a, b = (self.peer(name) for name in "AB")
+        self.connect(a, b, "b", "a")
+        edit(
+            b, "motor.html", "</main>",
+            '<table><tr id="dl-split-cycle"><td><code>dl-split-cycle</code> '
+            '<a href="main.html">main</a></td><td>keep here</td><td>cycle.</td>'
+            '</tr></table></main>',
+        )
+        commit(b, "docs: add a split cycle")
+
+        rc, out = cli(a, "import", "--update", "b")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("split cycle to main.html", out)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+
+        shutil.copyfile(Path(b, "motor.html"), Path(a, "imports/b/motor.html"))
+        rc, out = cli(a, "check")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("split cycle to imports/b/main.html", out)
+
+    def test_mismatched_pair_name_or_source_is_refused_without_writing(self):
+        left, right, stranger = (
+            self.peer(name) for name in ("Left", "Right", "Stranger")
+        )
+        rc, out = self.adopt(left, right, "right", "left")
+        self.assertEqual(rc, 0, out)
+        commit(left, "docs: import right")
+        for receiver, name, back in ((right, "unmatched", "right"),
+                                     (stranger, "left", "right")):
+            with self.subTest(name=name):
+                rc, out = self.adopt(receiver, left, name, back)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("reciprocal", out.lower())
+                self.assertFalse(Path(receiver, "imports").exists())
+                self.assertEqual(sh("git", "status", "--porcelain", cwd=receiver), "")
+
+    def test_bootstrap_rollback_is_explicit_and_preserves_local_files(self):
+        a, b = (self.peer(name) for name in "AB")
+        bootstrap = head(b)
+        self.connect(a, b, "b", "a")
+        self.refresh(a, "b", expect_changed=True)
+        sh("git", "restore", "--source", bootstrap, "--", "main.html", cwd=b)
+        commit(b, "docs: remove return declaration")
+        rc, out = cli(a, "import", "--update", "b")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("disappeared upstream", out)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+        probe = Path(a, "imports/b/draft")
+        probe.write_text("local")
+        rc, out = cli(a, "import", "--update", "b", "--at", bootstrap)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("local changes", out)
+        self.assertEqual(probe.read_text(), "local")
+        probe.unlink()
+        rc, out = cli(a, "import", "--update", "b", "--at", bootstrap)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(bootstrap, Path(a, "main.html").read_text())
+        self.assertEqual(Path(a, "imports/b/main.html").read_bytes(),
+                         Path(b, "main.html").read_bytes())
+
+    def test_explicit_at_rebaselines_equal_projection_after_history_changes(self):
+        for prune_previous in (False, True):
+            with self.subTest(prune_previous=prune_previous):
+                self.assert_explicit_rebaseline(prune_previous)
+
+    def assert_explicit_rebaseline(self, prune_previous):
+        a, b = (self.peer(name) for name in "AB")
+        for peer in (a, b):
+            sh("git", "branch", "-M", "main", cwd=peer)
+        self.connect(a, b, "b", "a")
+        old_return = head(a)
+        sh("git", "checkout", "-q", "-b", "prior", cwd=b)
+        commit(b, "docs: record prior branch")
+        old_rev = head(b)
+        self.refresh(a, "b", expect_changed=True)
+
+        sh("git", "checkout", "-q", "main", cwd=b)
+        edit(a, "main.html", '<h1 id="top">A</h1>', '<h1 id="top">A revised</h1>')
+        commit(a, "docs: rename A heading")
+        new_return = head(a)
+        self.refresh(b, "a", at="main", expect_changed=True)
+        self.assert_copy(b, "imports/a/main.html", a, "main.html")
+        new_rev = head(b)
+        mirror = Path(a, "imports/b/main.html")
+        target = Path(b, "main.html").read_bytes()
+        self.assertNotEqual(mirror.read_bytes(), target)
+        self.assertEqual(
+            mirror.read_bytes().replace(old_return.encode(), new_return.encode()),
+            target,
+        )
+        if prune_previous:
+            sh("git", "branch", "-D", "prior", cwd=b)
+            sh("git", "reflog", "expire", "--expire=now", "--all", cwd=b)
+            sh("git", "gc", "--prune=now", cwd=b)
+            problem = "cannot fetch the mirror revision"
+        else:
+            problem = "branch prior contains the mirror"
+
+        main, manifest = Path(a, "main.html"), state_file(a, "imports.json")
+        paths = (main, manifest, mirror)
+        before = tuple(path.read_bytes() for path in paths)
+        self.assertEqual(json.loads(before[1])["b"]["rev"], old_rev)
+        update = ("import", "--update", "b")
+        for args, status, message in (
+            ((), 2, problem),
+            (("--at", "main", "--dry-run"), 0, "dry run: nothing written"),
+        ):
+            rc, out = cli(a, *update, *args)
+            self.assertEqual(rc, status, out)
+            self.assertIn(message, out)
+            self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+            self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+
+        fetch = lspec.fetch_upstream
+
+        def fetch_with_prior(source, revision):
+            tmp, sha = fetch(source, revision)
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            sh("git", "fetch", "-q", source, "prior", cwd=tmp)
+            return tmp, sha
+
+        fetch_context = contextlib.nullcontext()
+        if not prune_previous:
+            # Fetch the sibling too, so the update must check its ancestry.
+            fetch_context = mock.patch.object(lspec, "fetch_upstream", fetch_with_prior)
+        with fetch_context:
+            rc, out = cli(a, *update, "--at", "main")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(head(a), new_return)
+        self.assert_copy(a, "imports/b/main.html", b, "main.html", staged=True)
+        self.assertEqual(mirror.read_bytes(), target)
+        row = dict(lspec.Spec(str(main)).rows())["dl-split-b"]
+        self.assertIn(f"@ {new_rev} mirrored tracking", row)
+        record = json.loads(manifest.read_bytes())["b"]
+        self.assertEqual(record["rev"], new_rev)
+        self.assertEqual(
+            record["files"]["main.html"],
+            sh("git", "rev-parse", "HEAD:main.html", cwd=b).strip(),
+        )
+        self.assertFalse(Path(a, "imports/b/imports/a").exists())
+
+        rc, out = settle(a, "docs: update b", answers={"import": ["updated"]})
+        self.assertEqual(rc, 0, out)
+        receipt = json.loads(state_file(a, "receipt.json").read_bytes())
+        self.assertIn(
+            f"Reconciled: updated imports/b to {new_rev[:12]}", receipt["trailers"]
+        )
+        commit_reconciled(a)
+
+        for peer, name in ((a, "b"), (b, "a")):
+            path = state_file(peer, "imports.json")
+            adopted = path.read_bytes()
+            self.assertEqual(
+                json.loads(adopted)[name]["rev"], new_rev if peer == a else new_return
+            )
+            for _ in range(2):
+                out = self.refresh(peer, name, at="main", expect_changed=False)
+                self.assertIn("projection unchanged", out)
+                self.assertEqual(path.read_bytes(), adopted)
+
+        edit(b, "motor.html", "B power", "B revised power")
+        commit(b, "docs: change B power")
+        self.refresh(a, "b", at="main", expect_changed=True)
+        self.assert_copy(a, "imports/b/motor.html", b, "motor.html")
+        self.refresh(b, "a", at="main", expect_changed=False)
+
+    def test_reciprocal_is_for_mirrored_tracking_mains(self):
+        a, b = (self.peer(name) for name in "AB")
+        for entry, edits, version in (
+            ("motor.html", "mirrored", "tracking"),
+            ("main.html", "melded", "tracking"),
+            ("main.html", "mirrored", "pinned"),
+        ):
+            with self.subTest(entry=entry, edits=edits, version=version):
+                rc, out = self.adopt(a, b, "b", "a", entry=entry, edits=edits,
+                                     version=version)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("reciprocal", out.lower())
+                self.assertFalse(Path(a, "imports").exists())
+                self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+
+    def test_opt_in_prunes_stale_return_files_and_gate_uses_exact_mirror(self):
+        a, b = (self.peer(name) for name in "AB")
+        rc, out = self.adopt(a, b, "b")
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(a, "docs: import b")
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(a)
+        rc, out = self.adopt(b, a, "a")
+        self.assertEqual(rc, 0, out)
+        commit(b, "docs: import a")
+        self.refresh(a, "b", expect_changed=True)
+        stale = "imports/b/imports/a/motor.html"
+        self.assertTrue(Path(a, stale).is_file())
+
+        for d, name, back in ((a, "b", "a"), (b, "a", "b"), (a, "b", None)):
+            args = ["--reciprocal", back] if back is not None else []
+            rc, out = cli(d, "import", "--update", name, *args)
+            self.assertEqual(rc, 0, out)
+            if sh("git", "diff", "--cached", "--name-only", cwd=d):
+                rc, out = settle(d, f"docs: make {name} reciprocal",
+                                 answers={"import": ["updated"]})
+                self.assertEqual(rc, 0, out)
+                commit_reconciled(d)
+        self.assertFalse(Path(a, stale).exists())
+        self.assertIn('data-reciprocal="a"', Path(a, "main.html").read_text())
+        self.assert_copy(a, "imports/b/main.html", b, "main.html")
+        edit(a, "imports/b/motor.html", "B power", "locally edited B power")
+        sh("git", "add", "imports/b/motor.html", cwd=a)
+        self.assertIn("[mirror] imports/b/motor.html", reconcile_out(a, "docs: tamper"))
+
+    def test_nested_returns_resolve_links_and_assets_without_copying_the_branch(self):
+        a, b, c, reference = (self.peer(name) for name in ("A", "B", "C", "Reference"))
+        self.connect(a, b, "middle", "left")
+        self.connect(b, c, "right", "central")
+        rc, out = self.adopt(b, reference, "handbook", version="pinned")
+        self.assertEqual(rc, 0, out)
+        commit(b, "docs: adopt handbook")
+        self.refresh(b, "right", expect_changed=True)
+        self.refresh(a, "middle", expect_changed=True)
+
+        Path(a, "probe.bin").write_bytes(b"\0A\r\n\xff")
+        edit(a, "motor.html", "A power", 'A power <img src="probe.bin" alt="probe">')
+        commit(a, "docs: publish probe")
+        self.refresh(b, "left", expect_changed=True)
+        Path(a, "probe.bin").write_bytes(b"\0A\r\n\xff\x80")
+        commit(a, "docs: revise probe bytes")
+        reviewed = head(a)
+        self.refresh(b, "left", expect_changed=True)
+        self.assert_copy(b, "imports/left/probe.bin", a, "probe.bin")
+        edit(b, "motor.html", "B power",
+             'B power <img src="imports/left/probe.bin" '
+             'srcset="imports/left/probe.bin 2x" alt="return probe">')
+        commit(b, "docs: refer to returning asset")
+        self.refresh(a, "middle", expect_changed=True)
+        base = Path(a, "imports", "middle")
+        self.assert_copy(a, "imports/middle/motor.html", b, "motor.html")
+        self.assert_copy(a, "imports/middle/imports/handbook/motor.html",
+                         reference, "motor.html")
+        self.assertFalse((base / "imports" / "left").exists())
+        self.assertFalse((base / "imports" / "right" / "imports" / "central").exists())
+
+        Path(a, "fresh.html").write_text('<p id="fresh">A new local claim</p>')
+        decision_row(a, "dl-split-fresh", cells=(
+            '<a href="fresh.html">fresh claim</a>', "in main", "own subject",
+        ))
+        commit(a, "docs: add a path beyond the mirrored return revision")
+        cwd = os.getcwd()
+        try:
+            os.chdir(a)
+            col = lspec.Collection("main.html")
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(col.returns[str(base / "imports" / "left")], a)
+        nested = base / "imports" / "right" / "imports" / "central"
+        self.assertEqual(col.returns[str(nested)], str(base))
+        self.assertEqual(col.resolve_path(str(nested / "motor.html")),
+                         str(base / "motor.html"))
+        fresh = str(nested / "imports" / "left" / "fresh.html")
+        self.assertEqual(col.resolve_path(fresh), str(Path(a, "fresh.html")))
+        self.assertEqual(col.resolve_path(str(base / "imports" / "left" / "probe.bin")),
+                         str(Path(a, "probe.bin")))
+        returns = col.return_evidence(fresh)
+        self.assertEqual(len(returns), 2)
+        self.assertEqual(returns[-1]["rev"], reviewed)
+        self.assertNotEqual(reviewed, head(a))
+        rc, out = cli(a, "check")
+        self.assertEqual(rc, 0, out)
+
+    def test_unpair_requires_a_complete_snapshot_and_allows_settings_changes(self):
+        a, b = (self.peer(name) for name in "AB")
+        before_pair = head(b)
+        self.connect(a, b, "b", "a")
+        self.refresh(a, "b", expect_changed=True)
+        row = Path(a, "main.html")
+        manifest = state_file(a, "imports.json")
+        before = row.read_bytes(), manifest.read_bytes()
+        for args, reason in (
+            (("--unpair",), "still imports"),
+            (("--edits", "melded"), "--unpair"),
+            (("--version", "pinned"), "--unpair"),
+            (("--unpair", "--at", before_pair, "--dry-run"), "dry run"),
+        ):
+            rc, out = cli(a, "import", "--update", "b", *args)
+            self.assertEqual(rc, 0 if "--dry-run" in args else 2, out)
+            self.assertIn(reason, out)
+            self.assertEqual(before, (row.read_bytes(), manifest.read_bytes()))
+            self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+
+        for args in (("--unpair", "--at", before_pair), ("--version", "pinned"),
+                     ("--edits", "melded")):
+            before = row.read_bytes(), manifest.read_bytes()
+            rc, out = cli(a, "import", "--update", "b", *args, "--dry-run")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(before, (row.read_bytes(), manifest.read_bytes()))
+            self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+            rc, out = cli(a, "import", "--update", "b", *args)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("data-reciprocal", row.read_text())
+            self.assertIsNone(json.loads(manifest.read_text())["b"].get("reciprocal"))
+            self.assertFalse(Path(a, "imports/b/imports/a").exists())
+            rc, out = settle(a, "docs: change b", answers={"import": ["updated"]})
+            self.assertEqual(rc, 0, out)
+            commit_reconciled(a)
+        self.assertIn("melded pinned", row.read_text())
+        rc, out = cli(a, "import", "--update", "b", "--unpair")
+        self.assertEqual(rc, 2, out)
+
+    def test_retarget_return_requires_matching_upstream_then_unpair_at_head(self):
+        a, b = (self.peer(name) for name in "AB")
+        bootstrap = head(a)
+        self.connect(a, b, "b", "a")
+        self.refresh(a, "b", expect_changed=True)
+
+        def retire(name):
+            row = dict(lspec.Spec(str(Path(b, "main.html"))).rows())[f"dl-split-{name}"]
+            edit(b, "main.html", row, "")
+            sh("git", "rm", "-qr", f"imports/{name}", cwd=b)
+            sh("git", "add", "main.html", cwd=b)
+            rc, out = settle(b, "docs: retire reverse import")
+            self.assertEqual(rc, 0, out)
+            commit_reconciled(b)
+
+        args = ("import", "--update", "b", "--reciprocal", "left")
+        rc, out = cli(a, *args)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=a), "")
+        retire("a")
+        rc, out = self.adopt(b, a, "left", "b", at=bootstrap)
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(b, "docs: re-adopt under new name")
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(b)
+        rc, out = cli(a, *args)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('data-reciprocal="left"', Path(a, "main.html").read_text())
+        self.assertFalse(Path(a, "imports/b/imports/left").exists())
+        self.assert_copy(a, "imports/b/main.html", b, "main.html", staged=True)
+        rc, out = settle(a, "docs: adopt new folder", answers={"import": ["updated"]})
+        self.assertEqual(rc, 0, out)
+        commit_reconciled(a)
+
+        self.refresh(b, "left", expect_changed=True)
+        self.refresh(a, "b", expect_changed=False)
+        retire("left")
+        rc, out = cli(a, "import", "--update", "b", "--unpair")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("data-reciprocal", Path(a, "main.html").read_text())
+        self.assert_copy(a, "imports/b/main.html", b, "main.html", staged=True)
+        rc, out = settle(a, "docs: unpair b", answers={"import": ["updated"]})
+        self.assertEqual(rc, 0, out)
+
+    def test_return_navigation_preserves_review_ownership(self):
+        a, b = (self.peer(name) for name in "AB")
+        self.connect(a, b, "b", "a")
+        edit(b, "motor.html", "B power",
+             'B power <a rel="depends-on" href="imports/a/motor.html#power">A</a>')
+        commit(b, "docs: B depends on A")
+        self.refresh(a, "b", expect_changed=True)
+        edit(a, "main.html", '<h2 id="params">',
+             '<p id="fixture">A uses <a rel="depends-on" '
+             'href="imports/b/motor.html#power">B</a></p><h2 id="params">')
+        commit(a, "docs: A depends on B")
+        edit(a, "motor.html", "A power", "A revised power")
+        sh("git", "add", "motor.html", cwd=a)
+        rc, out = settle(a, "docs: change A power")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("neighbor imports/b/motor.html#power", out)
+        receipt = json.loads(state_file(a, "receipt.json").read_text())
+        self.assertIn("Reconciled: reviewed main.html#claim", receipt["trailers"])
+        self.assertNotIn("Reconciled: reviewed imports/b/motor.html#power",
+                         receipt["trailers"])
+        commit_reconciled(a)
+        edit(b, "motor.html", "B power", "B revised power")
+        commit(b, "docs: change B power")
+        rc, out = cli(a, "import", "--update", "b")
+        self.assertEqual(rc, 0, out)
+        rc, out = settle(a, "docs: update b", answers={"import": ["updated"]})
+        self.assertEqual(rc, 0, out)
+        receipt = json.loads(state_file(a, "receipt.json").read_text())
+        self.assertTrue(any(
+            line.startswith("Reconciled: reviewed main.html#fixture")
+            for line in receipt["trailers"]
+        ), receipt["trailers"])
+        commit_reconciled(a)
+        rc, out = cli(a, "start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REVIEW OWED: none", out)
+
+
 class ReviewFixes(unittest.TestCase):
     """Regressions for the 2026-11-04 review of the portability series
     (portability.html diag-portgaps): each test names its finding."""
@@ -14255,6 +14950,7 @@ class ReviewFixes(unittest.TestCase):
             state_file(d, "imports.json").read_text()
         )
         out = reconcile_out(d, "docs: track electrical")
+        self.assertIn("[mirror] main.html#dl-split-electrical", out)
         self.assertIn(
             "[mirror] imports/electrical/battery.html: mirrored content differs", out
         )
@@ -17821,6 +18517,60 @@ class SessionBriefContinuity(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("intent: event", out)
         self.assertIn("done: integrated", out)
+
+    def test_refresh_rederives_reciprocal_and_entry(self):
+        needs_git()
+        d = importer()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        entry = "imports/component/main.html"
+        original = Path(d, entry)
+        original.parent.mkdir(parents=True)
+        original.write_text(DOWN_MAIN.format(params=""), encoding="utf-8")
+        main = Path(d, "main.html")
+        row = lspec.import_row(
+            "component", entry, "adopting", "rejected", "reason",
+            "https://example.org/component", "a" * 40, "mirrored", "tracking",
+        )
+        main.write_text(lspec.insert_row(main, row), encoding="utf-8")
+        self.open_brief(d)
+        brief = state_file(d, "session.json")
+        self.assertNotIn("STALE", cli(d, "session", "show")[1])
+
+        def refresh(field, before, after):
+            rc, out = cli(d, "session", "show")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"{field} {before} -> {after}", out)
+            rc, out = cli(d, "session", "note", "--refresh")
+            self.assertEqual(rc, 0, out)
+            rc, out = cli(d, "session", "show")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("STALE", out)
+            saved = json.loads(brief.read_text())["imports"][0]
+            if after is None:
+                self.assertNotIn(field, saved)
+            else:
+                self.assertEqual(saved[field], after)
+            return saved, out
+
+        tag = 'id="dl-split-component"'
+        for before, after in [(None, "back"), ("back", "other"), ("other", None)]:
+            with self.subTest(before=before, after=after):
+                old_tag = f'{tag} data-reciprocal="{before}"' if before else tag
+                new_tag = f'{tag} data-reciprocal="{after}"' if after else tag
+                edit(d, "main.html", old_tag, new_tag)
+                _, out = refresh("reciprocal", before, after)
+                if after:
+                    self.assertIn(f"reciprocal={after}", out)
+                else:
+                    self.assertNotIn("reciprocal=", out)
+
+        updated = "imports/component/renamed.html"
+        original.rename(Path(d, updated))
+        edit(d, "main.html", f'href="{entry}"', f'href="{updated}#top"')
+        before = lspec.posix(lspec.canon(os.path.join(d, entry)))
+        after = lspec.posix(lspec.canon(os.path.join(d, updated)))
+        saved, _ = refresh("entry", before, after)
+        self.assertEqual(saved["write"], "never")
 
     def test_second_worktree_sees_only_that_a_brief_exists(self):
         needs_git()

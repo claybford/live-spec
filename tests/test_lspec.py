@@ -20243,6 +20243,92 @@ class Find(unittest.TestCase):
             self.assertEqual(lspec.cached_vectors(numpy, None, ["shared", "new"])[1], 0)
 
     @needs_numpy
+    def test_local_import_borrows_matching_find_vectors(self):
+        u, d = upstream(), importer()
+        rc, out = do_import(d, u)
+        self.assertEqual(rc, 0, out)
+        cwd = os.getcwd()
+        os.chdir(d)
+        self.addCleanup(os.chdir, cwd)
+        col = lspec.load(argparse.Namespace(main="main.html", fails=[]))
+        imported_dir = col.imports["electrical"]["dir"] + os.sep
+        imported = []
+        for path, (_, _, chunks) in lspec.find_chunks(col).items():
+            if not path.startswith(imported_dir):
+                continue
+            here = lspec.rel(path)
+            imported.extend(
+                text
+                for where, text in chunks
+                if where == here or where.startswith(here + "#")
+            )
+        self.assertTrue(imported)
+        pin = lspec.MODEL_PINS["weights.npz"]
+        key = lambda t: hashlib.sha256((pin + "\0" + t).encode()).hexdigest()[:32]
+        gitdir = sh("git", "rev-parse", "--absolute-git-dir", cwd=u).strip()
+        source = Path(gitdir, "lspec", "find-vectors.npz")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        numpy.savez(
+            source, **{key(t): numpy.ones(384, numpy.float32) for t in imported}
+        )
+        original = source.read_bytes()
+        embedded = []
+
+        class Fake:
+            def embed(self, batch):
+                embedded.extend(batch)
+                return numpy.ones((len(batch), 384), numpy.float32)
+
+        with mock.patch.object(lspec, "Embedder", lambda *a: Fake()):
+            made, _ = lspec.warm_cache(col)
+        self.assertGreater(made, 0)  # the importer's own split row still embeds
+        self.assertFalse(set(embedded) & set(imported))
+        self.assertEqual(source.read_bytes(), original)
+        with numpy.load(lspec.state_path("find-vectors.npz")) as z:
+            for text in imported:
+                self.assertIn(key(text), z.files)
+
+    @needs_numpy
+    def test_external_cache_is_read_only_and_lazy(self):
+        d = self.git_collection()
+        cwd = os.getcwd()
+        os.chdir(d)
+        self.addCleanup(os.chdir, cwd)
+
+        class Fake:
+            def __init__(self):
+                self.seen = []
+
+            def __call__(self):
+                return self
+
+            def embed(self, batch):
+                self.seen.extend(batch)
+                return numpy.ones((len(batch), 384), numpy.float32)
+
+        fake = Fake()
+        lspec.cached_vectors(numpy, fake, ["passage"])
+        self.assertEqual(fake.seen, ["passage"])
+
+        def boom():
+            raise AssertionError("external source resolved while warm")
+
+        self.assertEqual(
+            lspec.cached_vectors(numpy, None, ["passage"], external=boom)[1], 0
+        )
+        bad = Path(d, "bad.npz")
+        bad.write_bytes(b"not an npz")
+        vectors, made = lspec.cached_vectors(
+            numpy,
+            fake,
+            ["new passage"],
+            external=[bad, Path(d, "missing.npz")],
+        )
+        self.assertEqual(made, 1)
+        self.assertEqual(vectors.shape, (1, 384))
+        self.assertIn("new passage", fake.seen)
+
+    @needs_numpy
     def test_an_interrupted_warm_keeps_the_batches_it_finished(self):
         d = self.git_collection()
         cwd = os.getcwd()

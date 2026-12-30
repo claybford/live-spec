@@ -90,6 +90,10 @@ def _chunk_min():
     return _bound("CHUNK_MIN")
 
 
+def local_import_vector_caches(col):
+    return _bound("local_import_vector_caches")
+
+
 # =============================================================== find
 # lspec find (live-spec.html dl-find): when the live question needs more than
 # main holds and main gives no direction, rank the collection's split rows
@@ -304,6 +308,7 @@ def cached_vectors(
     borrow=(),
     folder=None,
     progress=None,
+    external=(),
 ):
     """Passage vectors, memoized under .git/lspec by model and text (dl-state):
     only a passage not already there is embedded, and EMBEDDER, a callable,
@@ -313,9 +318,11 @@ def cached_vectors(
     TEXTS, so it never grows past the collection. Outside git, or on any cache
     trouble, computed afresh. NAME is the memo this caller owns; BORROW names
     memos read, never pruned (serve reads find's). Linked worktrees can also
-    borrow matching find vectors from the main checkout. PROGRESS, if given, is
-    called as (passages, batches, workers, batches done) before the first batch
-    and after each. Returns (vectors, how many were embedded)."""
+    borrow matching find vectors from the main checkout. EXTERNAL names more
+    read-only memos, or returns them lazily, read only while passages are
+    missing (local imports, portability.html). PROGRESS, if given, is called as
+    (passages, batches, workers, batches done) before the first batch and after
+    each. Returns (vectors, how many were embedded)."""
     key = lambda t: hashlib.sha256(
         (_pins()["weights.npz"] + "\0" + t).encode()
     ).hexdigest()[:32]
@@ -342,6 +349,20 @@ def cached_vectors(
                         owned = set(z.files)
             except (OSError, ValueError, EOFError, zipfile.BadZipFile):
                 pass
+        if wanted - set(memo) and external:
+            paths = external() if callable(external) else external
+            for source in paths:
+                if source in sources:
+                    continue
+                try:
+                    with np.load(source, allow_pickle=False) as z:
+                        memo.update(
+                            {k: z[k] for k in z.files if k in wanted and k not in memo}
+                        )
+                except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+                    pass
+                if wanted <= memo.keys():
+                    break
 
     def save():
         if not path:
@@ -419,6 +440,7 @@ def warm_cache(col):
         [text for _, _, chunks in files.values() for _, text in chunks],
         folder=model_folder(),
         progress=warm_progress,
+        external=lambda: local_import_vector_caches(col),
     )
     took = time.time() - began
     if embedded >= _batch():  # a small refresh is mostly model load
@@ -545,6 +567,7 @@ def cmd_find(args):
         [text for _, _, text in flat],
         folder=model_folder(),
         progress=warm_progress,
+        external=lambda: local_import_vector_caches(col),
     )
     scores = vectors @ embedder().embed([args.question])[0]
     best = {}

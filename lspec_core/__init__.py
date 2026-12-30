@@ -265,6 +265,7 @@ def _bind_find(module):
     module._chunk_words = lambda: CHUNK_WORDS
     module._chunk_overlap = lambda: CHUNK_OVERLAP
     module._chunk_min = lambda: CHUNK_MIN
+    module.local_import_vector_caches = lambda col: local_import_vector_caches(col)
     module.claim_text = lambda *a, **k: claim_text(*a, **k)
     module.norm = lambda *a, **k: norm(*a, **k)
     module.rel = lambda *a, **k: rel(*a, **k)
@@ -16035,6 +16036,33 @@ def local_source(source, root=None):
         if os.path.isdir(cand):
             return posix(canon(cand))
     return source
+
+
+def local_import_vector_caches(col):
+    """Read-only find-vector caches of local upstream repositories this
+    collection imports (portability.html). Remote, missing or unreadable
+    sources are skipped; the caller copies only matching entries."""
+    root = repo_root()
+    out, seen = [], set()
+    for rec in col.imports.values():
+        source = rec.get("source")
+        if not source:
+            continue
+        path = local_source(source, root)
+        if not os.path.isdir(path):
+            continue
+        try:
+            gitdir = git_dir_for(path)
+            common = _common_dir_for_git_dir(gitdir)
+        except (OSError, RuntimeError):
+            continue
+        for d in (gitdir, common):
+            cand = os.path.join(d, "lspec", "find-vectors.npz")
+            if cand in seen or not os.path.isfile(cand):
+                continue
+            seen.add(cand)
+            out.append(cand)
+    return out
 
 
 def import_row(

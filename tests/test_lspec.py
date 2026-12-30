@@ -18878,9 +18878,10 @@ class Checklist(unittest.TestCase):
         sh("git", "add", "-A", cwd=d)
         cli(d, "reconcile", "--subject", "docs: derate")
         out = cli(d, "reconcile")[1]
-        self.assertIn("never scripted", out)
+        self.assertIn("never scripted or piped through head/tail", out)
         out = cli(d, "reconcile", "--next")[1]
         self.assertIn("Never script the --next/--tick loop", out)
+        self.assertIn("pipe this output through head/tail", out)
         self.assertIn("lying about having done the check", out)
 
     def test_ticks_follow_their_evidence(self):

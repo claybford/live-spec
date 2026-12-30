@@ -13837,7 +13837,7 @@ def print_checklist(col, ctx, items, receipt):
             "  judgment items open: " + ", ".join(f"{k} {n}" for k, n in kinds.items())
         )
         print(
-            "    one at a time, never scripted; start with the first, and each --tick then shows the next:"
+            "    one at a time, never scripted or piped through head/tail; start with the first, and each --tick then shows the next:"
         )
         print("    " + cmd(command(col, "reconcile", "--next")))
     stale = [it for it in judged if it.get("stale")]
@@ -13921,7 +13921,8 @@ def print_next(col, judged):
     )
     print(
         "  Answer this item from the evidence above. Never script the "
-        "--next/--tick loop, answer items in bulk, or tick an item you have "
+        "--next/--tick loop, answer items in bulk, pipe this output through "
+        "head/tail (truncation hides the evidence), or tick an item you have "
         "not read: that is lying about having done the check."
     )
     return True
